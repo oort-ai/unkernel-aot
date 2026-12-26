@@ -198,6 +198,38 @@ container, a guest received 100 MB at about 1.2 GB/s (0.1 with 1,500) and sent a
 1.5 GB/s; one byte there and back takes about 90 µs. TLS and the like run in the
 interpreter, and are much slower than that.
 
+## Shared directories
+
+The guest's kernel has the 9P file system, and the bundled `kwbox 9p` mounts it
+over a socket to port 564 of the host. There,
+[`share/`](../crates/unkernel-aot/src/share/mod.rs) answers, on a thread for each
+directory. The machine's `wait` also waits for these threads, so that nothing
+touches the directory afterwards.
+
+- **The guest cannot leave the directory.** We open it once, and do everything
+  relative to it with [cap-std](https://github.com/bytecodealliance/cap-std), which
+  on Linux has the kernel enforce that (`openat2`, `RESOLVE_BENEATH`). Checking
+  paths and then opening them would not do: another program, or another guest with
+  the same directory, can put a link there in between.
+- **We do not follow symbolic links.** The guest does, in its own file system. A link
+  to `/etc/passwd` shows the guest's.
+- **Read-only is decided here**, for each request, and not by how the guest mounts
+  it.
+- **Only regular files are opened**, because opening a pipe or a device can block or
+  do something. The guest cannot create these, nor set the setuid and setgid bits,
+  with which others on the host could run its programs as us.
+- **Everything belongs to the user that runs the program.** This process creates
+  files as whoever runs it, and showing that owner would have programs that are not
+  root fail, or think that they own files that they do not. `chown` to anybody else
+  fails.
+- A guest has at most 256 files open and 16,384 known in each directory, because
+  they are file descriptors and memory of the host's process.
+
+The guest keeps attributes for a second, and file contents for as long as the time
+of modification and size do not change. Writes go to the host at once. On a server
+in this container, a guest read a file of 200 MB at 325 MB/s the first time, and
+wrote at 290 MB/s; `ls -l` of 1,000 files takes 0.35 s, and creating as many 0.85 s.
+
 ## Images
 
 ```

@@ -10,6 +10,10 @@ put() {
 	[ -d "$2" ] && fail "there is a directory at $2"
 	$box mkdir -p "${2%/*}/" && $box rm -f "$2" && $box cp -p $own/files/$1 "$2" || fail "cannot add $2"
 }
+share() {
+	$box mkdir -p "$2" && $own/kwbox 9p "$1:$uid:$gid" "$2" $3 2> $own/why ||
+		fail "cannot share a directory at $2: $($box cat $own/why)"
+}
 . $own/config
 
 [ -s /etc/hosts ] || {
@@ -58,6 +62,8 @@ case $user in
 	fi
 	;;
 esac
+
+mount_shares
 
 $box mkdir -p "/$cwd" && cd "/$cwd" || fail "cannot change to the directory $cwd"
 {

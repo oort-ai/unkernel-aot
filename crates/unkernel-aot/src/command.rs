@@ -1,7 +1,9 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::child::{Child, ChildOutput, ChildStdin};
+use crate::share::{self, Share};
 use crate::vsock::Stream;
 use crate::{Error, Image, Machine, Network, cpio};
 
@@ -23,10 +25,19 @@ pub struct Command {
     image: Option<Image>,
     stdin: Stdin,
     files: Vec<(String, u32, Vec<u8>)>,
+    shares: Vec<Shared>,
     network: Network,
     memory_mib: usize,
     timeout: Option<Duration>,
     max_output: usize,
+}
+
+/// A directory of the host, and where the guest has it.
+#[derive(Clone)]
+struct Shared {
+    host: PathBuf,
+    guest: String,
+    writable: bool,
 }
 
 #[derive(Clone)]
@@ -78,6 +89,7 @@ impl Command {
             image: None,
             stdin: Stdin::Null,
             files: Vec::new(),
+            shares: Vec::new(),
             network: Network::new(),
             memory_mib: 256,
             timeout: None,
@@ -145,6 +157,34 @@ impl Command {
         self
     }
 
+    /// Lets the program read a directory of the host, at `guest`, with everything
+    /// below it. Without this and [`share_writable`](Self::share_writable), it can
+    /// reach no files of the host at all.
+    ///
+    /// Symbolic links are followed by the guest, in its own file system. So one that
+    /// leads out of the directory does not show the host's files.
+    ///
+    /// In the guest, all files belong to the user that runs the program, with the
+    /// permissions that they have here. Changes on the host take up to a second to
+    /// be seen.
+    pub fn share(self, host: impl Into<PathBuf>, guest: impl Into<String>) -> Self {
+        self.add_share(host.into(), guest.into(), false)
+    }
+
+    /// Like [`share`](Self::share), but the program can also change, create and
+    /// delete files there, with the rights of this process.
+    ///
+    /// Do not trust what it leaves: a symbolic link, for example, can point to any
+    /// file of the host, for a program of the host that follows it.
+    pub fn share_writable(self, host: impl Into<PathBuf>, guest: impl Into<String>) -> Self {
+        self.add_share(host.into(), guest.into(), true)
+    }
+
+    fn add_share(mut self, host: PathBuf, guest: String, writable: bool) -> Self {
+        self.shares.push(Shared { host, guest, writable });
+        self
+    }
+
     /// What the program can connect to (default: nothing).
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
@@ -183,11 +223,19 @@ impl Command {
     pub fn spawn(&self) -> Result<Child, Error> {
         let mut initrd = cpio::Archive::after(unkernel_kernel::INITRD);
         for (i, (path, mode, data)) in self.files.iter().enumerate() {
-            if path.split('/').any(|c| c == "..") || path.ends_with('/') || path.trim_matches('/').is_empty()
-            {
+            if !is_below_root(path) || path.ends_with('/') {
                 return Err(Error::Config(format!("bad path for a guest file: {path:?}")));
             }
             initrd.file(&format!("{DIR}/files/{i}"), *mode, data);
+        }
+        let mut shares = Vec::new();
+        for Shared { host, guest, writable } in &self.shares {
+            if !is_below_root(guest) {
+                return Err(Error::Config(format!("bad path for a shared directory: {guest:?}")));
+            }
+            let share = Share::open(host, *writable)
+                .map_err(|e| Error::Config(format!("cannot share {}: {e}", host.display())))?;
+            shares.push(share);
         }
         initrd.file(&format!("{DIR}/config"), 0o600, self.settings()?.as_bytes());
         initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
@@ -212,7 +260,7 @@ impl Command {
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
         }
-        let (machine, (stdin, stdout, stderr, status)) = machine.spawn_with(|shared| {
+        let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
             let stdin = match &self.stdin {
                 Stdin::Null => None,
                 Stdin::Data(data) => {
@@ -222,8 +270,10 @@ impl Command {
                 Stdin::Piped => Some(ChildStdin(Stream::writer(shared, STDIN, None))),
             };
             let reader = |port| Stream::reader(shared, port);
-            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS))
+            let servers = share::serve(shared, shares);
+            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS), servers)
         })?;
+        machine.servers = servers?;
         Ok(Child {
             stdin,
             stdout: Some(stdout),
@@ -246,10 +296,12 @@ impl Command {
         let image = if self.image.is_some() { "1" } else { "" };
         let stdin = if let Stdin::Null = self.stdin { "" } else { "1" };
         let network = if self.network == Network::new() { "" } else { "1" };
+        let shares = if self.shares.is_empty() { "" } else { "1" };
         for (name, value) in [
             ("image", image),
             ("stdin", stdin),
             ("network", network),
+            ("shares", shares),
             ("cwd", &self.cwd),
             ("user", &self.user),
         ] {
@@ -258,6 +310,11 @@ impl Command {
         out += "put_files() {\n:\n";
         for (i, (path, ..)) in self.files.iter().enumerate() {
             out += &format!("put {i} {}\n", quote(&format!("/{}", path.trim_start_matches('/')))?);
+        }
+        out += "}\nmount_shares() {\n:\n";
+        for (i, Shared { guest, writable, .. }) in self.shares.iter().enumerate() {
+            let guest = quote(&format!("/{}", guest.trim_matches('/')))?;
+            out += &format!("share {i} {guest}{}\n", if *writable { "" } else { " ro" });
         }
         out += "}\nrun() {\nexec $box env -i";
         if !self.env.iter().any(|(k, _)| k == "HOME") {
@@ -278,6 +335,11 @@ impl Command {
         out += "\n}\n";
         Ok(out)
     }
+}
+
+/// Whether a path of the guest names something other than its root.
+fn is_below_root(path: &str) -> bool {
+    !path.split('/').any(|c| c == "..") && path.split('/').any(|c| !matches!(c, "" | "."))
 }
 
 /// Quotes a word for the shell.
@@ -304,5 +366,8 @@ mod tests {
         assert!(Command::new("").settings().is_err());
         assert!(Command::new("a").env("x=y", "z").settings().is_err());
         assert!(Command::new("a").file("/x\0", 0, "").settings().is_err());
+        assert!(Command::new("a").share(".", "/x\0").settings().is_err());
+        assert!(is_below_root("a") && is_below_root("/a/b/"));
+        assert!(!is_below_root("") && !is_below_root("//.") && !is_below_root("/a/../b"));
     }
 }

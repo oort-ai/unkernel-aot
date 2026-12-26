@@ -60,6 +60,10 @@ cargo run --release --example oci -- alpine:3.22 cat /etc/os-release
 cargo run --release --example oci -- --net all alpine:3.22 wget -qO- https://example.com
 ```
 
+```bash
+cargo run --release --example oci -- -v .:/src alpine:3.22 ls -l /src
+```
+
 The first build takes minutes and about 6 GB of memory, nearly all of it for one
 crate, `unkernel-kernel`. Later builds reuse it.
 
@@ -98,8 +102,19 @@ command.network(Network::new().allow("host.internal:8080"))
 It needs no privileges. It carries TCP and UDP over IPv4, and connections that the
 guest makes, not ones to the guest.
 
-The guest can reach what you give it and nothing else. It does not see host files. Its memory is one buffer, and every access to it is
-bounds-checked; a kernel that goes wrong ends as `Exit::Trap`.
+`Command::share` gives the guest a directory of the host, at a path of its own:
+
+```rust
+// To read, and to read and write.
+command.share("project", "/src").share_writable("results", "/out")
+```
+
+The guest cannot leave it, by `..` or by a symbolic link. Files belong to the user
+that runs the program.
+
+The guest can reach what you give it and nothing else. Its memory is one buffer,
+and every access to it is bounds-checked; a kernel that goes wrong ends as
+`Exit::Trap`.
 
 ### Images without a registry
 
@@ -126,7 +141,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | Crate | |
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
-| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, the network, `Machine`, `Command`, `Image`. |
+| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories, the network, `Machine`, `Command`, `Image`. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -134,7 +149,8 @@ on x86-64 should work but are untested; Windows on AArch64 is
 
 ## What is missing
 
-- **Sharing host directories.**
+- **Shared directories:** no extended attributes, pipes, sockets or devices in them;
+  on Windows, the guest cannot create symbolic links there either.
 - **Networking** beyond that: IPv6, connections to the guest, `ping`.
 - **Supplementary groups** of the user that an image names, the credentials in
   Docker's configuration, and cleaning up the image cache.

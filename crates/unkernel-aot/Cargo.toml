@@ -14,6 +14,8 @@ default = ["pull"]
 pull = ["unkernel-oci/registry"]
 
 [dependencies]
+cap-fs-ext = "4"
+cap-std = "4"
 corosensei = "0.3"
 getrandom = { version = "0.3", features = ["std"] }
 mio = { version = "1.2", features = ["net", "os-poll"] }
@@ -26,6 +28,9 @@ smoltcp = { version = "0.14", default-features = false, features = [
 ] }
 unkernel-kernel = { path = "../unkernel-kernel" }
 unkernel-oci = { path = "../unkernel-oci" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 flate2 = "1.1"

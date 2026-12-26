@@ -1,9 +1,9 @@
 //! Streams between the host and programs in the guest, over virtio's socket
 //! protocol (`AF_VSOCK`).
 //!
-//! The guest connects to ports of the host. Each of our ports takes one
-//! connection, once. Its two ends are the machine's thread, which carries
-//! packets, and a [`Stream`], for any other thread.
+//! The guest connects to ports of the host. Each of our ports takes as many
+//! connections as it has slots, each once. The two ends of one are the machine's
+//! thread, which carries packets, and a [`Stream`], for any other thread.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -42,7 +42,8 @@ pub struct Vsock {
 
 #[derive(Default)]
 struct State {
-    ports: BTreeMap<u32, Port>,
+    /// By number and slot.
+    ports: BTreeMap<(u32, u32), Port>,
     to_guest: VecDeque<Vec<u8>>,
     max_payload: u32,
     /// The guest was told to wait, and wants an interrupt when it can go on.
@@ -51,7 +52,7 @@ struct State {
     down: bool,
 }
 
-/// A port, and its connection. Counters are of bytes, and wrap.
+/// A slot of a port, and its connection. Counters are of bytes, and wrap.
 #[derive(Default)]
 struct Port {
     /// The guest's address, once it has connected.
@@ -180,9 +181,11 @@ impl State {
             return;
         }
         let Self { ports, to_guest, .. } = self;
-        let port = ports.get_mut(&h.dst.1).filter(|p| h.kind == TYPE_STREAM && !p.closed);
-        let known = port.filter(|p| p.peer.map_or(h.op == OP_REQUEST, |peer| peer == h.src));
-        let Some(port) = known else {
+        let slots = (h.dst.1, 0)..=(h.dst.1, u32::MAX);
+        let find = |peer| ports.range(slots.clone()).find(|(_, p)| !p.closed && p.peer == peer);
+        let known = find(Some(h.src)).or_else(|| find(None).filter(|_| h.op == OP_REQUEST));
+        let key = known.map(|(key, _)| *key).filter(|_| h.kind == TYPE_STREAM);
+        let Some(port) = key.and_then(|key| ports.get_mut(&key)) else {
             if h.op != OP_RST {
                 let (src, dst) = (h.dst, h.src);
                 let reset =
@@ -283,13 +286,14 @@ impl Port {
 /// The host's end of a connection. It can be used before the guest connects.
 pub struct Stream {
     shared: Arc<Shared>,
-    port: u32,
+    /// Its number and slot.
+    port: (u32, u32),
 }
 
 impl Stream {
     /// Opens a port for reading only.
     pub fn reader(shared: &Arc<Shared>, port: u32) -> Self {
-        Self::new(shared, port, Port { read_only: true, sent_all: true, ..Port::default() })
+        Self::new(shared, (port, 0), Port { read_only: true, sent_all: true, ..Port::default() })
     }
 
     /// Opens a port for writing. If there is `data`, that is all, and otherwise
@@ -298,14 +302,19 @@ impl Stream {
         let sent_all = data.is_some();
         Self::new(
             shared,
-            port,
+            (port, 0),
             Port { to_send: data.unwrap_or_default().into(), sent_all, ..Port::default() },
         )
     }
 
-    fn new(shared: &Arc<Shared>, number: u32, port: Port) -> Self {
-        shared.vsock.lock().ports.insert(number, port);
-        Self { shared: shared.clone(), port: number }
+    /// Opens a slot of a port for reading and writing.
+    pub fn both(shared: &Arc<Shared>, port: u32, slot: u32) -> Self {
+        Self::new(shared, (port, slot), Port::default())
+    }
+
+    fn new(shared: &Arc<Shared>, key: (u32, u32), port: Port) -> Self {
+        shared.vsock.lock().ports.insert(key, port);
+        Self { shared: shared.clone(), port: key }
     }
 
     /// Changes the port, and lets the guest know of what follows from that.
@@ -314,7 +323,7 @@ impl Stream {
         let port = ports.get_mut(&self.port).expect("ports are not removed");
         let before = to_guest.len();
         let result = f(port, to_guest);
-        port.advance(self.port, *max_payload, to_guest);
+        port.advance(self.port.0, *max_payload, to_guest);
         if to_guest.len() > before {
             // Takes another lock, which nobody holds while waiting for ours.
             self.shared.raise(IRQ_VSOCK);
@@ -347,7 +356,7 @@ impl Stream {
             let n = io::Read::read(&mut port.received, buf).expect("reading memory");
             port.taken = port.taken.wrapping_add(n as u32);
             if port.is_open() && port.taken.wrapping_sub(port.announced) >= BUFFER / 2 {
-                port.packet(self.port, OP_CREDIT_UPDATE, 0, &[], out);
+                port.packet(self.port.0, OP_CREDIT_UPDATE, 0, &[], out);
             }
             n
         })
@@ -382,7 +391,7 @@ impl Stream {
         let mut state = self.shared.vsock.lock();
         self.with(&mut state, |port, out| {
             if !port.closed {
-                port.reset(self.port, out);
+                port.reset(self.port.0, out);
             }
         });
     }
@@ -477,6 +486,33 @@ mod tests {
         while !raise {
             shared.vsock.receive(&mut raise).unwrap();
         }
+    }
+
+    #[test]
+    fn a_port_with_slots() {
+        let shared = started();
+        let streams = [0, 1].map(|slot| Stream::both(&shared, 1, slot));
+        let from = |src: u32, op, data: &[u8]| {
+            let mut header = packet(op, 0, data.len(), (10, 0));
+            header[16..20].copy_from_slice(&src.to_le_bytes());
+            assert!(shared.vsock.send(&header, data, &mut false));
+            received(&shared).iter().map(|(op, ..)| *op).collect::<Vec<_>>()
+        };
+        assert_eq!(from(7, OP_RW, b"x"), [OP_RST]);
+        assert_eq!(from(7, OP_REQUEST, b""), [OP_RESPONSE]);
+        assert_eq!(from(8, OP_REQUEST, b""), [OP_RESPONSE]);
+        assert_eq!(from(9, OP_REQUEST, b""), [OP_RST]);
+        assert_eq!((from(8, OP_RW, b"8"), from(7, OP_RW, b"7")), (vec![], vec![]));
+        let read = |stream: &Stream| {
+            let mut buf = [0];
+            stream.read(&mut buf);
+            buf[0]
+        };
+        assert_eq!(streams.each_ref().map(read), *b"78");
+        // A slot is used once.
+        streams[0].reset();
+        received(&shared);
+        assert_eq!(from(9, OP_REQUEST, b""), [OP_RST]);
     }
 
     #[test]

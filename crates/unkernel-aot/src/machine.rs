@@ -148,7 +148,7 @@ impl MachineBuilder {
             // The receiver is gone if the machine was dropped.
             let _ = tx.send(fiber::run(kernel, &current));
         })?;
-        Ok((Machine { shared, exit, ended: None, thread: Some(thread) }, extra))
+        Ok((Machine { shared, exit, ended: None, thread: Some(thread), servers: Vec::new() }, extra))
     }
 }
 
@@ -166,6 +166,8 @@ pub struct Machine {
     exit: mpsc::Receiver<Exit>,
     ended: Option<Exit>,
     thread: Option<JoinHandle<()>>,
+    /// Threads that serve the machine, and end after it.
+    pub(crate) servers: Vec<JoinHandle<()>>,
 }
 
 impl Machine {
@@ -219,10 +221,14 @@ impl Machine {
         self.ended.clone()
     }
 
-    fn finish(&mut self, exit: Option<Exit>) {
-        if let Some(thread) = self.thread.take() {
+    fn join(&mut self) {
+        for thread in self.thread.take().into_iter().chain(self.servers.drain(..)) {
             let _ = thread.join();
         }
+    }
+
+    fn finish(&mut self, exit: Option<Exit>) {
+        self.join();
         self.ended = Some(exit.unwrap_or_else(|| Exit::Trap("the machine's thread panicked".into())));
     }
 }
@@ -230,8 +236,6 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.shared.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.join();
     }
 }

@@ -29,7 +29,8 @@
 //!
 //! Nothing it was not given. It has its own memory, clocks, random numbers, a
 //! console, and the [`BlockDevice`]s you attach. It has no access to host files,
-//! and no network device, unless you allow destinations with [`Network`].
+//! except for directories that you [share](Command::share), and no network device,
+//! unless you allow destinations with [`Network`].
 //!
 //! # Licence
 //!
@@ -46,6 +47,7 @@ mod image;
 mod machine;
 mod mem;
 mod net;
+mod share;
 mod vsock;
 
 pub use child::{Child, ChildOutput, ChildStdin};

@@ -56,6 +56,7 @@ ip link set lo up
 mkdir dev/.unkernel-aot
 mount -o bind $own dev/.unkernel-aot
 ln $box $own/busybox
+[ "$shares" ] && ln $(readlink -f /usr/bin/kwbox) $own/kwbox
 chroot . /dev/.unkernel-aot/busybox sh /dev/.unkernel-aot/prepare || fail "the root file system cannot be prepared"
 umount dev/.unkernel-aot
 rmdir dev/.unkernel-aot
