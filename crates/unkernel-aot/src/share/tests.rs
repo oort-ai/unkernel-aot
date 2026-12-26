@@ -14,6 +14,29 @@ fn setup(name: &str) -> PathBuf {
     dir
 }
 
+/// Also if the guest took the permissions away.
+fn clean_up(dir: &Path) {
+    fn unlock(path: &Path) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        if metadata.is_symlink() {
+            return;
+        }
+        #[cfg(unix)]
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        #[cfg(windows)]
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+        if metadata.is_dir() {
+            fs::read_dir(path).unwrap().for_each(|entry| unlock(&entry.unwrap().path()));
+        }
+    }
+    unlock(dir);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn share(dir: &Path, writable: bool) -> [Share; 1] {
     [Share::open(&dir.join("shared"), writable).unwrap()]
 }
@@ -114,7 +137,7 @@ fn names_do_not_leave_the_directory() {
     // The directory itself stays.
     assert_eq!(c.call(TREMOVE, &[W(0)]), Err(Errno::BUSY));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[cfg(unix)]
@@ -160,7 +183,7 @@ fn links_do_not_leave_the_directory() {
 
     assert_eq!(fs::read(dir.join("secret")).unwrap(), b"secret");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[cfg(unix)]
@@ -174,7 +197,7 @@ fn pipes_do_not_block() {
     assert_eq!(c.walk(1, &["pipe"]), Ok(1));
     assert_eq!(c.call(TLOPEN, &[W(1), W(0)]), Err(Errno::ACCES));
     assert_eq!(c.call(TMKNOD, &[W(0), S(b"null"), W(0o20666), W(1), W(3), W(0)]), Err(Errno::PERM));
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[test]
@@ -204,7 +227,7 @@ fn read_only_means_that() {
     assert_eq!(c.call(TWRITE, &[W(1), D(0), W(1), B(0)]), Err(Errno::ROFS));
     assert_eq!(c.call(TREMOVE, &[W(1)]), Err(Errno::ROFS));
     assert_eq!(fs::read(dir.join("shared/file")).unwrap(), b"content");
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[test]
@@ -226,7 +249,7 @@ fn open_files_follow_renames_and_survive_removal() {
         assert_eq!(c.read(1), b"ab");
     }
     drop(c);
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[test]
@@ -249,7 +272,7 @@ fn what_a_guest_can_hold_is_limited() {
     let error = (10_000..).find_map(|fid| c.walk(fid, &[]).err());
     assert_eq!((error, c.0.fids.len()), (Some(Errno::NFILE), MAX_FIDS));
     drop(c);
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
 
 #[test]
@@ -300,5 +323,5 @@ fn survives_nonsense() {
     drop(session);
     assert_eq!(fs::read(dir.join("secret")).unwrap(), b"secret");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(dir).unwrap();
+    clean_up(&dir);
 }
