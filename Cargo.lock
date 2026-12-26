@@ -376,8 +376,6 @@ dependencies = [
 [[package]]
 name = "wasm2rs"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e281401e6d3d8004cb18cce994fbc3ff52cca62d6f03c038e7a262dc3af1971"
 dependencies = [
  "wasm-encoder",
  "wasmparser",

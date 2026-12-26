@@ -1,0 +1,18 @@
+# wasm2rs 0.8.1 with one change; see README.md.
+[package]
+name = "wasm2rs"
+version = "0.8.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Transpile WebAssembly binaries into standalone native Rust source code."
+repository = "https://github.com/hirosassa/wasm2rs"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features", "component-model", "hash-collections", "simd"] }

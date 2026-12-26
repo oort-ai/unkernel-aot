@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/unkernel-kernel", "crates/unkernel-aot", "xtask"]
+exclude = ["third_party"]
 # `xtask` must build before the kernel artifact has been fetched.
 default-members = ["crates/unkernel-aot"]
 

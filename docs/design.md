@@ -1,0 +1,127 @@
+# Design
+
+Decisions, and what they rest on. Measurements are from one Linux x86-64
+machine with 4 cores and 16 GB, rustc 1.100, with `unkernel` 0.3.0-261211 and
+`wasm2rs` 0.8.1.
+
+## The module
+
+`unkernel.wasm` is the single-CPU kernel. Validation passes with WebAssembly 2.0
+features only: no threads, no memory64, no exceptions. (Pointers are 64-bit
+integers in the code, and are wrapped to 32 bits at each access.)
+
+- 15,849 functions, 7.5 MB of code, 36 data segments.
+- Imports: `env.memory`, 13 WASI preview 1 functions, and 70 functions of the
+  module `unkernel`, mostly device drivers.
+- Exports: `_start`, `ret_from_fork`, `kw_resume` (snapshots), `kw_abi_version`,
+  the function table, and the addresses `wasm_host_irqs`, `linux_banner`, `_end`
+  and `kw_prof`.
+- Custom sections carry the initramfs, the command line, and a patch that makes
+  the multi-CPU kernel. We use the first two.
+
+The interface has no specification that we found; the npm package's JavaScript
+host is the reference for the semantics here.
+
+## Backend: wasm2rs
+
+| | wasm2rs | WABT `wasm2c` 1.0.34 |
+|---|---|---|
+| Translates the kernel | yes | yes |
+| Time to translate | 0.45 s | 2.6 s |
+| Output | 1.44 M lines of Rust | 4.0 M lines of C |
+| Needs a C compiler | no | yes |
+
+Both work, so the deciding point is that wasm2rs keeps the build to Cargo alone,
+on every platform. We compiled the C (505 CPU seconds with `clang -O2`) but did
+not run it, so there is no comparison of speed at run time.
+
+Because translation takes under a second, `build.rs` does it on every build.
+There is no generated code to check in or publish, and nothing under the GPL in
+the repository.
+
+### Making it compile
+
+- **One concrete host type.** The generated `Instance<H>` is generic. Used from
+  another crate, it would be compiled again there, for minutes, on each change.
+  `unkernel-kernel` instantiates it with its own `Host`. Guest memory is a field
+  of `Host`, since each load and store goes through it; only host calls are
+  dynamic.
+- **Parallel code generation.** With `cgu`, functions are free functions in one
+  module per file, and rustc gives each module a codegen unit.
+- **The JIT's emitter is a stub.** kwemu can compile hot guest code to
+  WebAssembly, for the host to instantiate. Its function `emitOp` has 110,000
+  instructions, and LLVM had not finished with it after 8 minutes. We report no JIT
+  (`kw_host_jit_caps` returns 0), and only the JIT calls it, so `build.rs`
+  replaces its body with `unreachable`. A build now takes 1 to 3.5 minutes, and
+  5.7 GB of memory at its peak.
+
+### Making it fast
+
+Guest programs run in kwemu's interpreter, the function `kw_run`, so its code
+decides the speed. It nests about 180 blocks. wasm2rs flattens anything deeper
+than 40 into a `match` in a loop, which put two dispatches and many spills in
+each guest instruction. We carry a [copy of wasm2rs](../third_party/wasm2rs) that
+keeps the nesting; it differs in that one constant.
+
+| Workload, with a boot | Flattened | Nested | Node 24, no JIT | Node 24, JIT |
+|---|---|---|---|---|
+| Shell loop, 20,000 turns | 19.3 s | 2.6 s | 2.7 s | 1.3 s |
+| `sha256sum` of 1 MiB | 3.6 s | 0.29 s | 0.29 s | 0.11 s |
+
+The Node columns are the upstream package on the same machine, and leave out the
+boot. LLVM's own pass for this (`-enable-dfa-jump-thread`) made no difference.
+
+Booting, running `true` and powering off takes 34 ms (median of 20 runs of
+`cargo run --release --example bench`).
+
+## Host calls
+
+wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's
+stdout and `path_open` to its files. That is the opposite of default deny.
+`build.rs` renames the import module, which turns these into plain imports that
+[`host.rs`](../crates/unkernel-aot/src/host.rs) implements against nothing but
+the machine's own state.
+
+Drivers of devices that we do not have answer `-ENODEV` to `init`. If the kernel
+calls one of their other functions all the same, the machine ends with a trap.
+
+## Tasks
+
+A WebAssembly module cannot switch its call stack, so the kernel calls
+`wasm_switch_to(prev, next, is_new, prev_dead)`, and the host has to come back
+from that call when `prev` runs next. The JavaScript host uses JSPI. We use
+stackful coroutines, from [corosensei](https://github.com/Amanieu/corosensei): it
+has guard pages, and lets a panic (a trap) through to the scheduler. It supports
+Linux and macOS on x86-64 and AArch64, and Windows on x86-64. **It does not
+support Windows on AArch64**, so neither do we.
+
+[`fiber.rs`](../crates/unkernel-aot/src/fiber.rs) is the scheduler. A machine is
+one thread. A task gives up the thread by yielding what it wants to its
+scheduler, which resumes `next`, or starts it on a new stack.
+
+Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB.
+
+All fibers hold the same `&mut Instance` on their stacks, though only one runs at
+a time. Rust's aliasing model does not bless that. It holds in practice because a
+fiber is suspended only inside a call that the optimiser cannot see through, and
+that the instance's address was passed to.
+
+## Interrupts and time
+
+The kernel reads pending host interrupts from a word in its memory. Another
+thread must not write there while the kernel runs, so `Machine::write` sets a
+bit in an atomic, and the machine's thread moves it into guest memory at the
+kernel's next `clock_time_get`, `poll_oneoff` or `sched_yield`. A busy guest gets
+there too, by its timer: a test stops a guest that spins.
+
+When all tasks sleep, the kernel calls `poll_oneoff`, and the thread waits on a
+condition variable, using no CPU.
+
+## Running a command
+
+`Command` appends a second cpio archive to the bundled initramfs, with an init
+script, stdin, and the caller's files. The script writes the exit code, stdout
+and stderr to a sparse in-memory disk, which the host reads after power-off. The
+streams stay separate and binary-safe, which the console, a terminal, would not
+allow. The price is that the output comes at the end. Streaming needs the vsock
+driver.

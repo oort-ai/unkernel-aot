@@ -12,7 +12,8 @@ publish = false
 
 [lib]
 doctest = false
+test = false
 
 [build-dependencies]
-wasm2rs = { version = "=0.8.1", default-features = false }
+wasm2rs = { path = "../../third_party/wasm2rs" }
 wasmparser = "0.264"

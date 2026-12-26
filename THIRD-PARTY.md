@@ -1,8 +1,12 @@
 # Licences
 
 The source files in this repository are under **MIT OR Apache-2.0**
-([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)), except
-`LICENSE-GPL-2.0`, which is the text of that licence.
+([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)), except for:
+
+- `third_party/wasm2rs`, a build tool: MIT, copyright 2026 hirosassa
+  ([LICENSE](third_party/wasm2rs/LICENSE)). Snippets of its runtime support are
+  part of the code it generates.
+- `LICENSE-GPL-2.0`, the text of that licence.
 
 **What you build from them is not.** `cargo xtask fetch` downloads a kernel, and
 `crates/unkernel-kernel/build.rs` translates it to Rust and embeds it in your

@@ -52,13 +52,15 @@ The guest can reach what you give it and nothing else. It has no network device
 and does not see host files. Its memory is one buffer, and every access to it is
 bounds-checked; a kernel that goes wrong ends as `Exit::Trap`.
 
-Programs and images must be `linux/arm64`, on every host.
+Programs and images must be `linux/arm64`, on every host. Hosts are meant to be
+Linux and macOS on x86-64 and AArch64, and Windows on x86-64. So far only Linux
+on x86-64 has been tested.
 
 ## How it works
 
 | Crate | |
 |---|---|
-| `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with [wasm2rs](https://github.com/hirosassa/wasm2rs). Holds the generated code only, so that it is compiled once. |
+| `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
 | `unkernel-aot` | The runtime: host calls, task switching, disks, `Machine`, `Command`. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -73,8 +75,10 @@ Programs and images must be `linux/arm64`, on every host.
   live, but it is a terminal.
 - **Snapshots.**
 - **More than one CPU** per machine. Machines run in parallel with each other.
-- **Speed**: guest programs are interpreted. unkernel's JIT needs a WebAssembly
-  engine on the host, which is what this project leaves out.
+- **Speed**: a boot takes about 35 ms, but guest programs are interpreted, as
+  fast as upstream's interpreter in Node and 2 to 3 times slower than its JIT.
+  That JIT needs a WebAssembly engine on the host, which is what this project
+  leaves out.
 - **A native stack overflow in the kernel ends the host process.** Each kernel
   task has 1 MiB of native stack with a guard page. Linux bounds its own stack
   use, but nothing here proves that a hostile guest cannot reach the guard, so
