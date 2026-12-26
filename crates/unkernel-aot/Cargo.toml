@@ -1,0 +1,14 @@
+[package]
+name = "unkernel-aot"
+description = "In-process, rootless Linux machines for Rust, without a hypervisor or a WebAssembly engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+corosensei = "0.3"
+getrandom = "0.3"
+unkernel-kernel = { path = "../unkernel-kernel" }

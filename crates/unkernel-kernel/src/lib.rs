@@ -1,0 +1,123 @@
+//! The unkernel Linux kernel (`arch/wasm`), transpiled ahead of time to Rust.
+//!
+//! This crate holds the generated code and nothing else, so that it is compiled
+//! once: the generated `Instance` is generic over its host, and is instantiated
+//! here with the concrete [`Host`]. The policy (what a host call does) lives
+//! behind [`HostCalls`], in the `unkernel-aot` crate.
+//!
+//! The compiled form of this crate contains Linux and is **GPL-2.0-only**.
+
+#[allow(warnings, clippy::all)]
+mod kernel {
+    include!(concat!(env!("OUT_DIR"), "/kernel/lib.rs"));
+}
+
+pub use kernel::Wasm2RsTrap as Trap;
+
+/// The initramfs that unkernel bundles: an uncompressed `newc` cpio archive
+/// with busybox.
+pub static INITRD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initrd.cpio"));
+
+/// The kernel command line that goes with [`INITRD`].
+pub static CMDLINE: &str = include_str!(concat!(env!("OUT_DIR"), "/cmdline.txt"));
+
+pub const PAGE_SIZE: usize = 65536;
+
+/// The host interface of the kernel. Pointers are offsets into `mem`, the
+/// guest's memory, and come from the guest: check them.
+///
+/// `clock_time_get` to `fd_filestat_get` are WASI preview 1 calls and return a
+/// WASI errno. The drivers return 0 or a negative Linux errno.
+#[allow(clippy::too_many_arguments)]
+pub trait HostCalls {
+    /// Parks the running task `prev` and runs `next`: resumes it, or if
+    /// `is_new`, calls [`Kernel::ret_from_fork`] on a new stack. Returns when
+    /// `prev` is switched to again, with the task that did so. If `prev_dead`,
+    /// it never returns and the stack can be dropped.
+    fn switch_to(&mut self, mem: &mut [u8], prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64;
+
+    fn console_size(&mut self, mem: &mut [u8]) -> i32;
+    fn block_info(&mut self, mem: &mut [u8], dev: i32, info: i64) -> i32;
+    fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32;
+
+    fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32;
+    fn clock_time_get(&mut self, mem: &mut [u8], id: i32, precision: i64, time: i32) -> i32;
+    /// Must not return.
+    fn proc_exit(&mut self, mem: &mut [u8], code: i32);
+    fn fd_write(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nwritten: i32) -> i32;
+    fn fd_read(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nread: i32) -> i32;
+    fn poll_oneoff(&mut self, mem: &mut [u8], subs: i32, events: i32, n: i32, nevents: i32) -> i32;
+    fn sched_yield(&mut self, mem: &mut [u8]) -> i32;
+    fn args_sizes_get(&mut self, mem: &mut [u8], argc: i32, size: i32) -> i32;
+    fn args_get(&mut self, mem: &mut [u8], argv: i32, buf: i32) -> i32;
+    fn fd_prestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32;
+    fn path_open(
+        &mut self,
+        mem: &mut [u8],
+        dirfd: i32,
+        dirflags: i32,
+        path: i32,
+        path_len: i32,
+        oflags: i32,
+        rights_base: i64,
+        rights_inheriting: i64,
+        fdflags: i32,
+        opened: i32,
+    ) -> i32;
+    fn fd_close(&mut self, mem: &mut [u8], fd: i32) -> i32;
+    fn fd_filestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32;
+}
+
+/// The memory is a field, not a method of `dyn HostCalls`: every guest load and
+/// store goes through it.
+struct Host {
+    memory: Vec<u8>,
+    calls: Box<dyn HostCalls>,
+}
+
+include!(concat!(env!("OUT_DIR"), "/host_impl.rs"));
+
+/// The kernel used a device whose `init` said that it is absent.
+#[cold]
+fn absent_device(import: &str) -> ! {
+    panic!("the kernel called {import}, of a device this host does not have")
+}
+
+/// An instantiated kernel.
+pub struct Kernel {
+    instance: kernel::Instance<Host>,
+}
+
+impl Kernel {
+    /// Instantiates the kernel in `pages` pages (of 64 KiB) of zeroed memory,
+    /// which is all it will ever have.
+    ///
+    /// # Panics
+    ///
+    /// If there are not enough pages for the kernel image, or more than 65536.
+    pub fn new(pages: usize, calls: Box<dyn HostCalls>) -> Self {
+        assert!(pages <= 65536, "the guest is limited to 4 GiB");
+        let memory = vec![0; pages * PAGE_SIZE];
+        Self { instance: kernel::Instance::new(Host { memory, calls }) }
+    }
+
+    /// Boots. Does not return: the kernel ends through [`HostCalls::proc_exit`].
+    pub fn start(&mut self) {
+        self.instance._start();
+    }
+
+    /// The first code of a new task. Does not return.
+    pub fn ret_from_fork(&mut self, prev: i64, next: i64) {
+        self.instance.ret_from_fork(prev, next);
+    }
+
+    /// The address of the 32-bit word of pending host interrupts.
+    pub fn irq_word(&self) -> usize {
+        self.instance.wasm_host_irqs() as usize
+    }
+
+    /// The end of the kernel image in memory.
+    pub fn image_end(&self) -> usize {
+        self.instance._end() as usize
+    }
+}

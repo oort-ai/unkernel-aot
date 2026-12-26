@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/unkernel-kernel", "crates/unkernel-aot", "xtask"]
+# `xtask` must build before the kernel artifact has been fetched.
+default-members = ["crates/unkernel-aot"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+repository = "https://github.com/oort-ai/unkernel-aot"
+
+# The transpiled kernel is unusably slow without optimisation, so it is always
+# optimised, also in dev and test builds.
+[profile.dev.package.unkernel-kernel]
+opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.unkernel-kernel]
+opt-level = 3
+debug = false

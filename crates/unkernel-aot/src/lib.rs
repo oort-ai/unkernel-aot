@@ -1,0 +1,88 @@
+//! In-process Linux machines: a real Linux kernel, compiled into your binary.
+//!
+//! The kernel is [unkernel](https://github.com/pithings/unkernel), Linux for
+//! `arch/wasm` with an AArch64 user-space emulator, transpiled ahead of time to
+//! Rust. There is no WebAssembly engine, no hypervisor and no root at run time.
+//!
+//! Run a program and collect what it wrote:
+//!
+//! ```no_run
+//! let out = unkernel_aot::Command::new("uname").arg("-m").output()?;
+//! assert_eq!(out.stdout, b"aarch64\n");
+//! # Ok::<(), unkernel_aot::Error>(())
+//! ```
+//!
+//! Or drive the machine's console with [`Machine`].
+//!
+//! # What the guest can reach
+//!
+//! Nothing it was not given. It has its own memory, clocks, random numbers, a
+//! console, and the [`BlockDevice`]s you attach. There is no network device and
+//! no access to host files.
+//!
+//! # Licence
+//!
+//! This crate is MIT OR Apache-2.0, but a binary that links it contains Linux,
+//! which is GPL-2.0-only. See `THIRD-PARTY.md` in the repository.
+
+mod command;
+mod cpio;
+mod disk;
+mod fiber;
+mod host;
+mod machine;
+mod mem;
+
+pub use command::{Command, Output};
+pub use disk::{BlockDevice, FileDisk, MemDisk};
+pub use machine::{Exit, Machine, MachineBuilder};
+
+/// Why a machine could not be started, or a [`Command`] gave no output.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The configuration cannot work.
+    Config(String),
+    /// The host refused a resource (a thread).
+    Io(std::io::Error),
+    /// The command did not finish in the time it was given.
+    TimedOut,
+    /// The machine ended before the command reported a result.
+    Machine {
+        exit: Exit,
+        /// The end of what the machine wrote to its console.
+        console: String,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Config(why) => f.write_str(why),
+            Error::Io(e) => e.fmt(f),
+            Error::TimedOut => f.write_str("the command timed out"),
+            Error::Machine { exit, console } => {
+                write!(f, "the machine ended without a result ({exit})")?;
+                if !console.is_empty() {
+                    write!(f, "; its console ends with:\n{console}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}

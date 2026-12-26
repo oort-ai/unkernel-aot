@@ -1,0 +1,18 @@
+[package]
+name = "unkernel-kernel"
+description = "The unkernel Linux kernel, transpiled from WebAssembly to Rust at build time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+# The sources in this directory are MIT OR Apache-2.0. What the build produces
+# contains the Linux kernel, which is GPL-2.0-only. See THIRD-PARTY.md.
+license = "(MIT OR Apache-2.0) AND GPL-2.0-only"
+publish = false
+
+[lib]
+doctest = false
+
+[build-dependencies]
+wasm2rs = { version = "=0.8.1", default-features = false }
+wasmparser = "0.264"
