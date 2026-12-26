@@ -17,6 +17,11 @@ put() {
 	echo "127.0.0.1 localhost" > /etc/hosts
 	echo "::1 localhost" >> /etc/hosts
 }
+[ "$network" ] && {
+	# It may be a link to something that is not there.
+	$box rm -f /etc/resolv.conf
+	echo "nameserver 10.0.2.3" > /etc/resolv.conf
+}
 put_files
 
 is_number() {

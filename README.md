@@ -26,7 +26,7 @@ child.stdout.take().unwrap().read_to_string(&mut text)?;
 assert_eq!((text.as_str(), child.wait()?), ("hello", 0));
 ```
 
-**Status: early.** It runs programs from OCI images, but without a network; see
+**Status: early.** It runs programs from OCI images; see
 [what is missing](#what-is-missing).
 
 ## Try it
@@ -56,6 +56,10 @@ cargo run --release --example shell
 cargo run --release --example oci -- alpine:3.22 cat /etc/os-release
 ```
 
+```bash
+cargo run --release --example oci -- --net all alpine:3.22 wget -qO- https://example.com
+```
+
 The first build takes minutes and about 6 GB of memory, nearly all of it for one
 crate, `unkernel-kernel`. Later builds reuse it.
 
@@ -78,8 +82,23 @@ machines that use it. Images for anything but `linux/arm64` are refused.
 to read and type on, disks (`MemDisk`, `FileDisk`, or your own `BlockDevice`),
 the kernel command line, and the initramfs.
 
-The guest can reach what you give it and nothing else. It has no network device
-and does not see host files. Its memory is one buffer, and every access to it is
+[`Network`](crates/unkernel-aot/src/net/policy.rs) is what a machine can connect
+to. By default that is nothing:
+
+```rust
+// Only these. Everything else is refused, and other names do not exist.
+command.network(Network::new().allow("pypi.org:443").allow("*.pythonhosted.org"))
+// Everything that the host can reach, except its own loopback interface and
+// link-local addresses, such as the metadata service of a cloud.
+command.network(Network::all())
+// A server on this host's 127.0.0.1. The guest connects to `host.internal:8080`.
+command.network(Network::new().allow("host.internal:8080"))
+```
+
+It needs no privileges. It carries TCP and UDP over IPv4, and connections that the
+guest makes, not ones to the guest.
+
+The guest can reach what you give it and nothing else. It does not see host files. Its memory is one buffer, and every access to it is
 bounds-checked; a kernel that goes wrong ends as `Exit::Trap`.
 
 ### Images without a registry
@@ -107,7 +126,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | Crate | |
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
-| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, `Machine`, `Command`, `Image`. |
+| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, the network, `Machine`, `Command`, `Image`. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -115,7 +134,8 @@ on x86-64 should work but are untested; Windows on AArch64 is
 
 ## What is missing
 
-- **Networking**, and sharing host directories.
+- **Sharing host directories.**
+- **Networking** beyond that: IPv6, connections to the guest, `ping`.
 - **Supplementary groups** of the user that an image names, the credentials in
   Docker's configuration, and cleaning up the image cache.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a

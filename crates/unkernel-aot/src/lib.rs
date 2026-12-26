@@ -28,8 +28,8 @@
 //! # What the guest can reach
 //!
 //! Nothing it was not given. It has its own memory, clocks, random numbers, a
-//! console, and the [`BlockDevice`]s you attach. There is no network device and
-//! no access to host files.
+//! console, and the [`BlockDevice`]s you attach. It has no access to host files,
+//! and no network device, unless you allow destinations with [`Network`].
 //!
 //! # Licence
 //!
@@ -45,6 +45,7 @@ mod host;
 mod image;
 mod machine;
 mod mem;
+mod net;
 mod vsock;
 
 pub use child::{Child, ChildOutput, ChildStdin};
@@ -52,6 +53,7 @@ pub use command::{Command, Output};
 pub use disk::{BlockDevice, FileDisk, MemDisk};
 pub use image::Image;
 pub use machine::{Exit, Machine, MachineBuilder};
+pub use net::Network;
 pub use unkernel_oci;
 
 /// Why a machine could not be started, or a [`Command`] gave no output.

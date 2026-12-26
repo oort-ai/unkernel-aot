@@ -10,13 +10,20 @@ publish = false
 
 [features]
 default = ["pull"]
-# `Image::pull`. Without it, nothing here uses the network, or needs a C compiler
-# to build.
+# `Image::pull`. Without it, nothing here needs a C compiler to build.
 pull = ["unkernel-oci/registry"]
 
 [dependencies]
 corosensei = "0.3"
-getrandom = "0.3"
+getrandom = { version = "0.3", features = ["std"] }
+mio = { version = "1.2", features = ["net", "os-poll"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-tcp-pause-synack",
+    "std",
+] }
 unkernel-kernel = { path = "../unkernel-kernel" }
 unkernel-oci = { path = "../unkernel-oci" }
 

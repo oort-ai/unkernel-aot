@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use unkernel_kernel::{Kernel, PAGE_SIZE};
 
 use crate::host::{ConsoleSink, HostState, Shared};
-use crate::{BlockDevice, Error, fiber};
+use crate::net::{self, Policy};
+use crate::{BlockDevice, Error, Network, fiber};
 
 /// Room that the kernel needs besides its image and the initramfs.
 const MIN_FREE: usize = 32 << 20;
@@ -48,6 +49,7 @@ pub struct MachineBuilder {
     initrd: Vec<u8>,
     console: ConsoleSink,
     disks: Vec<Box<dyn BlockDevice>>,
+    network: Network,
     timeout: Option<Duration>,
 }
 
@@ -81,6 +83,14 @@ impl MachineBuilder {
     /// Attaches a disk: the first is `/dev/wda`, then `/dev/wdb`, up to 16.
     pub fn disk(mut self, disk: impl BlockDevice + 'static) -> Self {
         self.disks.push(Box::new(disk));
+        self
+    }
+
+    /// Attaches a network device, `eth0`, with which the guest can reach what
+    /// `network` allows. If that is nothing, there is no device. The guest can get
+    /// its address by DHCP, as the bundled initramfs does.
+    pub fn network(mut self, network: Network) -> Self {
+        self.network = network;
         self
     }
 
@@ -118,13 +128,17 @@ impl MachineBuilder {
         }
 
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
-        let shared = Arc::new(Shared::new(deadline));
+        let shared = match Policy::new(&self.network)? {
+            Some(policy) => net::start(policy, |link| Arc::new(Shared::new(deadline, Some(link))))?,
+            None => Arc::new(Shared::new(deadline, None)),
+        };
+        // From here on, also if the thread cannot be started, or panics.
+        let down = ShutDown(shared.clone());
         let extra = setup(&shared);
         let (tx, exit) = mpsc::channel();
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
-            // Also if this thread panics.
-            let _down = ShutDown(for_thread.clone());
+            let _down = down;
             let host = HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks);
             let current = host.current.clone();
             let irq_word = host.irq_word.clone();
@@ -138,12 +152,11 @@ impl MachineBuilder {
     }
 }
 
-/// Lets go of those who wait for the machine's streams.
 struct ShutDown(Arc<Shared>);
 
 impl Drop for ShutDown {
     fn drop(&mut self) {
-        self.0.vsock.shut_down();
+        self.0.shut_down();
     }
 }
 
@@ -165,6 +178,7 @@ impl Machine {
             initrd: unkernel_kernel::INITRD.to_vec(),
             console: Box::new(|_| {}),
             disks: Vec::new(),
+            network: Network::new(),
             timeout: None,
         }
     }

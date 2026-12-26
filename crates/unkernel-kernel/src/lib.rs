@@ -39,6 +39,13 @@ pub trait HostCalls {
     fn console_size(&mut self, mem: &mut [u8]) -> i32;
     fn block_info(&mut self, mem: &mut [u8], dev: i32, info: i64) -> i32;
     fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32;
+    /// Writes the network device's address, of 6 bytes, to `mac`.
+    fn net_init(&mut self, mem: &mut [u8], mac: i64) -> i64;
+    fn net_send(&mut self, mem: &mut [u8], buf: i64, len: i64) -> i64;
+    /// The size of the frame that `net_recv` returns next, or 0.
+    fn net_rx_len(&mut self, mem: &mut [u8]) -> i64;
+    /// Returns the frame's size. If `buf` is 0, the frame is dropped.
+    fn net_recv(&mut self, mem: &mut [u8], buf: i64, max: i64) -> i64;
     fn vsock_init(&mut self, mem: &mut [u8], guest_cid: i32, max_packet: i32) -> i32;
     fn vsock_send(&mut self, mem: &mut [u8], header: i64, data: i64, len: i32) -> i32;
     /// The size of the packet that `vsock_recv` returns next, or 0.

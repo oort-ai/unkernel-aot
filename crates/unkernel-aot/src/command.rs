@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::child::{Child, ChildOutput, ChildStdin};
 use crate::vsock::Stream;
-use crate::{Error, Image, Machine, cpio};
+use crate::{Error, Image, Machine, Network, cpio};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
@@ -23,6 +23,7 @@ pub struct Command {
     image: Option<Image>,
     stdin: Stdin,
     files: Vec<(String, u32, Vec<u8>)>,
+    network: Network,
     memory_mib: usize,
     timeout: Option<Duration>,
     max_output: usize,
@@ -77,6 +78,7 @@ impl Command {
             image: None,
             stdin: Stdin::Null,
             files: Vec::new(),
+            network: Network::new(),
             memory_mib: 256,
             timeout: None,
             max_output: 256 << 20,
@@ -143,6 +145,12 @@ impl Command {
         self
     }
 
+    /// What the program can connect to (default: nothing).
+    pub fn network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
+    }
+
     /// The machine's memory, which also holds the files that you add and that the
     /// program writes (default 256 MiB).
     pub fn memory_mib(mut self, mib: usize) -> Self {
@@ -200,6 +208,7 @@ impl Command {
         if let Some(image) = &self.image {
             machine = machine.disk(image.disk());
         }
+        machine = machine.network(self.network.clone());
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
         }
@@ -236,7 +245,14 @@ impl Command {
         let mut out = String::new();
         let image = if self.image.is_some() { "1" } else { "" };
         let stdin = if let Stdin::Null = self.stdin { "" } else { "1" };
-        for (name, value) in [("image", image), ("stdin", stdin), ("cwd", &self.cwd), ("user", &self.user)] {
+        let network = if self.network == Network::new() { "" } else { "1" };
+        for (name, value) in [
+            ("image", image),
+            ("stdin", stdin),
+            ("network", network),
+            ("cwd", &self.cwd),
+            ("user", &self.user),
+        ] {
             out += &format!("{name}={}\n", quote(value)?);
         }
         out += "put_files() {\n:\n";

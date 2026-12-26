@@ -143,6 +143,47 @@ the host allocate by writing. `Command::output` has a limit of its own.
 
 Piping 200 MB through `cat` in the guest, in and out, takes about 0.5 s.
 
+## Network
+
+The guest has an Ethernet device, and the cable ends in this process, as in QEMU's
+user network, whose addresses we use: the guest is 10.0.2.15, the gateway
+10.0.2.2, the DNS server 10.0.2.3. A thread per machine
+([`stack.rs`](../crates/unkernel-aot/src/net/stack.rs)) relays between the guest's
+packets and ordinary sockets of the host. That needs no privileges and no set-up,
+and is the same on all three systems.
+
+- **TCP** ends at [smoltcp](https://github.com/smoltcp-rs/smoltcp), whatever its
+  destination. The guest's SYN is answered once the host has connected, so that
+  the guest sees a refused connection as one. Each side has 128 KiB of buffer; if
+  that is full, the sender waits.
+- **UDP** gets a host socket for each pair of guest port and destination, until it
+  has been idle for a minute.
+- **DNS** goes to the host's own resolver (`getaddrinfo`), with its configuration.
+  It answers queries for IPv4 addresses; to others, it says that there is no such
+  record.
+- A machine has at most 128 TCP connections, 32 UDP sockets and 16 lookups at a
+  time, because they are file descriptors and memory of the host's process.
+
+What is allowed is decided in
+[`policy.rs`](../crates/unkernel-aot/src/net/policy.rs), when the guest connects:
+
+- **By address, not by what is said.** Allowing a name allows the addresses that we
+  gave the guest for it. We do not read TLS, so the guest can reach other sites at
+  the same address. If that matters, put a proxy on the host and allow only
+  `host.internal`.
+- **Names that are not allowed are not looked up**, so that DNS does not carry data
+  out. Names below an allowed `*.example.com` are, and its owner sees them.
+- **The host's loopback interface has its own name.** Many services there trust
+  whoever can connect. No other address or name leads there, also not a name that
+  its owner points to 127.0.0.1.
+- **Link-local addresses need a rule of their own**, also with `Network::all()`:
+  169.254.169.254 gives a cloud machine's credentials to whoever asks.
+
+Packets are up to 15,000 bytes, ten times those of Ethernet. On a server in this
+container, a guest received 100 MB at about 1.2 GB/s (0.1 with 1,500) and sent at
+1.5 GB/s; one byte there and back takes about 90 µs. TLS and the like run in the
+interpreter, and are much slower than that.
+
 ## Images
 
 ```

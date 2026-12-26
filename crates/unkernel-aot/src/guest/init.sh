@@ -45,6 +45,11 @@ mkdir -p dev/pts dev/shm
 mount -t devpts -o nosuid,noexec,mode=620,ptmxmode=666 devpts dev/pts
 mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs dev/shm
 ip link set lo up
+[ "$network" ] && {
+	ip link set eth0 mtu 15000 up
+	ip addr add 10.0.2.15/24 dev eth0
+	ip route add default via 10.0.2.2
+}
 
 # The rest deals with paths of the image, which must be followed with the image
 # as the root. Its own shell, if it has one, is not involved.

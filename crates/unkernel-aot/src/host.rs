@@ -1,5 +1,5 @@
-//! The kernel's host calls: a small WASI preview 1, and the block and socket
-//! drivers.
+//! The kernel's host calls: a small WASI preview 1, and the block, network
+//! and socket drivers.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -13,6 +13,7 @@ use unkernel_kernel::HostCalls;
 
 use crate::fiber::Current;
 use crate::mem::{self, Fault};
+use crate::net::{self, Link};
 use crate::vsock::{self, Vsock};
 use crate::{BlockDevice, Exit};
 
@@ -39,6 +40,7 @@ const EOPNOTSUPP: i32 = 95;
 
 /// The bit of the interrupt word for console input and size changes.
 const IRQ_CONSOLE: u32 = 1 << 1;
+pub const IRQ_NET: u32 = 1 << 2;
 pub const IRQ_VSOCK: u32 = 1 << 6;
 
 /// The exit code of a kernel panic, whose message is on stderr.
@@ -62,11 +64,21 @@ pub struct Shared {
     /// When the machine stops itself.
     deadline: Option<Instant>,
     pub vsock: Vsock,
+    /// If the machine has a network device.
+    pub net: Option<Link>,
 }
 
 impl Shared {
-    pub fn new(deadline: Option<Instant>) -> Self {
-        Self { deadline, ..Self::default() }
+    pub fn new(deadline: Option<Instant>, net: Option<Link>) -> Self {
+        Self { deadline, net, ..Self::default() }
+    }
+
+    /// The machine has ended. Lets go of what depends on it.
+    pub fn shut_down(&self) {
+        self.vsock.shut_down();
+        if let Some(net) = &self.net {
+            net.shut_down();
+        }
     }
 
     fn input(&self) -> MutexGuard<'_, VecDeque<u8>> {
@@ -466,6 +478,37 @@ impl HostCalls for HostState {
 
     fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32 {
         self.try_block_submit(mem, req as usize).unwrap_or(-EFAULT)
+    }
+
+    fn net_init(&mut self, mem: &mut [u8], mac: i64) -> i64 {
+        if self.shared.net.is_none() {
+            return -i64::from(ENODEV);
+        }
+        let Ok(out) = mem::slice_mut(mem, mac as usize, 6) else { return -i64::from(EFAULT) };
+        out.copy_from_slice(&net::GUEST_MAC);
+        0
+    }
+
+    fn net_send(&mut self, mem: &mut [u8], buf: i64, len: i64) -> i64 {
+        let Ok(frame) = mem::slice(mem, buf as usize, len as usize) else { return -i64::from(EFAULT) };
+        if let Some(net) = &self.shared.net {
+            net.send(frame);
+        }
+        len
+    }
+
+    fn net_rx_len(&mut self, _: &mut [u8]) -> i64 {
+        self.shared.net.as_ref().map_or(0, |net| net.next_len() as i64)
+    }
+
+    fn net_recv(&mut self, mem: &mut [u8], buf: i64, max: i64) -> i64 {
+        let Some(frame) = self.shared.net.as_ref().and_then(Link::receive) else { return 0 };
+        if buf != 0 {
+            let n = frame.len().min(max as usize);
+            let Ok(out) = mem::slice_mut(mem, buf as usize, n) else { return -i64::from(EFAULT) };
+            out.copy_from_slice(&frame[..n]);
+        }
+        frame.len() as i64
     }
 
     fn vsock_init(&mut self, _: &mut [u8], _guest_cid: i32, max_packet: i32) -> i32 {
