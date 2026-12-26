@@ -8,6 +8,7 @@ use unkernel_kernel::{Kernel, PAGE_SIZE};
 
 use crate::host::{ConsoleSink, HostState, Shared};
 use crate::net::{self, Policy};
+use crate::snapshot::{Disk, Snapshot};
 use crate::{BlockDevice, Error, Network, fiber};
 
 /// Room that the kernel needs besides its image and the initramfs.
@@ -24,7 +25,7 @@ pub enum Exit {
     /// The kernel did something undefined, such as an access outside its
     /// memory. The host process is unharmed.
     Trap(String),
-    /// [`Machine::stop`] was called, or the machine was dropped.
+    /// [`Machine::stop`] or [`Machine::suspend`] was called, or the machine was dropped.
     Stopped,
     /// The time from [`MachineBuilder::timeout`] was up.
     TimedOut,
@@ -51,6 +52,9 @@ pub struct MachineBuilder {
     disks: Vec<Box<dyn BlockDevice>>,
     network: Network,
     timeout: Option<Duration>,
+    restored: Option<Snapshot>,
+    /// Whether that is of a `Child`.
+    program: bool,
     #[cfg(feature = "jit")]
     pub(crate) jit: Option<crate::jit::Start>,
 }
@@ -115,7 +119,10 @@ impl MachineBuilder {
     }
 
     /// `setup` runs before the machine does.
-    pub(crate) fn spawn_with<T>(self, setup: impl FnOnce(&Arc<Shared>) -> T) -> Result<(Machine, T), Error> {
+    pub(crate) fn spawn_with<T>(
+        mut self,
+        setup: impl FnOnce(&Arc<Shared>) -> T,
+    ) -> Result<(Machine, T), Error> {
         if self.memory_mib > 4096 {
             return Err(Error::Config("a guest can have at most 4096 MiB of memory".into()));
         }
@@ -124,6 +131,9 @@ impl MachineBuilder {
         }
         if self.cmdline.contains('\0') {
             return Err(Error::Config("the command line contains a NUL".into()));
+        }
+        if let Some(snapshot) = self.restored.clone() {
+            self.check_restored(&snapshot)?;
         }
         let pages = self.memory_mib * (1 << 20) / PAGE_SIZE;
         // The image is about 11 MiB; it is measured below, on the instance.
@@ -137,32 +147,75 @@ impl MachineBuilder {
         }
 
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
+        let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref()).unwrap_or_default();
         let shared = match Policy::new(&self.network)? {
-            Some(policy) => net::start(policy, |link| Arc::new(Shared::new(deadline, Some(link))))?,
+            Some(policy) => net::start(policy, old, |link| Arc::new(Shared::new(deadline, Some(link))))?,
             None => Arc::new(Shared::new(deadline, None)),
         };
         // From here on, also if the thread cannot be started, or panics.
         let down = ShutDown(shared.clone());
+        if let Some(snapshot) = &self.restored {
+            shared.restore(snapshot.data());
+        }
         let extra = setup(&shared);
         let (tx, exit) = mpsc::channel();
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
             let _down = down;
+            let clock = self.restored.as_ref().map_or(Duration::ZERO, |s| s.data().clock);
             #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
-            let mut host = HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks);
+            let mut host =
+                HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks, clock);
             #[cfg(feature = "jit")]
             {
                 host.jit = self.jit;
             }
             let current = host.current.clone();
             let irq_word = host.irq_word.clone();
-            let kernel = Kernel::new(pages, Box::new(host));
+            let host = Box::new(host);
+            let (kernel, first): (_, fn(&mut Kernel)) = match self.restored {
+                Some(snapshot) => {
+                    let memory = &snapshot.data().memory;
+                    (Kernel::restore(pages, host, |mem| memory.restore(mem)), Kernel::resume)
+                }
+                None => (Kernel::new(pages, host), Kernel::start),
+            };
             irq_word.set(kernel.irq_word());
             debug_assert!(kernel.image_end() + floor <= pages * PAGE_SIZE);
             // The receiver is gone if the machine was dropped.
-            let _ = tx.send(fiber::run(kernel, &current));
+            let _ = tx.send(fiber::run(kernel, &current, first));
         })?;
         Ok((Machine { shared, exit, ended: None, thread: Some(thread), servers: Vec::new() }, extra))
+    }
+}
+
+impl MachineBuilder {
+    /// Whether the machine is like the one that was saved.
+    fn check_restored(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
+        let config = |why: &str| Err(Error::Config(format!("the snapshot cannot be restored: {why}")));
+        if self.memory_mib != snapshot.memory_mib() || !self.cmdline.is_empty() || !self.initrd.is_empty() {
+            return config("its memory, command line and initramfs cannot be changed");
+        }
+        match (snapshot.data().vsock.is_used(), self.program) {
+            (true, false) => return config("it is of a program, for `Command::restore`"),
+            (false, true) => return config("it is of a machine, for `Machine::restore`"),
+            _ => {}
+        }
+        match (snapshot.data().network.is_some(), self.network != Network::new()) {
+            (true, false) => return config("the machine had a network, and needs one again"),
+            (false, true) => return config("the machine had no network"),
+            _ => {}
+        }
+        let expected = &snapshot.data().disks;
+        if self.disks.len() != expected.len() {
+            return config(&format!("it needs {} disks, not {}", expected.len(), self.disks.len()));
+        }
+        for (i, (disk, expected)) in self.disks.iter_mut().zip(expected).enumerate() {
+            if Disk::new(disk.as_mut())? != *expected {
+                return config(&format!("disk {i} is not as it was"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -196,9 +249,58 @@ impl Machine {
             disks: Vec::new(),
             network: Network::new(),
             timeout: None,
+            restored: None,
+            program: false,
             #[cfg(feature = "jit")]
             jit: None,
         }
+    }
+
+    /// A machine that goes on where another one was saved, by
+    /// [`snapshot`](Self::snapshot) or [`suspend`](Self::suspend).
+    ///
+    /// It needs the same number of disks, with the same contents: only some blocks are
+    /// compared. It needs a network if there was one, which can allow something else.
+    /// The memory, command line and initramfs cannot be set.
+    pub fn restore(snapshot: &Snapshot) -> MachineBuilder {
+        Self::restore_any(snapshot, false)
+    }
+
+    /// `program` says that the snapshot has to be of a [`Child`](crate::Child).
+    pub(crate) fn restore_any(snapshot: &Snapshot, program: bool) -> MachineBuilder {
+        MachineBuilder {
+            memory_mib: snapshot.memory_mib(),
+            cmdline: String::new(),
+            initrd: Vec::new(),
+            restored: Some(snapshot.clone()),
+            program,
+            ..Self::builder()
+        }
+    }
+
+    /// Saves the machine as it is now, and lets it go on.
+    ///
+    /// This takes as long as it takes the guest to stop all of its programs for a
+    /// moment, and to copy the memory that it uses. In a restored machine, connections
+    /// to the network are broken.
+    ///
+    /// Fails with [`Error::Snapshot`] if the machine has a disk that it can write:
+    /// it would go on to change it, so that it does not fit the saved memory any more.
+    /// Use [`suspend`](Self::suspend) then.
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        self.shared.snapshot(false)
+    }
+
+    /// Saves the machine as it is now, and ends it with [`Exit::Stopped`]. If that
+    /// fails, it goes on.
+    ///
+    /// Its disks are part of what was saved. Do not change them until it is restored,
+    /// and to restore it more than once, give each a copy of its own; see
+    /// [`MemDisk::fork`](crate::MemDisk::fork).
+    pub fn suspend(&mut self) -> Result<Snapshot, Error> {
+        let snapshot = self.shared.snapshot(true)?;
+        self.wait();
+        Ok(snapshot)
     }
 
     /// Types on the console.

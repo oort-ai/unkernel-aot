@@ -25,6 +25,23 @@
 //!
 //! Or drive the machine's console with [`Machine`].
 //!
+//! Booting takes a moment, and so does starting the program. A [`Snapshot`] of a
+//! program that is ready can be restored as often as you like:
+//!
+//! ```no_run
+//! # use std::io::Read;
+//! use unkernel_aot::Command;
+//!
+//! let script = "echo ready; read name; echo Hello, $name";
+//! let mut child = Command::new("sh").args(["-c", script]).stdin_piped().spawn()?;
+//! child.stdout.as_mut().unwrap().read_exact(&mut [0; 6])?;
+//! let ready = child.snapshot()?;
+//!
+//! let out = Command::restore(&ready).stdin("you\n").output()?;
+//! assert_eq!(out.stdout, b"Hello, you\n");
+//! # Ok::<(), unkernel_aot::Error>(())
+//! ```
+//!
 //! # What the guest can reach
 //!
 //! Nothing it was not given. It has its own memory, clocks, random numbers, a
@@ -50,6 +67,7 @@ mod machine;
 mod mem;
 mod net;
 mod share;
+mod snapshot;
 mod vsock;
 
 pub use child::{Child, ChildOutput, ChildStdin};
@@ -58,6 +76,7 @@ pub use disk::{BlockDevice, FileDisk, MemDisk};
 pub use image::Image;
 pub use machine::{Exit, Machine, MachineBuilder};
 pub use net::Network;
+pub use snapshot::Snapshot;
 pub use unkernel_oci;
 
 /// Why a machine could not be started, or a [`Command`] gave no output.
@@ -74,6 +93,8 @@ pub enum Error {
     TimedOut,
     /// The command wrote more than [`Command::max_output`] allows.
     TooMuchOutput,
+    /// The machine could not be saved, for this reason. It goes on.
+    Snapshot(String),
     /// The machine ended before the command reported a result.
     Machine {
         exit: Exit,
@@ -90,6 +111,7 @@ impl std::fmt::Display for Error {
             Error::Image(e) => e.fmt(f),
             Error::TimedOut => f.write_str("the command timed out"),
             Error::TooMuchOutput => f.write_str("the command wrote more output than is allowed"),
+            Error::Snapshot(why) => write!(f, "no snapshot was made: {why}"),
             Error::Machine { exit, console } => {
                 write!(f, "the machine ended without a result ({exit})")?;
                 if !console.is_empty() {

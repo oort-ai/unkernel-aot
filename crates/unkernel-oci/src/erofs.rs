@@ -67,8 +67,9 @@ impl Writer {
         self.out.write_all(&[0; BLOCK][..n])
     }
 
-    /// Writes everything but the contents of files. The file ends with the image.
-    pub fn finish(mut self, tree: &Tree) -> Result<File, Error> {
+    /// Writes everything but the contents of files. The file ends with the image, which
+    /// `uuid` is to tell from others.
+    pub fn finish(mut self, tree: &Tree, uuid: [u8; 16]) -> Result<File, Error> {
         let mut plan = Plan::new(tree)?;
         for i in 0..plan.order.len() {
             let inode = plan.order[i];
@@ -108,7 +109,9 @@ impl Writer {
         put32(&mut sb, 0);
         put32(&mut sb, self.blocks);
         put32(&mut sb, meta_block);
-        sb.resize(128, 0); // no shared xattrs, name, or incompatible features
+        put32(&mut sb, 0); // no shared xattrs
+        sb.extend_from_slice(&uuid);
+        sb.resize(128, 0); // no name, or incompatible features
         self.out.seek(SeekFrom::Start(SUPERBLOCK))?;
         self.out.write_all(&sb)?;
         self.out.seek(SeekFrom::End(0))?;

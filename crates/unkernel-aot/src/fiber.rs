@@ -92,20 +92,21 @@ impl Drop for Fiber {
     }
 }
 
-/// Runs the kernel until the machine ends.
-pub fn run(kernel: Kernel, current: &Current) -> Exit {
+/// Runs the kernel until the machine ends. `first` is the code of the first task:
+/// [`Kernel::start`] or [`Kernel::resume`].
+pub fn run(kernel: Kernel, current: &Current, first: fn(&mut Kernel)) -> Exit {
     // Every fiber has the kernel borrowed on its stack, so it is shared by raw
     // pointer. They never run at the same time, and a fiber is only left inside
     // `suspend`, an opaque call that the kernel's address has escaped to: no
     // instance field or guest memory is cached across it.
     let kernel = Box::into_raw(Box::new(kernel));
-    let exit = schedule(kernel, current);
+    let exit = schedule(kernel, current, first);
     // SAFETY: `schedule` has dropped all fibers.
     drop(unsafe { Box::from_raw(kernel) });
     exit
 }
 
-fn schedule(kernel: *mut Kernel, current: &Current) -> Exit {
+fn schedule(kernel: *mut Kernel, current: &Current, first: fn(&mut Kernel)) -> Exit {
     let mut free: Vec<DefaultStack> = Vec::new();
     let mut parked: HashMap<i64, Fiber> = HashMap::new();
     let new_stack = |free: &mut Vec<DefaultStack>| match free.pop() {
@@ -115,7 +116,7 @@ fn schedule(kernel: *mut Kernel, current: &Current) -> Exit {
 
     let mut running = match new_stack(&mut free) {
         // SAFETY: see `run`.
-        Ok(stack) => Fiber::new(stack, current.clone(), move |_| unsafe { (*kernel).start() }),
+        Ok(stack) => Fiber::new(stack, current.clone(), move |_| unsafe { first(&mut *kernel) }),
         Err(e) => return Exit::Trap(format!("cannot allocate a task's stack: {e}")),
     };
     let mut from = 0;

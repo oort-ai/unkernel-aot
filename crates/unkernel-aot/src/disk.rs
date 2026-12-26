@@ -42,6 +42,11 @@ impl MemDisk {
         Self { size, blocks: Arc::default() }
     }
 
+    /// A disk with the same contents, which then changes on its own, unlike a clone.
+    pub fn fork(&self) -> Self {
+        Self { size: self.size, blocks: Arc::new(Mutex::new(self.blocks().clone())) }
+    }
+
     fn blocks(&self) -> MutexGuard<'_, BTreeMap<u64, Box<Block>>> {
         self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -160,6 +165,20 @@ mod tests {
         disk.read(BLOCK as u64 - 3, &mut buf).unwrap();
         assert_eq!(&buf, b"\0abcd\0");
         assert_eq!(disk.blocks().len(), 2);
+    }
+
+    #[test]
+    fn mem_disk_forks() {
+        let disk = MemDisk::new(1024);
+        disk.write(0, b"a").unwrap();
+        let (fork, clone) = (disk.fork(), disk.clone());
+        disk.write(0, b"b").unwrap();
+        let read = |disk: &MemDisk| {
+            let mut buf = [0];
+            disk.read(0, &mut buf).unwrap();
+            buf[0]
+        };
+        assert_eq!((read(&fork), read(&clone)), (b'a', b'b'));
     }
 
     #[test]

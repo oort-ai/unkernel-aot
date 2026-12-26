@@ -212,6 +212,48 @@ the host allocate by writing. `Command::output` has a limit of its own.
 
 Piping 200 MB through `cat` in the guest, in and out, takes about 0.5 s.
 
+## Snapshots
+
+The stacks of the kernel's tasks are native ones and cannot be saved. They need not
+be: the kernel can park all of its tasks at points from which they can start again
+with an empty stack. The host sets a bit in the interrupt word, a thread of the
+kernel parks everybody else, and calls `wasm_snapshot_point`. At that moment, its
+memory is all there is of it. To restore it, the memory is put into a new instance,
+whose `kw_resume` is called in place of `_start`.
+
+[`snapshot.rs`](../crates/unkernel-aot/src/snapshot.rs) copies the pages that are in
+use, of which the kernel has a map, and not zero. The devices add what they know:
+
+- **Streams** go on where they were: what is on its way in each direction is saved.
+  So the output that a program had written comes out of each restored one, unless it
+  was read before.
+- **Disks** are not saved, but have to be the same. We compare the size and a hash of
+  64 blocks. The first one has the digest of an image, as its UUID; for other disks,
+  this is no proof. A machine that can write to
+  a disk has to end with its snapshot, because the kernel has parts of the file
+  system in memory, which must match the disk.
+- **Network** connections end, since the sockets on the host cannot be saved. The new
+  stack does not know them, and answers with a reset. The guest may be waiting for
+  data and not send anything, so we send it something that does not fit first.
+- **Shared directories** are refused. Their open files are descriptors of this
+  process.
+- **Clocks:** the monotonic one goes on from where it was, and the other one shows the
+  present.
+- **Compiled code** is thrown away. The kernel asks again whether there is a
+  compiler, so builds with and without the feature `jit` can read each other's.
+
+The kernel takes fresh random numbers when it is restored: a test compares what two
+copies read from `/dev/urandom`. Generators inside programs are copied with their
+state.
+
+A file with a snapshot is not trusted. What is wrong with its structure is an error.
+What is in the memory is the guest's, which can do no more with it than a guest that
+took over its own kernel.
+
+On a server, saving a shell takes 6 ms and 16 MB, and Python with a few modules 14 ms
+and 29 MB; the time is that of copying. A restored shell has run a command and ended
+after 12 ms, which is 40 ms after a boot. For Python it is 0.1 s instead of 3 to 4 s.
+
 ## Network
 
 The guest has an Ethernet device, and the cable ends in this process, as in QEMU's

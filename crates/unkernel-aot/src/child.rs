@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::vsock::Stream;
-use crate::{Error, Exit, Machine, Output};
+use crate::{Error, Exit, Machine, Output, Snapshot};
 
 /// A program that runs in a machine of its own. Dropping it stops the machine,
 /// unlike a [`std::process::Child`].
@@ -40,6 +40,23 @@ impl Child {
             Some(exit) => self.finish(exit).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Saves the machine as it is now, with the program, and lets it go on.
+    /// [`Command::restore`](crate::Command::restore) continues from there.
+    ///
+    /// Save a program that is ready to work, for example after it has said so on its
+    /// standard output. What it has written and you have not read is saved as well,
+    /// as is what it has not read of its input. Its connections to the network break.
+    ///
+    /// This fails with [`Error::Snapshot`] if the program has ended, and with
+    /// [`Error::Config`] if it has [shared](crate::Command::share) directories, whose
+    /// open files only exist here.
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        if !self.machine.servers.is_empty() {
+            return Err(Error::Config("a program with shared directories cannot be saved".into()));
+        }
+        self.machine.snapshot()
     }
 
     /// Stops the machine at once. [`wait`](Self::wait) then fails, unless the

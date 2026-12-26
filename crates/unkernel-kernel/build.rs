@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use wasm2rs::{SplitOptions, TranspileOptions, Transpiler};
 use wasmparser::{KnownCustom, Name, Parser, Payload, TypeRef};
 
@@ -39,6 +40,8 @@ const HANDLED: &[(&str, &str)] = &[
     ("unkernel_wasm_driver_vsock_send", "vsock_send"),
     ("unkernel_wasm_driver_vsock_rx_len", "vsock_rx_len"),
     ("unkernel_wasm_driver_vsock_recv", "vsock_recv"),
+    ("unkernel_wasm_driver_vsock_keep", "vsock_keep"),
+    ("unkernel_wasm_snapshot_point", "snapshot_point"),
     ("unkernel_wasi_preview1_random_get", "random_get"),
     ("unkernel_wasi_preview1_clock_time_get", "clock_time_get"),
     ("unkernel_wasi_preview1_proc_exit", "proc_exit"),
@@ -58,10 +61,6 @@ const HANDLED: &[(&str, &str)] = &[
 const CONSTANT: &[(&str, &str)] = &[
     // No block request is ever left pending, so there is none to reap.
     ("unkernel_wasm_driver_block_reap", "0"),
-    // Whether a connection survives a restored snapshot.
-    ("unkernel_wasm_driver_vsock_keep", "0"),
-    // -EBUSY: snapshots are not implemented yet.
-    ("unkernel_wasm_snapshot_point", "-16"),
 ];
 
 /// Without the feature `jit`, there is no JIT: kwemu interprets.
@@ -101,6 +100,10 @@ fn main() {
             input.display()
         )
     });
+
+    // A plain array, since that is what the source of a constant can be.
+    let id: Vec<u8> = Sha256::digest(&wasm).to_vec();
+    fs::write(out.join("id.rs"), format!("{id:?}")).unwrap();
 
     let module = split(&wasm, if jit { &[] } else { STUBS });
     fs::write(out.join("initrd.cpio"), module.initrd).unwrap();

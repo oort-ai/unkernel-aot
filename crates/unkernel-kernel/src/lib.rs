@@ -26,6 +26,10 @@ pub static INITRD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initrd.cpio
 /// The kernel command line that goes with [`INITRD`].
 pub static CMDLINE: &str = include_str!(concat!(env!("OUT_DIR"), "/cmdline.txt"));
 
+/// The SHA-256 of the kernel's module. The memory of a machine is of use to the same
+/// kernel only.
+pub static ID: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/id.rs"));
+
 pub const PAGE_SIZE: usize = 65536;
 
 /// The host interface of the kernel. Pointers are offsets into `mem`, the
@@ -57,6 +61,27 @@ pub trait HostCalls {
     fn vsock_rx_len(&mut self, mem: &mut [u8]) -> i32;
     /// Returns the packet's size. If `buf` is 0, the packet is dropped.
     fn vsock_recv(&mut self, mem: &mut [u8], buf: i64, max: i32) -> i32;
+    /// Asked for each connection after [`Kernel::resume`]: whether the host still has
+    /// it, or it is to be reset.
+    fn vsock_keep(&mut self, mem: &mut [u8], guest_port: i32, host_port: i32) -> i32;
+
+    /// Bit 8 of the interrupt word asks for this. All tasks are parked such that
+    /// [`Kernel::resume`] can go on with a copy of `mem`, if `result` is 0. Otherwise,
+    /// it is a negative errno, and `blocker` a C string of up to 64 bytes: the name of
+    /// the task that did not park, or `-`.
+    ///
+    /// `free_map` has `free_bits` bits. One is set if that page of 4 KiB is unused.
+    ///
+    /// When this returns, the tasks go on. It returns 0, or a negative errno: -EBUSY if
+    /// nobody has asked, which the guest can cause.
+    fn snapshot_point(
+        &mut self,
+        mem: &mut [u8],
+        result: i32,
+        blocker: i64,
+        free_map: i64,
+        free_bits: i64,
+    ) -> i32;
 
     fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32;
     fn clock_time_get(&mut self, mem: &mut [u8], id: i32, precision: i64, time: i32) -> i32;
@@ -134,6 +159,30 @@ impl Kernel {
             jit: jit::Jit::default(),
         };
         Self { instance: kernel::Instance::new(host) }
+    }
+
+    /// Instantiates the kernel with the memory of an earlier one, which `fill` copies
+    /// into zeroed memory. It then goes on with [`resume`](Self::resume). Pending
+    /// interrupts are forgotten.
+    ///
+    /// # Panics
+    ///
+    /// Like [`new`](Self::new).
+    pub fn restore(pages: usize, calls: Box<dyn HostCalls>, fill: impl FnOnce(&mut [u8])) -> Self {
+        let mut kernel = Self::new(pages, calls);
+        // The image that the instance starts with, whose data has changed since.
+        let (end, irqs) = (kernel.image_end(), kernel.irq_word());
+        let memory = kernel.instance.memory();
+        memory[..end].fill(0);
+        fill(memory);
+        memory[irqs..irqs + 4].fill(0);
+        kernel
+    }
+
+    /// Continues what [`HostCalls::snapshot_point`] saw. Does not return, like
+    /// [`start`](Self::start).
+    pub fn resume(&mut self) {
+        self.instance.kw_resume();
     }
 
     /// Boots. Does not return: the kernel ends through [`HostCalls::proc_exit`].

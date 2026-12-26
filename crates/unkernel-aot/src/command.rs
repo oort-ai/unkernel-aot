@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::child::{Child, ChildOutput, ChildStdin};
 use crate::share::{self, Share};
 use crate::vsock::Stream;
-use crate::{Error, Image, Machine, Network, cpio};
+use crate::{Error, Image, Machine, MachineBuilder, Network, Snapshot, cpio, host};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
@@ -32,6 +32,7 @@ pub struct Command {
     #[cfg(feature = "jit")]
     jit: bool,
     max_output: usize,
+    restored: Option<Snapshot>,
 }
 
 /// A directory of the host, and where the guest has it.
@@ -98,7 +99,23 @@ impl Command {
             #[cfg(feature = "jit")]
             jit: false,
             max_output: 256 << 20,
+            restored: None,
         }
+    }
+
+    /// Continues a program where [`Child::snapshot`] saved it, in a machine of its
+    /// own.
+    ///
+    /// If the saved program had an image, it needs [the same](Self::image). It
+    /// needs a [network](Self::network) if it had one, which can allow something else.
+    /// If its input was [piped](Self::stdin_piped) and is still open, it now comes from
+    /// [`stdin`](Self::stdin) or [`stdin_piped`](Self::stdin_piped), and ends at once
+    /// without them. [`timeout`](Self::timeout) counts from now on, and
+    /// [`max_output`](Self::max_output) can be set.
+    ///
+    /// The rest is as it was. To set it is an [`Error::Config`].
+    pub fn restore(snapshot: &Snapshot) -> Self {
+        Self { memory_mib: snapshot.memory_mib(), restored: Some(snapshot.clone()), ..Self::new("") }
     }
 
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
@@ -241,6 +258,54 @@ impl Command {
 
     /// Boots a machine and starts the program, without waiting for either.
     pub fn spawn(&self) -> Result<Child, Error> {
+        let (machine, shares) = match &self.restored {
+            Some(snapshot) => (self.restored_machine(snapshot)?, Vec::new()),
+            None => self.new_machine()?,
+        };
+        let console = Arc::new(Mutex::new(Vec::new()));
+        let sink = console.clone();
+        let mut machine = machine.network(self.network.clone()).console(move |bytes| {
+            let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.extend_from_slice(bytes);
+            let excess = kept.len().saturating_sub(CONSOLE_KEPT);
+            kept.drain(..excess);
+        });
+        if let Some(image) = &self.image {
+            machine = machine.disk(image.disk());
+        }
+        if let Some(timeout) = self.timeout {
+            machine = machine.timeout(timeout);
+        }
+        #[cfg(feature = "jit")]
+        {
+            machine = machine.jit(self.jit);
+        }
+        let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
+            let stdin = match &self.restored {
+                Some(snapshot) => self.restored_stdin(shared, snapshot),
+                None => self.new_stdin(shared),
+            };
+            let reader = |port| match self.restored {
+                Some(_) => Stream::restored(shared, port),
+                None => Stream::reader(shared, port),
+            };
+            let servers = share::serve(shared, shares);
+            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS), servers)
+        })?;
+        machine.servers = servers?;
+        Ok(Child {
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            status,
+            machine,
+            console,
+            max_output: self.max_output,
+            code: None,
+        })
+    }
+
+    fn new_machine(&self) -> Result<(MachineBuilder, Vec<Share>), Error> {
         let mut initrd = cpio::Archive::after(unkernel_kernel::INITRD);
         for (i, (path, mode, data)) in self.files.iter().enumerate() {
             if !is_below_root(path) || path.ends_with('/') {
@@ -261,53 +326,50 @@ impl Command {
         initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
         initrd.file(&format!("{DIR}/start"), 0o600, include_bytes!("guest/start.sh"));
         initrd.file(&format!("{DIR}/init"), 0o700, include_bytes!("guest/init.sh"));
+        let machine = Machine::builder().cmdline(CMDLINE).initrd(initrd.finish()).memory_mib(self.memory_mib);
+        Ok((machine, shares))
+    }
 
-        let console = Arc::new(Mutex::new(Vec::new()));
-        let sink = console.clone();
-        let mut machine =
-            Machine::builder().memory_mib(self.memory_mib).cmdline(CMDLINE).initrd(initrd.finish()).console(
-                move |bytes| {
-                    let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                    kept.extend_from_slice(bytes);
-                    let excess = kept.len().saturating_sub(CONSOLE_KEPT);
-                    kept.drain(..excess);
-                },
-            );
-        if let Some(image) = &self.image {
-            machine = machine.disk(image.disk());
+    fn new_stdin(&self, shared: &Arc<host::Shared>) -> Option<ChildStdin> {
+        match &self.stdin {
+            Stdin::Null => None,
+            Stdin::Data(data) => {
+                Stream::writer(shared, STDIN, Some(data.clone()));
+                None
+            }
+            Stdin::Piped => Some(ChildStdin(Stream::writer(shared, STDIN, None))),
         }
-        machine = machine.network(self.network.clone());
-        if let Some(timeout) = self.timeout {
-            machine = machine.timeout(timeout);
-        }
-        #[cfg(feature = "jit")]
+    }
+
+    fn restored_machine(&self, snapshot: &Snapshot) -> Result<MachineBuilder, Error> {
+        let new = Self::new("");
+        if (&self.program, &self.args, &self.env, &self.cwd, &self.user)
+            != (&new.program, &new.args, &new.env, &new.cwd, &new.user)
+            || !(self.files.is_empty() && self.shares.is_empty())
         {
-            machine = machine.jit(self.jit);
+            return Err(Error::Config("a restored program can only get another input and network".into()));
         }
-        let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
-            let stdin = match &self.stdin {
-                Stdin::Null => None,
-                Stdin::Data(data) => {
-                    Stream::writer(shared, STDIN, Some(data.clone()));
-                    None
-                }
-                Stdin::Piped => Some(ChildStdin(Stream::writer(shared, STDIN, None))),
-            };
-            let reader = |port| Stream::reader(shared, port);
-            let servers = share::serve(shared, shares);
-            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS), servers)
-        })?;
-        machine.servers = servers?;
-        Ok(Child {
-            stdin,
-            stdout: Some(stdout),
-            stderr: Some(stderr),
-            status,
-            machine,
-            console,
-            max_output: self.max_output,
-            code: None,
-        })
+        let vsock = &snapshot.data().vsock;
+        if vsock.is_used() && !vsock.has_just(&[STDOUT, STDERR, STATUS], STDIN) {
+            return Err(Error::Config("the snapshot is damaged".into()));
+        }
+        if !matches!(self.stdin, Stdin::Null) && !vsock.is_writable(STDIN) {
+            return Err(Error::Config("the program's input had ended when it was saved".into()));
+        }
+        Ok(Machine::restore_any(snapshot, true).memory_mib(self.memory_mib))
+    }
+
+    fn restored_stdin(&self, shared: &Arc<host::Shared>, snapshot: &Snapshot) -> Option<ChildStdin> {
+        if !snapshot.data().vsock.is_writable(STDIN) {
+            return None;
+        }
+        let stream = Stream::restored(shared, STDIN);
+        match &self.stdin {
+            Stdin::Null => stream.finish(),
+            Stdin::Data(data) => stream.write_last(data),
+            Stdin::Piped => return Some(ChildStdin(stream)),
+        }
+        None
     }
 
     /// The part of the guest's init that depends on the command: shell

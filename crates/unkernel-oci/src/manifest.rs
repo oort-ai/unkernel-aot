@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
 use crate::erofs::Writer;
 use crate::file::{Config, null_is_default, read_trailer, write_trailer};
@@ -191,7 +192,9 @@ impl Image {
         for (blob, diff_id) in &self.layers {
             layer::apply(verified(self.blobs.open(blob)?, blob), diff_id, &mut budget, &mut tree, &mut out)?;
         }
-        let mut file = out.finish(&tree)?;
+        // Snapshots of machines rely on this to recognise the image.
+        let id = Sha256::digest(&self.digest);
+        let mut file = out.finish(&tree, *id.first_chunk().expect("a hash has 32 bytes"))?;
         write_trailer(&mut file, &self.config)?;
         Ok(file.flush()?)
     }

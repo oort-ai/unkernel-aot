@@ -18,7 +18,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use super::dns::{MAX_ANSWERS, Query};
 use super::policy::{Name, Policy};
-use super::{DNS, GATEWAY, GATEWAY_MAC, GUEST, GUEST_MAC, Link, MAX_QUEUED, NETMASK};
+use super::{DNS, Flow, GATEWAY, GATEWAY_MAC, GUEST, GUEST_MAC, Link, MAX_QUEUED, NETMASK};
 use crate::host::{IRQ_NET, Shared};
 
 /// Ours; the guest's can be lower. Larger packets are faster, and up to this, the
@@ -42,9 +42,18 @@ const WAKE: Token = Token(0);
 
 type Resolved = (String, Vec<Ipv4Addr>);
 
-/// Starts the network, for the machine that `shared` makes of the link.
-pub fn start(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::io::Result<Arc<Shared>> {
-    let stack = new_stack(policy, shared)?;
+/// Starts the network, for the machine that `shared` makes of the link. The guest may
+/// believe that it has the connections `old`, and learns that it does not.
+pub fn start(
+    policy: Policy,
+    old: &[Flow],
+    shared: impl FnOnce(Link) -> Arc<Shared>,
+) -> std::io::Result<Arc<Shared>> {
+    let mut stack = new_stack(policy, shared)?;
+    stack.frames = old.iter().flat_map(probes).collect();
+    // The rest does not matter: these connections end when they send something.
+    stack.frames.truncate(MAX_QUEUED);
+    stack.flush();
     let shared = stack.shared.clone();
     std::thread::Builder::new().name("unkernel-net".into()).spawn(move || stack.run())?;
     Ok(shared)
@@ -95,12 +104,10 @@ fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
     })
 }
 
-/// The guest's port, and where it wants to go.
-type Flow = (u16, SocketAddrV4);
-
 struct Tcp {
     stream: TcpStream,
     handle: TcpHandle,
+    flow: Flow,
     connected: bool,
     /// Whether to try, until the host's socket would block.
     readable: bool,
@@ -279,8 +286,8 @@ impl Stack {
     fn connect(&mut self, handle: TcpHandle, now: Instant) {
         let token = self.token();
         let Ok(tcp) = self.ip.tcp(now, handle) else { return };
-        let to = v4(tcp.local_addr());
-        let allowed = to.filter(|_| self.tcp.len() < MAX_TCP).and_then(|to| self.policy.destination(to));
+        let (from, Some(to)) = (tcp.remote_addr(), v4(tcp.local_addr())) else { return };
+        let allowed = if self.tcp.len() < MAX_TCP { self.policy.destination(to) } else { None };
         let stream = allowed.ok_or(ErrorKind::PermissionDenied.into()).and_then(|to| {
             let mut stream = TcpStream::connect(SocketAddr::V4(to))?;
             let interest = Interest::READABLE | Interest::WRITABLE;
@@ -290,9 +297,11 @@ impl Stack {
         match stream {
             Ok(stream) => {
                 self.tokens.insert(handle, token);
+                self.link().lock().connections.insert((from.port(), to));
                 let connection = Tcp {
                     stream,
                     handle,
+                    flow: (from.port(), to),
                     connected: false,
                     readable: false,
                     writable: false,
@@ -315,6 +324,7 @@ impl Stack {
         }
         let mut c = self.tcp.remove(&token).expect("it was just there");
         self.tokens.remove(&c.handle);
+        self.link().lock().connections.remove(&c.flow);
         let _ = self.poll.registry().deregister(&mut c.stream);
         let Ok(tcp) = self.ip.tcp(now, c.handle) else { unreachable!("we did not end it") };
         match result {
@@ -544,6 +554,29 @@ fn ethernet(kind: u16) -> [u8; ETHERNET] {
     header[6..12].copy_from_slice(&GATEWAY_MAC);
     header[12..].copy_from_slice(&kind.to_be_bytes());
     header
+}
+
+/// Two TCP segments that do not fit into the guest's connection, if it has one: their
+/// sequence numbers are too far apart for both to be what it expects. It answers with
+/// the numbers that it does expect. lightstack does not know the connection, and
+/// resets it with these.
+fn probes((port, remote): &Flow) -> [Vec<u8>; 2] {
+    const ACK: u8 = 0x10;
+    const TCP: u8 = 6;
+    [0, 1u32 << 31].map(|sequence| {
+        // Version, no options; not to be fragmented; a TTL of 64.
+        let mut ip = [0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, TCP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        ip[12..16].copy_from_slice(&remote.ip().octets());
+        ip[16..].copy_from_slice(&GUEST.octets());
+        let sum = lightstack::wire::checksum(&ip);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        let mut tcp = [0; 20];
+        tcp[..2].copy_from_slice(&remote.port().to_be_bytes());
+        tcp[2..4].copy_from_slice(&port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&sequence.to_be_bytes());
+        (tcp[12], tcp[13]) = (5 << 4, ACK);
+        [&ethernet(0x0800)[..], &ip, &tcp].concat()
+    })
 }
 
 fn arp_reply(request: &[u8]) -> Option<Vec<u8>> {

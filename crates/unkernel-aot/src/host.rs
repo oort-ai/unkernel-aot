@@ -6,16 +6,18 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use unkernel_kernel::HostCalls;
+use unkernel_kernel::{HostCalls, PAGE_SIZE};
 
 use crate::fiber::Current;
 use crate::mem::{self, Fault};
 use crate::net::{self, Link};
+use crate::snapshot::{self, Data, Disk, Memory, Snapshot};
 use crate::vsock::{self, Vsock};
-use crate::{BlockDevice, Exit};
+use crate::{BlockDevice, Error, Exit};
 
 /// WASI errnos.
 mod errno {
@@ -34,6 +36,7 @@ mod errno {
 const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
+const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const EROFS: i32 = 30;
 const EOPNOTSUPP: i32 = 95;
@@ -42,12 +45,33 @@ const EOPNOTSUPP: i32 = 95;
 const IRQ_CONSOLE: u32 = 1 << 1;
 pub const IRQ_NET: u32 = 1 << 2;
 pub const IRQ_VSOCK: u32 = 1 << 6;
+/// Asks the kernel to park its tasks and call `snapshot_point`.
+const IRQ_SNAPSHOT: u32 = 1 << 8;
+
+/// How long to wait for a snapshot. If tasks do not park, the kernel gives up earlier.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// When to ask for it again. The kernel does not take notice while it boots.
+const SNAPSHOT_RETRY: Duration = Duration::from_millis(100);
 
 /// The exit code of a kernel panic, whose message is on stderr.
 const EXIT_PANIC: i32 = 253;
 
 /// How much of stderr is kept for a panic's message.
 const STDERR_KEPT: usize = 4096;
+
+/// Whether someone waits for a snapshot.
+#[derive(Default)]
+enum Request {
+    #[default]
+    None,
+    Waiting {
+        /// Whether the machine is to end with it.
+        last: bool,
+        reply: Sender<Result<Snapshot, Error>>,
+    },
+    /// There will not be any.
+    Ended,
+}
 
 /// What other threads use to reach a running machine.
 #[derive(Default)]
@@ -61,6 +85,7 @@ pub struct Shared {
     stop: AtomicBool,
     /// Rows in the high half, columns in the low.
     console_size: AtomicU32,
+    request: Mutex<Request>,
     /// When the machine stops itself.
     deadline: Option<Instant>,
     pub vsock: Vsock,
@@ -77,9 +102,52 @@ impl Shared {
 
     /// The machine has ended. Lets go of what depends on it.
     pub fn shut_down(&self) {
+        *self.request() = Request::Ended;
         self.vsock.shut_down();
         if let Some(net) = &self.net {
             net.shut_down();
+        }
+    }
+
+    /// Everything that a restored machine has to be told of.
+    pub fn restore(&self, data: &Data) {
+        self.input().extend(&data.input);
+        self.console_size.store(data.console_size, Ordering::Relaxed);
+        self.vsock.restore(&data.vsock);
+        // The kernel had not dealt with some of these, perhaps.
+        self.raise(IRQ_CONSOLE | IRQ_NET | IRQ_VSOCK);
+    }
+
+    fn request(&self) -> MutexGuard<'_, Request> {
+        self.request.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the machine for a snapshot and waits for it. If it is the `last`, the
+    /// machine ends, unless there is an error.
+    pub fn snapshot(&self, last: bool) -> Result<Snapshot, Error> {
+        let (reply, answer) = mpsc::channel();
+        match &mut *self.request() {
+            Request::Ended => return Err(ended()),
+            request => *request = Request::Waiting { last, reply },
+        }
+        let give_up = Instant::now() + SNAPSHOT_TIMEOUT;
+        loop {
+            self.raise(IRQ_SNAPSHOT);
+            match answer.recv_timeout(SNAPSHOT_RETRY) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => return Err(ended()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() < give_up => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut request = self.request();
+                    if let Request::Waiting { .. } = *request {
+                        *request = Request::None;
+                    }
+                    // It may have come just now.
+                    return answer
+                        .try_recv()
+                        .unwrap_or_else(|_| Err(Error::Snapshot("the guest does not react".into())));
+                }
+            }
         }
     }
 
@@ -118,6 +186,10 @@ impl Shared {
     }
 }
 
+fn ended() -> Error {
+    Error::Snapshot("the machine has ended".into())
+}
+
 enum Fd {
     Stdin,
     Stdout,
@@ -144,6 +216,8 @@ pub struct HostState {
     stderr: Vec<u8>,
     fds: BTreeMap<i32, Fd>,
     started: Instant,
+    /// What the guest's monotonic clock showed then.
+    clock: Duration,
     #[cfg(feature = "jit")]
     pub jit: Option<crate::jit::Start>,
 }
@@ -155,6 +229,7 @@ impl HostState {
         initrd: Vec<u8>,
         console: ConsoleSink,
         disks: Vec<Box<dyn BlockDevice>>,
+        clock: Duration,
     ) -> Self {
         Self {
             shared,
@@ -167,6 +242,7 @@ impl HostState {
             stderr: Vec::new(),
             fds: [(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr), (3, Fd::Root)].into(),
             started: Instant::now(),
+            clock,
             #[cfg(feature = "jit")]
             jit: None,
         }
@@ -197,7 +273,7 @@ impl HostState {
     fn clock(&self, id: u32) -> Option<u64> {
         let t = match id {
             0 => SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(),
-            1..=3 => self.started.elapsed(),
+            1..=3 => self.clock.saturating_add(self.started.elapsed()),
             _ => return None,
         };
         Some(t.as_nanos() as u64)
@@ -367,6 +443,29 @@ impl HostState {
             out.push((s.userdata, tag, error, nbytes));
         }
         out
+    }
+
+    fn save(&mut self, mem: &[u8], free: &[u8], last: bool) -> Result<Snapshot, Error> {
+        if !last && self.disks.iter().any(|d| !d.read_only()) {
+            // The guest has parts of the file system in memory. It would not match
+            // what this machine writes from now on.
+            return Err(Error::Snapshot("a machine with a writable disk can only be suspended".into()));
+        }
+        let mut disks = Vec::new();
+        for disk in &mut self.disks {
+            disk.flush()?;
+            disks.push(Disk::new(disk.as_mut())?);
+        }
+        Ok(Snapshot::new(Data {
+            pages: mem.len() / PAGE_SIZE,
+            memory: Memory::save(mem, free),
+            clock: self.clock.saturating_add(self.started.elapsed()),
+            console_size: self.shared.console_size.load(Ordering::Relaxed),
+            input: self.shared.input().iter().copied().collect(),
+            disks,
+            network: self.shared.net.as_ref().map(Link::connections),
+            vsock: self.shared.vsock.save(),
+        }))
     }
 
     fn try_block_submit(&mut self, mem: &mut [u8], req: usize) -> Result<i32, Fault> {
@@ -551,6 +650,43 @@ impl HostCalls for HostState {
             out.copy_from_slice(&packet[..n]);
         }
         packet.len() as i32
+    }
+
+    fn vsock_keep(&mut self, _: &mut [u8], guest_port: i32, host_port: i32) -> i32 {
+        self.shared.vsock.is_connected(guest_port as u32, host_port as u32).into()
+    }
+
+    fn snapshot_point(
+        &mut self,
+        mem: &mut [u8],
+        result: i32,
+        blocker: i64,
+        free_map: i64,
+        free_bits: i64,
+    ) -> i32 {
+        if self.fds.values().any(|fd| matches!(fd, Fd::Initrd { .. })) {
+            // It still boots, and is asked again.
+            return -EBUSY;
+        }
+        let request = std::mem::take(&mut *self.shared.request());
+        let Request::Waiting { last, reply } = request else { return -EBUSY };
+        let answer = if result != 0 {
+            let name = mem::slice(mem, blocker as usize, 64).unwrap_or_default();
+            let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default());
+            Err(Error::Snapshot(format!("the guest's task {name:?} did not stop (error {})", -result)))
+        } else {
+            match snapshot::free_map(mem, free_map as u64, free_bits as u64) {
+                Ok(free) => self.save(mem, free, last),
+                Err(Fault) => return -EFAULT,
+            }
+        };
+        let done = answer.is_ok();
+        // If it is gone, it has given up.
+        let _ = reply.send(answer);
+        if done && last {
+            self.current.exit(Exit::Stopped);
+        }
+        if done || result != 0 { 0 } else { -EIO }
     }
 
     fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32 {

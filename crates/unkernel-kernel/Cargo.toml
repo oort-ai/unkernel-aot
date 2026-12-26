@@ -21,5 +21,6 @@ doctest = false
 test = false
 
 [build-dependencies]
+sha2 = "0.11"
 wasm2rs = { path = "../../third_party/wasm2rs" }
 wasmparser = "0.264"

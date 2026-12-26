@@ -1287,6 +1287,7 @@ dependencies = [
 name = "unkernel-kernel"
 version = "0.1.0"
 dependencies = [
+ "sha2 0.11.3",
  "wasm2rs",
  "wasmparser 0.264.0",
 ]

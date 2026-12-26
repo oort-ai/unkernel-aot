@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -209,6 +209,30 @@ fn machines_share_an_image_but_not_their_writes() {
         assert_eq!(run_as("two"), "two\ntool\n");
         assert_eq!(other.join().unwrap(), "one\ntool\n");
     });
+}
+
+#[test]
+fn snapshots_need_their_image() {
+    let mut l = base();
+    l.file("data", 0o644, "from the image");
+    let file = image("saved", vec![l], serde_json::json!({}));
+    let (image, again) = (Image::open(&file).unwrap(), Image::open(&file).unwrap());
+    let script = "echo mine > /mine; echo ready; read x; cat /mine /data";
+    let command = image.program("sh").args(["-c", script]).stdin_piped().timeout(LIMIT).maybe_jit();
+    let mut child = command.spawn().unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+    let snapshot = child.snapshot().unwrap();
+    assert_eq!(run(Command::restore(&snapshot).image(again)), "mine\nfrom the image");
+
+    let mut l = base();
+    l.file("data", 0o644, "from another image");
+    let other = Image::open(self::image("other", vec![l], serde_json::json!({}))).unwrap();
+    for (command, why) in [
+        (Command::restore(&snapshot).image(other), "not as it was"),
+        (Command::restore(&snapshot), "needs 1 disks"),
+    ] {
+        assert!(command.spawn().err().unwrap().to_string().contains(why));
+    }
 }
 
 /// `CAP_NET_BIND_SERVICE` as an extended attribute: `setcap cap_net_bind_service+ep`.

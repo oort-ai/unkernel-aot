@@ -116,6 +116,31 @@ The guest can reach what you give it and nothing else. Its memory is one buffer,
 and every access to it is bounds-checked; a kernel that goes wrong ends as
 `Exit::Trap`.
 
+### Snapshots
+
+A [`Snapshot`](crates/unkernel-aot/src/snapshot.rs) is a machine as it was at one
+moment. Start a program once, save it when it is ready, and continue from there as
+often as you like:
+
+```rust
+let code = "import json; print('ready', flush=True); print(eval(input()))";
+let mut child = python.command_with(["python", "-c", code])?.stdin_piped().spawn()?;
+child.stdout.as_mut().unwrap().read_exact(&mut [0; 6])?;
+let ready = child.snapshot()?;
+
+let out = Command::restore(&ready).image(python).stdin("6 * 7\n").output()?;
+assert_eq!(out.stdout, b"42\n");
+```
+
+Python is ready here after 3 to 4 s, and a restored one has answered after 0.1 s. A
+shell takes 12 ms instead of 40.
+`Snapshot::write_to` and `read_from` keep it in a file. It holds the memory of
+the guest, so treat the file like the secrets in it. Network connections do not
+survive, and a program with shared directories cannot be saved.
+
+`Machine::snapshot` does the same for a machine, and `Machine::suspend` for one with
+disks that it writes to.
+
 ### Faster programs
 
 With the feature `jit`, `Command::jit(true)` compiles guest code that runs often, on a
@@ -177,7 +202,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
   Docker's configuration, and cleaning up the image cache.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
   terminal.
-- **Snapshots.**
+- **Snapshots** of programs with shared directories.
 - **More than one CPU** per machine. Machines run in parallel with each other.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.

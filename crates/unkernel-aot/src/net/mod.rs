@@ -6,8 +6,8 @@ mod dns;
 mod policy;
 mod stack;
 
-use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::collections::{BTreeSet, VecDeque};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use policy::{Network, Policy};
@@ -31,6 +31,9 @@ fn is_own_net(address: Ipv4Addr) -> bool {
     address & NETMASK == GATEWAY & NETMASK
 }
 
+/// The guest's port, and where it wants to go.
+pub type Flow = (u16, SocketAddrV4);
+
 /// Frames that may wait, in each direction.
 const MAX_QUEUED: usize = 1024;
 
@@ -46,6 +49,8 @@ struct Queues {
     to_guest: VecDeque<Vec<u8>>,
     /// The stack has more for the guest than there was room for.
     full: bool,
+    /// The guest's TCP connections, for a snapshot.
+    connections: BTreeSet<Flow>,
     /// The machine has ended.
     down: bool,
 }
@@ -96,6 +101,10 @@ impl Link {
             self.wake();
         }
         frame
+    }
+
+    pub fn connections(&self) -> Vec<Flow> {
+        self.lock().connections.iter().copied().collect()
     }
 
     pub fn shut_down(&self) {

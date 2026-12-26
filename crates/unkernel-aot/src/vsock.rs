@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use crate::Error;
 use crate::host::{IRQ_VSOCK, Shared};
+use crate::snapshot::{Decoder, Encoder};
 
 pub const HEADER: usize = 44;
 const HOST_CID: u64 = 2;
@@ -40,8 +42,8 @@ pub struct Vsock {
     changed: Condvar,
 }
 
-#[derive(Default)]
-struct State {
+#[derive(Clone, Default)]
+pub struct State {
     /// By number and slot.
     ports: BTreeMap<(u32, u32), Port>,
     to_guest: VecDeque<Vec<u8>>,
@@ -53,7 +55,7 @@ struct State {
 }
 
 /// A slot of a port, and its connection. Counters are of bytes, and wrap.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Port {
     /// The guest's address, once it has connected.
     peer: Option<(u64, u32)>,
@@ -168,6 +170,22 @@ impl Vsock {
         packet
     }
 
+    /// What there is of connections now, for a snapshot.
+    pub fn save(&self) -> State {
+        self.lock().clone()
+    }
+
+    pub fn restore(&self, saved: &State) {
+        *self.lock() = saved.clone();
+    }
+
+    /// Whether the guest's port is connected to one of ours.
+    pub fn is_connected(&self, guest_port: u32, number: u32) -> bool {
+        let state = self.lock();
+        let mut slots = state.ports.range((number, 0)..=(number, u32::MAX));
+        slots.any(|(_, p)| p.is_open() && p.peer.is_some_and(|(_, port)| port == guest_port))
+    }
+
     /// The machine has ended, so nothing more will come.
     pub fn shut_down(&self) {
         self.lock().down = true;
@@ -176,6 +194,48 @@ impl Vsock {
 }
 
 impl State {
+    /// Whether there is any port.
+    pub fn is_used(&self) -> bool {
+        !self.ports.is_empty()
+    }
+
+    /// Whether there is the first slot of a port, which more can be written to.
+    pub fn is_writable(&self, number: u32) -> bool {
+        self.ports.get(&(number, 0)).is_some_and(|p| !p.sent_all)
+    }
+
+    /// Whether there are the first slots of these ports, and no others but `optional`.
+    pub fn has_just(&self, numbers: &[u32], optional: u32) -> bool {
+        numbers.iter().all(|n| self.ports.contains_key(&(*n, 0)))
+            && self.ports.keys().all(|(n, slot)| *slot == 0 && (numbers.contains(n) || *n == optional))
+    }
+
+    pub fn encode(&self, w: &mut Encoder) {
+        w.u32(self.max_payload);
+        w.bool(self.throttled);
+        w.u32(self.to_guest.len() as u32);
+        for packet in &self.to_guest {
+            w.bytes(packet);
+        }
+        w.u32(self.ports.len() as u32);
+        for ((number, slot), port) in &self.ports {
+            w.u32(*number);
+            w.u32(*slot);
+            port.encode(w);
+        }
+    }
+
+    pub fn decode<R: io::Read>(r: &mut Decoder<R>) -> Result<Self, Error> {
+        let max_payload = r.u32()?;
+        let throttled = r.bool()?;
+        // More than this machine would queue: a packet can lead to several.
+        let to_guest = (0..r.count(1 << 16)?).map(|_| r.bytes()).collect::<Result<_, _>>()?;
+        let ports = (0..r.count(1 << 16)?)
+            .map(|_| Ok(((r.u32()?, r.u32()?), Port::decode(r)?)))
+            .collect::<Result<_, Error>>()?;
+        Ok(Self { ports, to_guest, max_payload, throttled, down: false })
+    }
+
     fn handle(&mut self, h: &Header, data: &[u8]) {
         if h.dst.0 != HOST_CID || h.len as usize != data.len() {
             return;
@@ -224,6 +284,53 @@ impl State {
 }
 
 impl Port {
+    fn encode(&self, w: &mut Encoder) {
+        let (cid, port) = self.peer.unwrap_or_default();
+        w.bool(self.peer.is_some());
+        w.u64(cid);
+        w.u32(port);
+        for flag in self.flags() {
+            w.bool(flag);
+        }
+        for number in self.numbers() {
+            w.u32(number);
+        }
+        for data in [&self.received, &self.to_send] {
+            w.bytes(&data.iter().copied().collect::<Vec<_>>());
+        }
+    }
+
+    fn decode<R: io::Read>(r: &mut Decoder<R>) -> Result<Self, Error> {
+        let has_peer = r.bool()?;
+        let peer = (r.u64()?, r.u32()?);
+        let mut port = Self { peer: has_peer.then_some(peer), ..Self::default() };
+        let Self { closed, read_only, received_all, sent_all, credit_requested, broken, .. } = &mut port;
+        for flag in [closed, read_only, received_all, sent_all, credit_requested, broken] {
+            *flag = r.bool()?;
+        }
+        let Self { taken, announced, sent, peer_buffer, peer_taken, shut, .. } = &mut port;
+        for number in [taken, announced, sent, peer_buffer, peer_taken, shut] {
+            *number = r.u32()?;
+        }
+        port.received = r.bytes()?.into();
+        port.to_send = r.bytes()?.into();
+        // What `Stream` writes at once may be more, but then nothing follows.
+        let limit = BUFFER as usize;
+        if port.received.len() > limit || port.to_send.len() > limit && !port.sent_all {
+            return Err(Error::Config("the snapshot is damaged".into()));
+        }
+        Ok(port)
+    }
+
+    /// In the order in which they are saved.
+    fn flags(&self) -> [bool; 6] {
+        [self.closed, self.read_only, self.received_all, self.sent_all, self.credit_requested, self.broken]
+    }
+
+    fn numbers(&self) -> [u32; 6] {
+        [self.taken, self.announced, self.sent, self.peer_buffer, self.peer_taken, self.shut]
+    }
+
     fn is_open(&self) -> bool {
         self.peer.is_some() && !self.closed
     }
@@ -310,6 +417,20 @@ impl Stream {
     /// Opens a slot of a port for reading and writing.
     pub fn both(shared: &Arc<Shared>, port: u32, slot: u32) -> Self {
         Self::new(shared, (port, slot), Port::default())
+    }
+
+    /// Takes the first slot of a port that was restored.
+    pub fn restored(shared: &Arc<Shared>, port: u32) -> Self {
+        Self { shared: shared.clone(), port: (port, 0) }
+    }
+
+    /// Writes all of it, without waiting for room, and then nothing more.
+    pub fn write_last(&self, data: &[u8]) {
+        let mut state = self.shared.vsock.lock();
+        self.with(&mut state, |port, _| {
+            port.to_send.extend(data);
+            port.sent_all = true;
+        });
     }
 
     fn new(shared: &Arc<Shared>, key: (u32, u32), port: Port) -> Self {
