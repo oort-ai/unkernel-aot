@@ -1,0 +1,493 @@
+//! Streams between the host and programs in the guest, over virtio's socket
+//! protocol (`AF_VSOCK`).
+//!
+//! The guest connects to ports of the host. Each of our ports takes one
+//! connection, once. Its two ends are the machine's thread, which carries
+//! packets, and a [`Stream`], for any other thread.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use crate::host::{IRQ_VSOCK, Shared};
+
+pub const HEADER: usize = 44;
+const HOST_CID: u64 = 2;
+const TYPE_STREAM: u16 = 1;
+
+const OP_REQUEST: u16 = 1;
+const OP_RESPONSE: u16 = 2;
+const OP_RST: u16 = 3;
+const OP_SHUTDOWN: u16 = 4;
+const OP_RW: u16 = 5;
+const OP_CREDIT_UPDATE: u16 = 6;
+const OP_CREDIT_REQUEST: u16 = 7;
+
+/// Flags of `OP_SHUTDOWN`: the sender will not receive, or not send, any more.
+const SHUT_RECEIVE: u32 = 1;
+const SHUT_SEND: u32 = 2;
+
+/// What one stream holds in each direction. The guest is told, and waits.
+const BUFFER: u32 = 256 << 10;
+
+/// Packets that may wait for the guest before it has to stop sending. Data has
+/// its own limit, so these are answers to a guest that does not listen to them.
+const MAX_QUEUED: usize = 1024;
+
+#[derive(Default)]
+pub struct Vsock {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    ports: BTreeMap<u32, Port>,
+    to_guest: VecDeque<Vec<u8>>,
+    max_payload: u32,
+    /// The guest was told to wait, and wants an interrupt when it can go on.
+    throttled: bool,
+    /// The machine has ended.
+    down: bool,
+}
+
+/// A port, and its connection. Counters are of bytes, and wrap.
+#[derive(Default)]
+struct Port {
+    /// The guest's address, once it has connected.
+    peer: Option<(u64, u32)>,
+    closed: bool,
+    /// The host only reads. Its side then stays open until the guest is done.
+    read_only: bool,
+
+    received: VecDeque<u8>,
+    received_all: bool,
+    /// Bytes that the reader has taken, now and when the guest was last told.
+    taken: u32,
+    announced: u32,
+
+    to_send: VecDeque<u8>,
+    sent_all: bool,
+    sent: u32,
+    /// The guest's buffer, and how much it has taken from it.
+    peer_buffer: u32,
+    peer_taken: u32,
+    credit_requested: bool,
+    /// The guest does not want more.
+    broken: bool,
+    shut: u32,
+}
+
+struct Header {
+    src: (u64, u32),
+    dst: (u64, u32),
+    len: u32,
+    kind: u16,
+    op: u16,
+    flags: u32,
+    buffer: u32,
+    taken: u32,
+}
+
+impl Header {
+    fn parse(b: &[u8; HEADER]) -> Self {
+        let u16 = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap());
+        let u32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let u64 = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        Self {
+            src: (u64(0), u32(16)),
+            dst: (u64(8), u32(20)),
+            len: u32(24),
+            kind: u16(28),
+            op: u16(30),
+            flags: u32(32),
+            buffer: u32(36),
+            taken: u32(40),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER + self.len as usize);
+        out.extend_from_slice(&self.src.0.to_le_bytes());
+        out.extend_from_slice(&self.dst.0.to_le_bytes());
+        out.extend_from_slice(&self.src.1.to_le_bytes());
+        out.extend_from_slice(&self.dst.1.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.kind.to_le_bytes());
+        out.extend_from_slice(&self.op.to_le_bytes());
+        for v in [self.flags, self.buffer, self.taken] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// The driver's side, for the machine's thread.
+impl Vsock {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the machine has the device at all, which it only does if there is
+    /// a port to connect to.
+    pub fn start(&self, max_packet: u32) -> bool {
+        let mut state = self.lock();
+        state.max_payload = max_packet.saturating_sub(HEADER as u32).min(64 << 10);
+        !state.ports.is_empty() && state.max_payload > 0
+    }
+
+    /// Takes a packet from the guest. `false` if it has to try again later.
+    /// Sets `raise` if there is something to receive.
+    pub fn send(&self, header: &[u8; HEADER], data: &[u8], raise: &mut bool) -> bool {
+        let mut state = self.lock();
+        if state.to_guest.len() >= MAX_QUEUED {
+            state.throttled = true;
+            return false;
+        }
+        state.handle(&Header::parse(header), data);
+        *raise = !state.to_guest.is_empty();
+        drop(state);
+        self.changed.notify_all();
+        true
+    }
+
+    /// The size of the next packet for the guest, or 0.
+    pub fn next_len(&self) -> usize {
+        self.lock().to_guest.front().map_or(0, Vec::len)
+    }
+
+    /// The next packet for the guest. Sets `raise` if the guest can send again.
+    pub fn receive(&self, raise: &mut bool) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        let packet = state.to_guest.pop_front();
+        if state.throttled && state.to_guest.len() < MAX_QUEUED / 2 {
+            state.throttled = false;
+            *raise = true;
+        }
+        packet
+    }
+
+    /// The machine has ended, so nothing more will come.
+    pub fn shut_down(&self) {
+        self.lock().down = true;
+        self.changed.notify_all();
+    }
+}
+
+impl State {
+    fn handle(&mut self, h: &Header, data: &[u8]) {
+        if h.dst.0 != HOST_CID || h.len as usize != data.len() {
+            return;
+        }
+        let Self { ports, to_guest, .. } = self;
+        let port = ports.get_mut(&h.dst.1).filter(|p| h.kind == TYPE_STREAM && !p.closed);
+        let known = port.filter(|p| p.peer.map_or(h.op == OP_REQUEST, |peer| peer == h.src));
+        let Some(port) = known else {
+            if h.op != OP_RST {
+                let (src, dst) = (h.dst, h.src);
+                let reset =
+                    Header { src, dst, len: 0, kind: h.kind, op: OP_RST, flags: 0, buffer: 0, taken: 0 };
+                to_guest.push_back(reset.encode());
+            }
+            return;
+        };
+        if h.buffer != port.peer_buffer || h.taken != port.peer_taken {
+            (port.peer_buffer, port.peer_taken) = (h.buffer, h.taken);
+            port.credit_requested = false;
+        }
+        let number = h.dst.1;
+        match h.op {
+            OP_REQUEST if port.peer.is_none() => {
+                port.peer = Some(h.src);
+                port.packet(number, OP_RESPONSE, 0, &[], to_guest);
+            }
+            OP_RW if !port.received_all && port.received.len() + data.len() <= BUFFER as usize => {
+                port.received.extend(data);
+            }
+            OP_SHUTDOWN => {
+                port.received_all |= h.flags & SHUT_SEND != 0;
+                port.broken |= h.flags & SHUT_RECEIVE != 0;
+                if port.received_all && port.broken {
+                    port.reset(number, to_guest);
+                }
+            }
+            OP_RST => port.closed = true,
+            OP_CREDIT_REQUEST => port.packet(number, OP_CREDIT_UPDATE, 0, &[], to_guest),
+            OP_CREDIT_UPDATE => {}
+            _ => port.reset(number, to_guest),
+        }
+        port.advance(number, self.max_payload, to_guest);
+    }
+}
+
+impl Port {
+    fn is_open(&self) -> bool {
+        self.peer.is_some() && !self.closed
+    }
+
+    fn packet(&mut self, number: u32, op: u16, flags: u32, data: &[u8], out: &mut VecDeque<Vec<u8>>) {
+        let Some(dst) = self.peer else { return };
+        self.announced = self.taken;
+        let header = Header {
+            src: (HOST_CID, number),
+            dst,
+            len: data.len() as u32,
+            kind: TYPE_STREAM,
+            op,
+            flags,
+            buffer: BUFFER,
+            taken: self.taken,
+        };
+        let mut packet = header.encode();
+        packet.extend_from_slice(data);
+        out.push_back(packet);
+    }
+
+    fn reset(&mut self, number: u32, out: &mut VecDeque<Vec<u8>>) {
+        self.packet(number, OP_RST, 0, &[], out);
+        self.closed = true;
+    }
+
+    /// Sends what can be sent now.
+    fn advance(&mut self, number: u32, max_payload: u32, out: &mut VecDeque<Vec<u8>>) {
+        if !self.is_open() {
+            return;
+        }
+        while !self.to_send.is_empty() && !self.broken {
+            let credit = self.peer_buffer.saturating_sub(self.sent.wrapping_sub(self.peer_taken));
+            let n = credit.min(max_payload).min(self.to_send.len() as u32);
+            if n == 0 {
+                if !self.credit_requested {
+                    self.credit_requested = true;
+                    self.packet(number, OP_CREDIT_REQUEST, 0, &[], out);
+                }
+                break;
+            }
+            let data: Vec<u8> = self.to_send.drain(..n as usize).collect();
+            self.packet(number, OP_RW, 0, &data, out);
+            self.sent = self.sent.wrapping_add(n);
+        }
+        let sent_all = self.broken || self.sent_all && self.to_send.is_empty();
+        let shut = match (self.received_all, sent_all) {
+            (true, true) => SHUT_RECEIVE | SHUT_SEND,
+            (false, true) if !self.read_only => SHUT_SEND,
+            _ => 0,
+        };
+        if shut & !self.shut != 0 {
+            self.shut |= shut;
+            self.packet(number, OP_SHUTDOWN, self.shut, &[], out);
+        }
+    }
+}
+
+/// The host's end of a connection. It can be used before the guest connects.
+pub struct Stream {
+    shared: Arc<Shared>,
+    port: u32,
+}
+
+impl Stream {
+    /// Opens a port for reading only.
+    pub fn reader(shared: &Arc<Shared>, port: u32) -> Self {
+        Self::new(shared, port, Port { read_only: true, sent_all: true, ..Port::default() })
+    }
+
+    /// Opens a port for writing. If there is `data`, that is all, and otherwise
+    /// [`write`](Self::write) follows.
+    pub fn writer(shared: &Arc<Shared>, port: u32, data: Option<Vec<u8>>) -> Self {
+        let sent_all = data.is_some();
+        Self::new(
+            shared,
+            port,
+            Port { to_send: data.unwrap_or_default().into(), sent_all, ..Port::default() },
+        )
+    }
+
+    fn new(shared: &Arc<Shared>, number: u32, port: Port) -> Self {
+        shared.vsock.lock().ports.insert(number, port);
+        Self { shared: shared.clone(), port: number }
+    }
+
+    /// Changes the port, and lets the guest know of what follows from that.
+    fn with<T>(&self, state: &mut State, f: impl FnOnce(&mut Port, &mut VecDeque<Vec<u8>>) -> T) -> T {
+        let State { ports, to_guest, max_payload, .. } = state;
+        let port = ports.get_mut(&self.port).expect("ports are not removed");
+        let before = to_guest.len();
+        let result = f(port, to_guest);
+        port.advance(self.port, *max_payload, to_guest);
+        if to_guest.len() > before {
+            // Takes another lock, which nobody holds while waiting for ours.
+            self.shared.raise(IRQ_VSOCK);
+        }
+        result
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.shared.vsock.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for data. Returns 0 when the guest has sent all of it, or has ended.
+    pub fn read(&self, buf: &mut [u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let mut state = self.shared.vsock.lock();
+        loop {
+            let down = state.down;
+            let port = &state.ports[&self.port];
+            if !port.received.is_empty() {
+                break;
+            }
+            if port.received_all || port.closed || down {
+                return 0;
+            }
+            state = self.wait(state);
+        }
+        self.with(&mut state, |port, out| {
+            let n = io::Read::read(&mut port.received, buf).expect("reading memory");
+            port.taken = port.taken.wrapping_add(n as u32);
+            if port.is_open() && port.taken.wrapping_sub(port.announced) >= BUFFER / 2 {
+                port.packet(self.port, OP_CREDIT_UPDATE, 0, &[], out);
+            }
+            n
+        })
+    }
+
+    /// Waits for room in the buffer, not for the guest to read.
+    pub fn write(&self, data: &[u8]) -> io::Result<usize> {
+        let mut state = self.shared.vsock.lock();
+        loop {
+            let port = &state.ports[&self.port];
+            if port.broken || port.closed || port.sent_all || state.down {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let room = BUFFER as usize - port.to_send.len();
+            if room > 0 || data.is_empty() {
+                let n = room.min(data.len());
+                self.with(&mut state, |port, _| port.to_send.extend(&data[..n]));
+                return Ok(n);
+            }
+            state = self.wait(state);
+        }
+    }
+
+    /// Nothing more will be written.
+    pub fn finish(&self) {
+        let mut state = self.shared.vsock.lock();
+        self.with(&mut state, |port, _| port.sent_all = true);
+    }
+
+    /// Ends the connection, or refuses it if the guest has not connected yet.
+    pub fn reset(&self) {
+        let mut state = self.shared.vsock.lock();
+        self.with(&mut state, |port, out| {
+            if !port.closed {
+                port.reset(self.port, out);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GUEST: (u64, u32) = (3, 1000);
+
+    fn packet(op: u16, flags: u32, len: usize, credit: (u32, u32)) -> [u8; HEADER] {
+        let (buffer, taken) = credit;
+        let len = len as u32;
+        let h = Header { src: GUEST, dst: (HOST_CID, 1), len, kind: TYPE_STREAM, op, flags, buffer, taken };
+        h.encode().try_into().unwrap()
+    }
+
+    fn send(shared: &Shared, op: u16, flags: u32, data: &[u8], credit: (u32, u32)) {
+        assert!(shared.vsock.send(&packet(op, flags, data.len(), credit), data, &mut false));
+    }
+
+    /// The operations, flags and data that wait for the guest.
+    fn received(shared: &Shared) -> Vec<(u16, u32, Vec<u8>)> {
+        std::iter::from_fn(|| shared.vsock.receive(&mut false))
+            .map(|p| {
+                let h = Header::parse(p[..HEADER].try_into().unwrap());
+                (h.op, h.flags, p[HEADER..].to_vec())
+            })
+            .collect()
+    }
+
+    fn started() -> Arc<Shared> {
+        let shared = Arc::new(Shared::default());
+        assert!(!shared.vsock.start(100));
+        shared.vsock.lock().max_payload = 4;
+        shared
+    }
+
+    #[test]
+    fn reads_to_the_end() {
+        let shared = started();
+        let stream = Stream::reader(&shared, 1);
+        send(&shared, OP_REQUEST, 0, &[], (10, 0));
+        assert_eq!(received(&shared), [(OP_RESPONSE, 0, vec![])]);
+        send(&shared, OP_RW, 0, b"hello", (10, 0));
+        send(&shared, OP_SHUTDOWN, SHUT_SEND, &[], (10, 0));
+        assert_eq!(received(&shared), [(OP_SHUTDOWN, 3, vec![])]);
+        send(&shared, OP_RST, 0, &[], (10, 0));
+        let mut buf = [0; 3];
+        assert_eq!((stream.read(&mut buf), &buf), (3, b"hel"));
+        assert_eq!((stream.read(&mut buf), stream.read(&mut buf)), (2, 0));
+        // The port is used up.
+        send(&shared, OP_REQUEST, 0, &[], (10, 0));
+        assert_eq!(received(&shared), [(OP_RST, 0, vec![])]);
+    }
+
+    #[test]
+    fn writes_within_the_credit() {
+        let shared = started();
+        let stream = Stream::writer(&shared, 1, None);
+        assert_eq!(stream.write(b"0123456789").unwrap(), 10);
+        send(&shared, OP_REQUEST, 0, &[], (6, 0));
+        let ops = received(&shared);
+        assert_eq!(ops[1..3], [(OP_RW, 0, b"0123".to_vec()), (OP_RW, 0, b"45".to_vec())]);
+        assert_eq!(ops[3..], [(OP_CREDIT_REQUEST, 0, vec![])]);
+        stream.finish();
+        assert!(stream.write(b"x").is_err());
+        assert_eq!(received(&shared), []);
+        send(&shared, OP_CREDIT_UPDATE, 0, &[], (6, 6));
+        assert_eq!(received(&shared), [(OP_RW, 0, b"6789".to_vec()), (OP_SHUTDOWN, SHUT_SEND, vec![])]);
+    }
+
+    #[test]
+    fn limits_what_the_guest_sends() {
+        let shared = started();
+        let stream = Stream::reader(&shared, 1);
+        send(&shared, OP_REQUEST, 0, &[], (10, 0));
+        send(&shared, OP_RW, 0, &vec![1; BUFFER as usize], (10, 0));
+        let mut buf = vec![0; BUFFER as usize / 2];
+        received(&shared);
+        assert_eq!(stream.read(&mut buf), buf.len());
+        assert_eq!(received(&shared), [(OP_CREDIT_UPDATE, 0, vec![])]);
+        // More than there is room for.
+        send(&shared, OP_RW, 0, &vec![1; BUFFER as usize], (10, 0));
+        assert_eq!(received(&shared), [(OP_RST, 0, vec![])]);
+        // Answers that the guest does not fetch.
+        let junk = packet(OP_RW, 0, 0, (0, 0));
+        let sent = (0..10_000).take_while(|_| shared.vsock.send(&junk, &[], &mut false)).count();
+        assert_eq!(sent, MAX_QUEUED);
+        let mut raise = false;
+        while !raise {
+            shared.vsock.receive(&mut raise).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dropped_reader_breaks_the_connection() {
+        let shared = started();
+        let stream = Stream::reader(&shared, 1);
+        send(&shared, OP_REQUEST, 0, &[], (10, 0));
+        received(&shared);
+        stream.reset();
+        assert_eq!(received(&shared), [(OP_RST, 0, vec![])]);
+        shared.vsock.shut_down();
+        assert_eq!(stream.read(&mut [0]), 0);
+    }
+}

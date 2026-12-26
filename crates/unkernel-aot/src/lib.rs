@@ -36,6 +36,7 @@
 //! This crate is MIT OR Apache-2.0, but a binary that links it contains Linux,
 //! which is GPL-2.0-only. See `THIRD-PARTY.md` in the repository.
 
+mod child;
 mod command;
 mod cpio;
 mod disk;
@@ -44,7 +45,9 @@ mod host;
 mod image;
 mod machine;
 mod mem;
+mod vsock;
 
+pub use child::{Child, ChildOutput, ChildStdin};
 pub use command::{Command, Output};
 pub use disk::{BlockDevice, FileDisk, MemDisk};
 pub use image::Image;
@@ -63,6 +66,8 @@ pub enum Error {
     Image(unkernel_oci::Error),
     /// The command did not finish in the time it was given.
     TimedOut,
+    /// The command wrote more than [`Command::max_output`] allows.
+    TooMuchOutput,
     /// The machine ended before the command reported a result.
     Machine {
         exit: Exit,
@@ -78,6 +83,7 @@ impl std::fmt::Display for Error {
             Error::Io(e) => e.fmt(f),
             Error::Image(e) => e.fmt(f),
             Error::TimedOut => f.write_str("the command timed out"),
+            Error::TooMuchOutput => f.write_str("the command wrote more output than is allowed"),
             Error::Machine { exit, console } => {
                 write!(f, "the machine ended without a result ({exit})")?;
                 if !console.is_empty() {

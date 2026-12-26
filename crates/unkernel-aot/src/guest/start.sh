@@ -1,10 +1,10 @@
 # The first process of the program's namespaces. See `init`.
 
 . $own/config
-# What the shell says about the program, such as "Terminated", is not its output.
-exec 3>&2 2> /dev/null
 cd $root
 mount -t proc -o nosuid,nodev,noexec proc proc
 [ "$image" ] && mount --move . /
-(run 2>&3 3>&-)
+# Only the program has the pipes open, so that it alone decides when they close.
+# This shell's own words, such as "Terminated", do not get there either.
+(run < $in > $own/out 2> $own/err)
 exit $?

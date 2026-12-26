@@ -1,4 +1,5 @@
-//! The kernel's host calls: a small WASI preview 1 and the block driver.
+//! The kernel's host calls: a small WASI preview 1, and the block and socket
+//! drivers.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use unkernel_kernel::HostCalls;
 
 use crate::fiber::Current;
 use crate::mem::{self, Fault};
+use crate::vsock::{self, Vsock};
 use crate::{BlockDevice, Exit};
 
 /// WASI errnos.
@@ -29,13 +31,15 @@ mod errno {
 
 /// Linux errnos, for the drivers.
 const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
 const ENODEV: i32 = 19;
 const EROFS: i32 = 30;
 const EOPNOTSUPP: i32 = 95;
 
 /// The bit of the interrupt word for console input and size changes.
-const IRQ_CONSOLE: u32 = 2;
+const IRQ_CONSOLE: u32 = 1 << 1;
+pub const IRQ_VSOCK: u32 = 1 << 6;
 
 /// The exit code of a kernel panic, whose message is on stderr.
 const EXIT_PANIC: i32 = 253;
@@ -55,28 +59,41 @@ pub struct Shared {
     stop: AtomicBool,
     /// Rows in the high half, columns in the low.
     console_size: AtomicU32,
+    /// When the machine stops itself.
+    deadline: Option<Instant>,
+    pub vsock: Vsock,
 }
 
 impl Shared {
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Self { deadline, ..Self::default() }
+    }
+
     fn input(&self) -> MutexGuard<'_, VecDeque<u8>> {
         self.input.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn send(&self, bytes: &[u8]) {
-        let mut input = self.input();
-        input.extend(bytes);
-        // Under the lock, so that `poll_oneoff` does not miss it.
-        self.irqs.fetch_or(IRQ_CONSOLE, Ordering::Relaxed);
+        self.input().extend(bytes);
+        self.raise(IRQ_CONSOLE);
+    }
+
+    /// Interrupts the guest.
+    pub fn raise(&self, irqs: u32) {
+        let input = self.input();
+        // Under the lock, so that `sleep` does not miss it.
+        self.irqs.fetch_or(irqs, Ordering::Relaxed);
         drop(input);
         self.wake.notify_all();
     }
 
+    fn is_late(&self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
-        let input = self.input();
         self.console_size.store(u32::from(rows) << 16 | u32::from(cols), Ordering::Relaxed);
-        self.irqs.fetch_or(IRQ_CONSOLE, Ordering::Relaxed);
-        drop(input);
-        self.wake.notify_all();
+        self.raise(IRQ_CONSOLE);
     }
 
     pub fn stop(&self) {
@@ -141,6 +158,9 @@ impl HostState {
     fn poll_host(&mut self, mem: &mut [u8]) {
         if self.shared.stop.load(Ordering::Relaxed) {
             self.current.exit(Exit::Stopped);
+        }
+        if self.shared.is_late() {
+            self.current.exit(Exit::TimedOut);
         }
         if self.shared.irqs.load(Ordering::Relaxed) != 0 {
             self.take_irqs(mem);
@@ -272,6 +292,7 @@ impl HostState {
     /// kernel only waits when it is idle, so there is no other task to run.
     fn sleep(&self, timeout: Option<Duration>) {
         let until = timeout.and_then(|t| Instant::now().checked_add(t));
+        let until = until.into_iter().chain(self.shared.deadline).min();
         let mut input = self.shared.input();
         while self.shared.irqs.load(Ordering::Relaxed) == 0 && !self.shared.stop.load(Ordering::Relaxed) {
             input = match until {
@@ -445,6 +466,42 @@ impl HostCalls for HostState {
 
     fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32 {
         self.try_block_submit(mem, req as usize).unwrap_or(-EFAULT)
+    }
+
+    fn vsock_init(&mut self, _: &mut [u8], _guest_cid: i32, max_packet: i32) -> i32 {
+        if self.shared.vsock.start(max_packet as u32) { 0 } else { -ENODEV }
+    }
+
+    fn vsock_send(&mut self, mem: &mut [u8], header: i64, data: i64, len: i32) -> i32 {
+        let header = mem::slice(mem, header as usize, vsock::HEADER);
+        // Without data, the pointer means nothing.
+        let data = if len == 0 { Ok(&[][..]) } else { mem::slice(mem, data as usize, addr(len)) };
+        let (Ok(header), Ok(data)) = (header, data) else { return -EFAULT };
+        let mut raise = false;
+        let taken = self.shared.vsock.send(header.try_into().unwrap(), data, &mut raise);
+        if raise {
+            self.shared.raise(IRQ_VSOCK);
+        }
+        if taken { 0 } else { -EAGAIN }
+    }
+
+    fn vsock_rx_len(&mut self, _: &mut [u8]) -> i32 {
+        self.shared.vsock.next_len() as i32
+    }
+
+    fn vsock_recv(&mut self, mem: &mut [u8], buf: i64, max: i32) -> i32 {
+        let mut raise = false;
+        let packet = self.shared.vsock.receive(&mut raise);
+        if raise {
+            self.shared.raise(IRQ_VSOCK);
+        }
+        let Some(packet) = packet else { return 0 };
+        if buf != 0 {
+            let n = packet.len().min(addr(max));
+            let Ok(out) = mem::slice_mut(mem, buf as usize, n) else { return -EFAULT };
+            out.copy_from_slice(&packet[..n]);
+        }
+        packet.len() as i32
     }
 
     fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32 {

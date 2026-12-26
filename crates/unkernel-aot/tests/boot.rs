@@ -1,5 +1,6 @@
 //! Boots real machines.
 
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,73 @@ fn runs_as_another_user() {
     assert!(r.unwrap_err().to_string().contains("no user nosuchuser"));
 }
 
+/// The output comes while the program runs, and what it reads can depend on that.
+#[test]
+fn talks_to_a_running_program() {
+    let mut child = sh("echo ready; while read -r l; do echo \"got $l\"; echo x >&2; done; exit 4")
+        .stdin_piped()
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
+    assert_eq!(lines.next().unwrap(), "ready");
+    for word in ["a", "b", "c"] {
+        writeln!(stdin, "{word}").unwrap();
+        assert_eq!(lines.next().unwrap(), format!("got {word}"));
+    }
+    assert_eq!(child.wait_timeout(Duration::from_millis(50)).unwrap(), None);
+    drop(stdin);
+    assert_eq!(lines.next(), None);
+    assert_eq!((child.wait().unwrap(), child.wait().unwrap()), (4, 4));
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert_eq!(stderr, "x\nx\nx\n");
+}
+
+/// More than the guest has memory for, both ways.
+#[test]
+fn streams_more_than_fits() {
+    const SIZE: usize = 100 << 20;
+    let mut child = Command::new("cat").memory_mib(64).timeout(LIMIT).stdin_piped().spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let chunk = |i: usize| vec![(i % 251) as u8; 1 << 16];
+    std::thread::scope(|s| {
+        s.spawn(move || (0..SIZE >> 16).for_each(|i| stdin.write_all(&chunk(i)).unwrap()));
+        let mut buf = vec![0; 1 << 16];
+        for i in 0..SIZE >> 16 {
+            stdout.read_exact(&mut buf).unwrap();
+            assert!(buf == chunk(i), "chunk {i} differs");
+        }
+        assert_eq!(stdout.read(&mut buf).unwrap(), 0);
+    });
+    assert_eq!(child.wait().unwrap(), 0);
+}
+
+#[test]
+fn closed_streams() {
+    // Nobody reads: the program ends, by SIGPIPE.
+    let mut child = sh("while :; do echo y || exit 9; done").spawn().unwrap();
+    drop(child.stdout.take());
+    assert!([9, 128 + 13].contains(&child.wait().unwrap()));
+    // The program does not read.
+    let mut child = sh("exec < /dev/null; sleep 1000").stdin_piped().spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let error = (0..1000).find_map(|_| stdin.write_all(&[0; 1 << 16]).err());
+    assert_eq!(error.unwrap().kind(), ErrorKind::BrokenPipe);
+    child.kill();
+    assert!(matches!(child.wait(), Err(Error::Machine { exit: Exit::Stopped, .. })));
+    // Data that is not read does not keep the program from ending.
+    let out = sh("exit 3").stdin(vec![0; 1 << 20]).output().unwrap();
+    assert_eq!(out.code, 3);
+}
+
+#[test]
+fn too_much_output() {
+    let r = Command::new("yes").timeout(LIMIT).max_output(1 << 20).output();
+    assert!(matches!(r, Err(Error::TooMuchOutput)), "{r:?}");
+}
+
 /// The guest never sleeps here, so stopping relies on its clock reads.
 #[test]
 fn timeout_stops_a_busy_guest() {
@@ -112,13 +180,13 @@ fn guest_sleep_takes_real_time() {
     assert!(started.elapsed() >= Duration::from_secs(1));
 }
 
-/// Default deny: no network device but loopback, no disk but the result's.
+/// Default deny: no network device but loopback, and no disk.
 #[test]
 fn sees_no_host_devices() {
-    let out = sh("ls /sys/class/net; ls /sys/class/block | grep wd").output().unwrap();
+    let out = sh("ls /sys/class/net; ls /sys/class/block | grep wd; true").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let words: Vec<_> = text.split_whitespace().filter(|w| *w != "lo").collect();
-    assert_eq!(words, ["wda"]);
+    assert_eq!(words, [""; 0]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 #!/bin/busybox sh
 # The guest's init for `Command`: sets the root file system up, runs the program
-# in it, and writes the results to a disk.
+# in it, and connects its streams to the host.
 
 export PATH=/bin
 mount -t devtmpfs devtmpfs /dev
@@ -17,7 +17,7 @@ own=/.unkernel-aot box=/bin/busybox
 if [ "$image" ]; then
 	root=$own/root lower=$own/image upper=$own/upper
 	mkdir -p $root $lower $upper
-	mount -t erofs -o ro /dev/wdb $lower || fail "the image cannot be mounted"
+	mount -t erofs -o ro /dev/wda $lower || fail "the image cannot be mounted"
 	mount -t tmpfs -o mode=755 tmpfs $upper
 	mkdir $upper/files $upper/work
 	# The merged root directory gets its owner and mode from here.
@@ -61,27 +61,31 @@ rmdir dev/.unkernel-aot
 	IFS= read -r dir
 } < $own/resolved
 
-# The program writes to pipes, not to files, which `> /dev/stdout` would truncate.
-o=$own/stdout e=$own/stderr d=/dev/wda b=4096
-mkfifo $o.pipe $e.pipe
-chown "$uid" $own/stdin $o.pipe $e.pipe
-cat $o.pipe > $o &
-cat $e.pipe > $e &
+# Each stream has a connection to a port of the host, and a process that copies.
+# The program itself gets pipes, which it can open again by /dev/stdout.
+port() {
+	/usr/bin/kwbox vsock connect $1
+}
+mkfifo $own/in $own/out $own/err
+chown "$uid" $own/in $own/out $own/err
+in=/dev/null
+[ "$stdin" ] && {
+	in=$own/in
+	port 1 < /dev/null > $in &
+}
+port 2 < $own/out > /dev/null &
+out=$!
+port 3 < $own/err > /dev/null &
+err=$!
 
 # The program gets
 # - a process namespace, so that whatever it leaves running ends with it, and
 #   the pipes are closed;
 # - a mount namespace, in which the image is the real root and not just a chroot.
 #   There, for example, user namespaces would not work.
-export image own box root uid gid home dir
-unshare -m -p -f sh $own/start < $own/stdin > $o.pipe 2> $e.pipe
+export image own box root uid gid home dir in
+unshare -m -p -f sh $own/start < /dev/null > /dev/null 2>&1
 c=$?
-wait
-
-o_len=$(stat -c %s $o) e_len=$(stat -c %s $e)
-dd if=$o of=$d bs=$b seek=1 conv=sync 2> /dev/null &&
-	dd if=$e of=$d bs=$b seek=$((1 + (o_len + b - 1) / b)) conv=sync 2> /dev/null &&
-	sync &&
-	echo "UKAOT1 $c $o_len $e_len" | dd of=$d bs=$b conv=sync 2> /dev/null &&
-	sync
+wait $out $err
+echo $c | port 4 > /dev/null
 poweroff -f

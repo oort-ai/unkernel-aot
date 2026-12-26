@@ -30,6 +30,10 @@ const HANDLED: &[(&str, &str)] = &[
     ("unkernel_wasm_driver_console_size", "console_size"),
     ("unkernel_wasm_driver_block_info", "block_info"),
     ("unkernel_wasm_driver_block_submit", "block_submit"),
+    ("unkernel_wasm_driver_vsock_init", "vsock_init"),
+    ("unkernel_wasm_driver_vsock_send", "vsock_send"),
+    ("unkernel_wasm_driver_vsock_rx_len", "vsock_rx_len"),
+    ("unkernel_wasm_driver_vsock_recv", "vsock_recv"),
     ("unkernel_wasi_preview1_random_get", "random_get"),
     ("unkernel_wasi_preview1_clock_time_get", "clock_time_get"),
     ("unkernel_wasi_preview1_proc_exit", "proc_exit"),
@@ -49,6 +53,8 @@ const HANDLED: &[(&str, &str)] = &[
 const CONSTANT: &[(&str, &str)] = &[
     // No block request is ever left pending, so there is none to reap.
     ("unkernel_wasm_driver_block_reap", "0"),
+    // Whether a connection survives a restored snapshot.
+    ("unkernel_wasm_driver_vsock_keep", "0"),
     // No host JIT: kwemu interprets.
     ("unkernel_kw_host_jit_caps", "0"),
     // -EBUSY: snapshots are not implemented yet.

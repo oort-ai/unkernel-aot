@@ -17,6 +17,13 @@ assert_eq!(out.stdout, b"Linux aarch64\n");
 let python = unkernel_aot::Image::pull("python:3.13-slim")?;
 let out = python.command_with(["python", "-c", "print(6 * 7)"])?.output()?;
 assert_eq!(out.stdout, b"42\n");
+
+// Talk to it while it runs.
+let mut child = Command::new("cat").stdin_piped().spawn()?;
+child.stdin.take().unwrap().write_all(b"hello")?;
+let mut text = String::new();
+child.stdout.take().unwrap().read_to_string(&mut text)?;
+assert_eq!((text.as_str(), child.wait()?), ("hello", 0));
 ```
 
 **Status: early.** It runs programs from OCI images, but without a network; see
@@ -57,7 +64,9 @@ crate, `unkernel-kernel`. Later builds reuse it.
 [`Command`](crates/unkernel-aot/src/command.rs) boots a machine for one program,
 and returns its exit code, stdout and stderr. It takes arguments, environment,
 working directory, stdin, a timeout, and files to put into the guest, such as a
-static `linux/arm64` binary.
+static `linux/arm64` binary. `Command::spawn` returns while the program runs, with
+its streams as `Read` and `Write`, like `std::process::Child`. A program that
+writes faster than you read waits.
 
 [`Image`](crates/unkernel-aot/src/image.rs) is the root file system of an OCI or
 Docker image: `Image::pull` gets a public one from its registry, and its methods
@@ -98,7 +107,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | Crate | |
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
-| `unkernel-aot` | The runtime: host calls, task switching, disks, `Machine`, `Command`, `Image`. |
+| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, `Machine`, `Command`, `Image`. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -109,11 +118,11 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Networking**, and sharing host directories.
 - **Supplementary groups** of the user that an image names, the credentials in
   Docker's configuration, and cleaning up the image cache.
-- **Streaming**: `Command` returns the output at the end. `Machine`'s console is
-  live, but it is a terminal.
+- **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
+  terminal.
 - **Snapshots.**
 - **More than one CPU** per machine. Machines run in parallel with each other.
-- **Speed**: a run takes about 46 ms, but guest programs are interpreted, as
+- **Speed**: a run takes about 40 ms, but guest programs are interpreted, as
   fast as upstream's interpreter in Node and 2 to 3 times slower than its JIT.
   That JIT needs a WebAssembly engine on the host, which is what this project
   leaves out.

@@ -71,7 +71,7 @@ keeps the nesting; it differs in that one constant.
 The Node columns are the upstream package on the same machine, and leave out the
 boot. LLVM's own pass for this (`-enable-dfa-jump-thread`) made no difference.
 
-Booting, running `true` and powering off takes 46 ms (median of 20 runs of
+Booting, running `true` and powering off takes 40 ms (median of 20 runs of
 `cargo run --release --example bench`).
 
 ## Host calls
@@ -120,16 +120,28 @@ condition variable, using no CPU.
 ## Running a command
 
 `Command` appends a second cpio archive to the bundled initramfs, with
-[scripts](../crates/unkernel-aot/src/guest) that set the guest up, stdin, and the
-caller's files. They write the exit code, stdout and stderr to a sparse in-memory
-disk, which the host reads after power-off. The streams stay separate and
-binary-safe, which the console, a terminal, would not allow. The price is that the
-output comes at the end. Streaming needs the vsock driver.
+[scripts](../crates/unkernel-aot/src/guest) that set the guest up, and the
+caller's files.
 
-The program's streams are pipes, though the output ends up in files. If they were
-files, `echo x > /dev/stderr`, which is common in images' start scripts, would
-truncate what is there. A pipe ends when its last writer does, so the program runs
-in a process namespace: when it exits, the kernel kills what it left running.
+stdin, stdout, stderr and the exit code each have a connection from the guest to
+the host, over `AF_VSOCK`, the socket family for virtual machines. The console
+would not do: it is one stream, and a terminal. The bundled `kwbox vsock connect`
+copies between a connection and a pipe.
+
+- **The program has pipes**, not the sockets themselves, so that it can open them
+  again: `echo x > /dev/stderr` is common in images' start scripts, and fails on a
+  socket.
+- **Only the program has them open.** A pipe ends when its last writer does, so a
+  helper that kept one would keep the host waiting.
+- **It runs in a process namespace.** When it exits, the kernel kills what it left
+  running, which might also have the pipes.
+
+[`vsock.rs`](../crates/unkernel-aot/src/vsock.rs) is the host's end. Each
+connection holds up to 256 KiB per direction, which virtio's credit scheme makes
+the guest respect; what exceeds it resets the connection. So a guest cannot make
+the host allocate by writing. `Command::output` has a limit of its own.
+
+Piping 200 MB through `cat` in the guest, in and out, takes about 0.5 s.
 
 ## Images
 

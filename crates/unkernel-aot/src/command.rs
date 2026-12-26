@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::{Error, Exit, Image, Machine, MemDisk, cpio};
+use crate::child::{Child, ChildOutput, ChildStdin};
+use crate::vsock::Stream;
+use crate::{Error, Image, Machine, cpio};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
@@ -9,8 +11,8 @@ use crate::{Error, Exit, Image, Machine, MemDisk, cpio};
 /// [`Image`], plus the files that you [add](Self::file). Each run boots a new
 /// machine, so runs share nothing, and what they write is gone at the end.
 ///
-/// The output is handed over when the program has ended, not while it runs. It
-/// is kept in guest memory until then.
+/// [`output`](Self::output) waits for the program to end. To talk to it while it
+/// runs, use [`spawn`](Self::spawn).
 #[derive(Clone)]
 pub struct Command {
     program: String,
@@ -19,10 +21,18 @@ pub struct Command {
     cwd: String,
     user: String,
     image: Option<Image>,
-    stdin: Vec<u8>,
+    stdin: Stdin,
     files: Vec<(String, u32, Vec<u8>)>,
     memory_mib: usize,
     timeout: Option<Duration>,
+    max_output: usize,
+}
+
+#[derive(Clone)]
+enum Stdin {
+    Null,
+    Data(Vec<u8>),
+    Piped,
 }
 
 /// What a [`Command`] did.
@@ -45,12 +55,12 @@ impl Output {
 const DIR: &str = "/.unkernel-aot";
 const CMDLINE: &str = "console=hvc0 quiet rdinit=/.unkernel-aot/init";
 
-/// The result disk: a header block, stdout from the second block on, and stderr
-/// from the block after that.
-const BLOCK: u64 = 4096;
-const MAGIC: &str = "UKAOT1";
-/// Only an address range; the disk is sparse.
-const RESULT_SIZE: u64 = 16 << 30;
+/// The ports that `guest/init.sh` connects to.
+const STDIN: u32 = 1;
+const STDOUT: u32 = 2;
+const STDERR: u32 = 3;
+/// For the exit code, in decimal.
+const STATUS: u32 = 4;
 
 /// How much of the console an [`Error::Machine`] shows.
 const CONSOLE_KEPT: usize = 4096;
@@ -65,10 +75,11 @@ impl Command {
             cwd: "/".into(),
             user: "0".into(),
             image: None,
-            stdin: Vec::new(),
+            stdin: Stdin::Null,
             files: Vec::new(),
             memory_mib: 256,
             timeout: None,
+            max_output: 256 << 20,
         }
     }
 
@@ -115,7 +126,13 @@ impl Command {
 
     /// What the program reads from its standard input (default: nothing).
     pub fn stdin(mut self, data: impl Into<Vec<u8>>) -> Self {
-        self.stdin = data.into();
+        self.stdin = Stdin::Data(data.into());
+        self
+    }
+
+    /// Gives the [`Child`] of [`spawn`](Self::spawn) a `stdin` to write to.
+    pub fn stdin_piped(mut self) -> Self {
+        self.stdin = Stdin::Piped;
         self
     }
 
@@ -126,8 +143,8 @@ impl Command {
         self
     }
 
-    /// The machine's memory, which also holds the files and the output (default
-    /// 256 MiB).
+    /// The machine's memory, which also holds the files that you add and that the
+    /// program writes (default 256 MiB).
     pub fn memory_mib(mut self, mib: usize) -> Self {
         self.memory_mib = mib;
         self
@@ -140,8 +157,22 @@ impl Command {
         self
     }
 
+    /// How much [`output`](Self::output) and [`Child::wait_with_output`] collect
+    /// of each stream, before they stop the machine and fail with
+    /// [`Error::TooMuchOutput`] (default 256 MiB). It bounds what a guest can make
+    /// the host allocate.
+    pub fn max_output(mut self, bytes: usize) -> Self {
+        self.max_output = bytes;
+        self
+    }
+
     /// Boots a machine, runs the program to its end, and collects its output.
     pub fn output(&self) -> Result<Output, Error> {
+        self.spawn()?.wait_with_output()
+    }
+
+    /// Boots a machine and starts the program, without waiting for either.
+    pub fn spawn(&self) -> Result<Child, Error> {
         let mut initrd = cpio::Archive::after(unkernel_kernel::INITRD);
         for (i, (path, mode, data)) in self.files.iter().enumerate() {
             if path.split('/').any(|c| c == "..") || path.ends_with('/') || path.trim_matches('/').is_empty()
@@ -150,7 +181,6 @@ impl Command {
             }
             initrd.file(&format!("{DIR}/files/{i}"), *mode, data);
         }
-        initrd.file(&format!("{DIR}/stdin"), 0o600, &self.stdin);
         initrd.file(&format!("{DIR}/config"), 0o600, self.settings()?.as_bytes());
         initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
         initrd.file(&format!("{DIR}/start"), 0o600, include_bytes!("guest/start.sh"));
@@ -158,33 +188,43 @@ impl Command {
 
         let console = Arc::new(Mutex::new(Vec::new()));
         let sink = console.clone();
-        let result = MemDisk::new(RESULT_SIZE);
-        let mut machine = Machine::builder()
-            .memory_mib(self.memory_mib)
-            .cmdline(CMDLINE)
-            .initrd(initrd.finish())
-            .disk(result.clone())
-            .console(move |bytes| {
-                let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.extend_from_slice(bytes);
-                let excess = kept.len().saturating_sub(CONSOLE_KEPT);
-                kept.drain(..excess);
-            });
+        let mut machine =
+            Machine::builder().memory_mib(self.memory_mib).cmdline(CMDLINE).initrd(initrd.finish()).console(
+                move |bytes| {
+                    let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    kept.extend_from_slice(bytes);
+                    let excess = kept.len().saturating_sub(CONSOLE_KEPT);
+                    kept.drain(..excess);
+                },
+            );
         if let Some(image) = &self.image {
             machine = machine.disk(image.disk());
         }
-        let mut machine = machine.spawn()?;
-        let exit = match self.timeout {
-            None => machine.wait(),
-            Some(timeout) => machine.wait_timeout(timeout).ok_or(Error::TimedOut)?,
-        };
-        if let Exit::Halt(_) = exit
-            && let Some(output) = read_result(&result)
-        {
-            return Ok(output);
+        if let Some(timeout) = self.timeout {
+            machine = machine.timeout(timeout);
         }
-        let console = console.lock().unwrap_or_else(PoisonError::into_inner);
-        Err(Error::Machine { exit, console: String::from_utf8_lossy(&console).trim().to_string() })
+        let (machine, (stdin, stdout, stderr, status)) = machine.spawn_with(|shared| {
+            let stdin = match &self.stdin {
+                Stdin::Null => None,
+                Stdin::Data(data) => {
+                    Stream::writer(shared, STDIN, Some(data.clone()));
+                    None
+                }
+                Stdin::Piped => Some(ChildStdin(Stream::writer(shared, STDIN, None))),
+            };
+            let reader = |port| Stream::reader(shared, port);
+            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS))
+        })?;
+        Ok(Child {
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            status,
+            machine,
+            console,
+            max_output: self.max_output,
+            code: None,
+        })
     }
 
     /// The part of the guest's init that depends on the command: shell
@@ -195,7 +235,8 @@ impl Command {
         }
         let mut out = String::new();
         let image = if self.image.is_some() { "1" } else { "" };
-        for (name, value) in [("image", image), ("cwd", &self.cwd), ("user", &self.user)] {
+        let stdin = if let Stdin::Null = self.stdin { "" } else { "1" };
+        for (name, value) in [("image", image), ("stdin", stdin), ("cwd", &self.cwd), ("user", &self.user)] {
             out += &format!("{name}={}\n", quote(value)?);
         }
         out += "put_files() {\n:\n";
@@ -231,35 +272,6 @@ fn quote(word: &str) -> Result<String, Error> {
     Ok(format!("'{}'", word.replace('\'', r"'\''")))
 }
 
-/// `None` if the guest wrote no valid result.
-fn read_result(disk: &MemDisk) -> Option<Output> {
-    let mut header = [0; 128];
-    disk.read(0, &mut header).ok()?;
-    let line = std::str::from_utf8(&header).ok()?.lines().next()?;
-    let mut words = line.split(' ');
-    if words.next()? != MAGIC {
-        return None;
-    }
-    let code = words.next()?.parse().ok()?;
-    let stdout_len: u64 = words.next()?.parse().ok()?;
-    let stderr_len: u64 = words.next()?.parse().ok()?;
-    // The guest controls the lengths. It cannot have written more than it has
-    // memory for, so do not allocate for more either.
-    if stdout_len.checked_add(stderr_len)? > 4 << 30 {
-        return None;
-    }
-    let read = |at: u64, len: u64| {
-        let mut buf = vec![0; usize::try_from(len).ok()?];
-        disk.read(at, &mut buf).ok()?;
-        Some(buf)
-    };
-    Some(Output {
-        code,
-        stdout: read(BLOCK, stdout_len)?,
-        stderr: read(BLOCK + stdout_len.next_multiple_of(BLOCK), stderr_len)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,19 +288,5 @@ mod tests {
         assert!(Command::new("").settings().is_err());
         assert!(Command::new("a").env("x=y", "z").settings().is_err());
         assert!(Command::new("a").file("/x\0", 0, "").settings().is_err());
-    }
-
-    #[test]
-    fn parses_results() {
-        let disk = MemDisk::new(1 << 20);
-        assert_eq!(read_result(&disk), None);
-        disk.write(0, b"UKAOT1 3 5 2\n").unwrap();
-        disk.write(BLOCK, b"hello").unwrap();
-        disk.write(2 * BLOCK, b"no").unwrap();
-        let out = Output { code: 3, stdout: b"hello".to_vec(), stderr: b"no".to_vec() };
-        assert_eq!(read_result(&disk), Some(out));
-        // Longer than the disk.
-        disk.write(0, b"UKAOT1 0 99999999 0\n").unwrap();
-        assert_eq!(read_result(&disk), None);
     }
 }

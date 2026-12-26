@@ -5,7 +5,7 @@
 //! Without a program, it runs the image's default. Instead of a name, it takes a
 //! file that `unkernel-oci` converted.
 
-use std::io::Write;
+use std::io::{copy, stderr, stdout};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -16,8 +16,10 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let name = args.next().ok_or("usage: oci IMAGE [ARG]...")?;
     let image = if Path::new(&name).is_file() { Image::open(name)? } else { Image::pull(&name)? };
     let command = if args.peek().is_some() { image.command_with(args)? } else { image.command()? };
-    let out = command.memory_mib(1024).output()?;
-    std::io::stdout().write_all(&out.stdout)?;
-    std::io::stderr().write_all(&out.stderr)?;
-    Ok(ExitCode::from(out.code as u8))
+    let mut child = command.memory_mib(1024).spawn()?;
+    let mut errors = child.stderr.take().unwrap();
+    let thread = std::thread::spawn(move || copy(&mut errors, &mut stderr()));
+    copy(&mut child.stdout.take().unwrap(), &mut stdout())?;
+    thread.join().unwrap()?;
+    Ok(ExitCode::from(child.wait()? as u8))
 }

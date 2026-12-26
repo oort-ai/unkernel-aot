@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use unkernel_kernel::{Kernel, PAGE_SIZE};
 
@@ -25,6 +25,8 @@ pub enum Exit {
     Trap(String),
     /// [`Machine::stop`] was called, or the machine was dropped.
     Stopped,
+    /// The time from [`MachineBuilder::timeout`] was up.
+    TimedOut,
 }
 
 impl fmt::Display for Exit {
@@ -34,6 +36,7 @@ impl fmt::Display for Exit {
             Exit::Panic(why) => write!(f, "kernel panic: {why}"),
             Exit::Trap(why) => write!(f, "trap: {why}"),
             Exit::Stopped => f.write_str("stopped by the host"),
+            Exit::TimedOut => f.write_str("timed out"),
         }
     }
 }
@@ -45,6 +48,7 @@ pub struct MachineBuilder {
     initrd: Vec<u8>,
     console: ConsoleSink,
     disks: Vec<Box<dyn BlockDevice>>,
+    timeout: Option<Duration>,
 }
 
 impl MachineBuilder {
@@ -80,8 +84,19 @@ impl MachineBuilder {
         self
     }
 
+    /// Stops the machine after this long (default: never).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// Boots the machine, on a thread of its own.
     pub fn spawn(self) -> Result<Machine, Error> {
+        self.spawn_with(|_| ()).map(|(machine, ())| machine)
+    }
+
+    /// `setup` runs before the machine does.
+    pub(crate) fn spawn_with<T>(self, setup: impl FnOnce(&Arc<Shared>) -> T) -> Result<(Machine, T), Error> {
         if self.memory_mib > 4096 {
             return Err(Error::Config("a guest can have at most 4096 MiB of memory".into()));
         }
@@ -102,10 +117,14 @@ impl MachineBuilder {
             )));
         }
 
-        let shared = Arc::new(Shared::default());
+        let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
+        let shared = Arc::new(Shared::new(deadline));
+        let extra = setup(&shared);
         let (tx, exit) = mpsc::channel();
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
+            // Also if this thread panics.
+            let _down = ShutDown(for_thread.clone());
             let host = HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks);
             let current = host.current.clone();
             let irq_word = host.irq_word.clone();
@@ -115,13 +134,22 @@ impl MachineBuilder {
             // The receiver is gone if the machine was dropped.
             let _ = tx.send(fiber::run(kernel, &current));
         })?;
-        Ok(Machine { shared, exit, ended: None, thread: Some(thread) })
+        Ok((Machine { shared, exit, ended: None, thread: Some(thread) }, extra))
+    }
+}
+
+/// Lets go of those who wait for the machine's streams.
+struct ShutDown(Arc<Shared>);
+
+impl Drop for ShutDown {
+    fn drop(&mut self) {
+        self.0.vsock.shut_down();
     }
 }
 
 /// A running Linux machine. Dropping it stops it.
 pub struct Machine {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     exit: mpsc::Receiver<Exit>,
     ended: Option<Exit>,
     thread: Option<JoinHandle<()>>,
@@ -137,6 +165,7 @@ impl Machine {
             initrd: unkernel_kernel::INITRD.to_vec(),
             console: Box::new(|_| {}),
             disks: Vec::new(),
+            timeout: None,
         }
     }
 
