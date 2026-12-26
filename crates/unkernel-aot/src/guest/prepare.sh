@@ -1,0 +1,63 @@
+# Runs with the program's root as its root. Adds the caller's files, and finds
+# out who runs the program, and where. Uses no program of the image.
+
+own=/dev/.unkernel-aot box=/dev/.unkernel-aot/busybox
+fail() {
+	echo "unkernel-aot: $*" > /dev/hvc0
+	exit 1
+}
+put() {
+	[ -d "$2" ] && fail "there is a directory at $2"
+	$box mkdir -p "${2%/*}/" && $box rm -f "$2" && $box cp -p $own/files/$1 "$2" || fail "cannot add $2"
+}
+. $own/config
+
+[ -s /etc/hosts ] || {
+	$box mkdir -p /etc
+	echo "127.0.0.1 localhost" > /etc/hosts
+	echo "::1 localhost" >> /etc/hosts
+}
+put_files
+
+is_number() {
+	case $1 in '' | *[!0-9]*) return 1 ;; esac
+}
+u=${user%%:*} uid= gid= home=/
+[ "$u" ] || u=0
+if [ -r /etc/passwd ]; then
+	while IFS=: read -r name _ id group _ dir _ || [ "$name" ]; do
+		if [ "$name" = "$u" ] || [ "$id" = "$u" ]; then
+			uid=$id gid=$group home=${dir:-/}
+			break
+		fi
+	done < /etc/passwd
+fi
+if [ -z "$uid" ]; then
+	is_number "$u" || fail "the guest has no user $u"
+	uid=$u gid=0
+fi
+case $user in
+*:?*)
+	g=${user#*:} gid=
+	if [ -r /etc/group ]; then
+		while IFS=: read -r name _ id _ || [ "$name" ]; do
+			if [ "$name" = "$g" ] || [ "$id" = "$g" ]; then
+				gid=$id
+				break
+			fi
+		done < /etc/group
+	fi
+	if [ -z "$gid" ]; then
+		is_number "$g" || fail "the guest has no group $g"
+		gid=$g
+	fi
+	;;
+esac
+
+$box mkdir -p "/$cwd" && cd "/$cwd" || fail "cannot change to the directory $cwd"
+{
+	echo "$uid"
+	echo "$gid"
+	echo "$home"
+	pwd -P
+} > $own/resolved

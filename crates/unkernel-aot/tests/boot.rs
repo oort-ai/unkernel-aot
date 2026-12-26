@@ -68,6 +68,34 @@ fn many_processes_and_pipes() {
     assert_eq!(out.stdout, b"39\n");
 }
 
+/// The streams are pipes. Files would be truncated here.
+#[test]
+fn reopens_its_streams() {
+    let out = sh("echo a; echo b > /dev/stdout; echo c; echo d > /dev/stderr; echo e >&2").output().unwrap();
+    assert_eq!((&out.stdout[..], &out.stderr[..]), (&b"a\nb\nc\n"[..], &b"d\ne\n"[..]));
+}
+
+/// The sleep still has the streams open.
+#[test]
+fn ends_with_its_program() {
+    let started = Instant::now();
+    let out = sh("sleep 1000 & echo started; kill -TERM $$").output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!((&out.stdout[..], &out.stderr[..], out.code), (&b"started\n"[..], &b""[..], 128 + 15));
+}
+
+#[test]
+fn runs_as_another_user() {
+    let out = sh("id -u; id -g; echo $HOME; cat; echo x > /dev/stdout")
+        .user("1000:1001")
+        .stdin("in\n")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1000\n1001\n/\nin\nx\n");
+    let r = sh("true").user("nosuchuser").output();
+    assert!(r.unwrap_err().to_string().contains("no user nosuchuser"));
+}
+
 /// The guest never sleeps here, so stopping relies on its clock reads.
 #[test]
 fn timeout_stops_a_busy_guest() {

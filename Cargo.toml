@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/unkernel-kernel", "crates/unkernel-aot", "xtask"]
+members = ["crates/unkernel-kernel", "crates/unkernel-aot", "crates/unkernel-oci", "xtask"]
 exclude = ["third_party"]
 # `xtask` must build before the kernel artifact has been fetched.
-default-members = ["crates/unkernel-aot"]
+default-members = ["crates/unkernel-aot", "crates/unkernel-oci"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,15 @@ opt-level = 2
 debug = false
 debug-assertions = false
 overflow-checks = false
+
+# What converts images. Pulling is several times slower without.
+[profile.dev.package]
+crc32fast.opt-level = 3
+flate2.opt-level = 3
+miniz_oxide.opt-level = 3
+ruzstd.opt-level = 3
+sha2.opt-level = 3
+simd-adler32.opt-level = 3
 
 [profile.release.package.unkernel-kernel]
 opt-level = 3

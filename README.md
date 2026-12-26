@@ -13,12 +13,23 @@ use unkernel_aot::Command;
 
 let out = Command::new("uname").arg("-sm").output()?;
 assert_eq!(out.stdout, b"Linux aarch64\n");
+
+let python = unkernel_aot::Image::pull("python:3.13-slim")?;
+let out = python.command_with(["python", "-c", "print(6 * 7)"])?.output()?;
+assert_eq!(out.stdout, b"42\n");
 ```
 
-**Status: early.** It boots to a shell and runs programs; see
+**Status: early.** It runs programs from OCI images, but without a network; see
 [what is missing](#what-is-missing).
 
 ## Try it
+
+`cargo xtask` is an alias that this repository defines, so run everything from
+inside a clone of it:
+
+```bash
+git clone https://github.com/oort-ai/unkernel-aot && cd unkernel-aot
+```
 
 ```bash
 cargo xtask fetch
@@ -34,6 +45,10 @@ cargo run --release --example run -- uname -a
 cargo run --release --example shell
 ```
 
+```bash
+cargo run --release --example oci -- alpine:3.22 cat /etc/os-release
+```
+
 The first build takes minutes and about 6 GB of memory, nearly all of it for one
 crate, `unkernel-kernel`. Later builds reuse it.
 
@@ -44,6 +59,12 @@ and returns its exit code, stdout and stderr. It takes arguments, environment,
 working directory, stdin, a timeout, and files to put into the guest, such as a
 static `linux/arm64` binary.
 
+[`Image`](crates/unkernel-aot/src/image.rs) is the root file system of an OCI or
+Docker image: `Image::pull` gets a public one from its registry, and its methods
+make `Command`s with the image's entry point, environment, working directory and
+user. An image is converted once, to a single file, and is not changed by the
+machines that use it. Images for anything but `linux/arm64` are refused.
+
 [`Machine`](crates/unkernel-aot/src/machine.rs) is the machine itself: a console
 to read and type on, disks (`MemDisk`, `FileDisk`, or your own `BlockDevice`),
 the kernel command line, and the initramfs.
@@ -51,6 +72,21 @@ the kernel command line, and the initramfs.
 The guest can reach what you give it and nothing else. It has no network device
 and does not see host files. Its memory is one buffer, and every access to it is
 bounds-checked; a kernel that goes wrong ends as `Exit::Trap`.
+
+### Images without a registry
+
+[`unkernel-oci`](crates/unkernel-oci) does the conversion, and does not contain
+the kernel. It also reads OCI layouts and `docker save` archives, and can log in
+to a registry. To ship a program with its image in one binary, convert it first:
+
+```bash
+cargo run --release -p unkernel-oci --features registry --example convert -- alpine:3.22 alpine.img
+```
+
+and embed the file: `Image::embedded(include_bytes!("alpine.img"))`.
+
+`Image::pull` is behind the default feature `pull`. Its TLS library needs a C
+compiler to build; without the feature, Cargo is enough.
 
 Programs and images must be `linux/arm64`, on every host. CI boots machines on
 Linux (x86-64), macOS (AArch64) and Windows (x86-64). Linux on AArch64 and macOS
@@ -62,21 +98,22 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | Crate | |
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
-| `unkernel-aot` | The runtime: host calls, task switching, disks, `Machine`, `Command`. |
+| `unkernel-aot` | The runtime: host calls, task switching, disks, `Machine`, `Command`, `Image`. |
+| `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
 [docs/design.md](docs/design.md) has the reasons and the measurements.
 
 ## What is missing
 
-- **OCI images**, and distribution root file systems in general. `Command` runs
-  in the bundled busybox initramfs.
 - **Networking**, and sharing host directories.
+- **Supplementary groups** of the user that an image names, the credentials in
+  Docker's configuration, and cleaning up the image cache.
 - **Streaming**: `Command` returns the output at the end. `Machine`'s console is
   live, but it is a terminal.
 - **Snapshots.**
 - **More than one CPU** per machine. Machines run in parallel with each other.
-- **Speed**: a boot takes about 35 ms, but guest programs are interpreted, as
+- **Speed**: a run takes about 46 ms, but guest programs are interpreted, as
   fast as upstream's interpreter in Node and 2 to 3 times slower than its JIT.
   That JIT needs a WebAssembly engine on the host, which is what this project
   leaves out.

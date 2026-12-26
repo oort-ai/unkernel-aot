@@ -12,6 +12,17 @@
 //! # Ok::<(), unkernel_aot::Error>(())
 //! ```
 //!
+//! Programs come from the bundled busybox, or from an OCI [`Image`]:
+//!
+//! ```no_run
+//! # #[cfg(feature = "pull")] {
+//! let python = unkernel_aot::Image::pull("python:3.13-slim")?;
+//! let out = python.command_with(["python", "-c", "print(6 * 7)"])?.output()?;
+//! assert_eq!(out.stdout, b"42\n");
+//! # }
+//! # Ok::<(), unkernel_aot::Error>(())
+//! ```
+//!
 //! Or drive the machine's console with [`Machine`].
 //!
 //! # What the guest can reach
@@ -30,12 +41,15 @@ mod cpio;
 mod disk;
 mod fiber;
 mod host;
+mod image;
 mod machine;
 mod mem;
 
 pub use command::{Command, Output};
 pub use disk::{BlockDevice, FileDisk, MemDisk};
+pub use image::Image;
 pub use machine::{Exit, Machine, MachineBuilder};
+pub use unkernel_oci;
 
 /// Why a machine could not be started, or a [`Command`] gave no output.
 #[derive(Debug)]
@@ -43,8 +57,10 @@ pub use machine::{Exit, Machine, MachineBuilder};
 pub enum Error {
     /// The configuration cannot work.
     Config(String),
-    /// The host refused a resource (a thread).
+    /// The host refused a resource (a thread), or a file could not be read.
     Io(std::io::Error),
+    /// An image could not be pulled, converted or opened.
+    Image(unkernel_oci::Error),
     /// The command did not finish in the time it was given.
     TimedOut,
     /// The machine ended before the command reported a result.
@@ -60,6 +76,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Config(why) => f.write_str(why),
             Error::Io(e) => e.fmt(f),
+            Error::Image(e) => e.fmt(f),
             Error::TimedOut => f.write_str("the command timed out"),
             Error::Machine { exit, console } => {
                 write!(f, "the machine ended without a result ({exit})")?;
@@ -76,6 +93,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::Image(e) => Some(e),
             _ => None,
         }
     }
@@ -84,5 +102,11 @@ impl std::error::Error for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+impl From<unkernel_oci::Error> for Error {
+    fn from(e: unkernel_oci::Error) -> Self {
+        Error::Image(e)
     }
 }

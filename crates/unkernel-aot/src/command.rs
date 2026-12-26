@@ -1,12 +1,13 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::{Error, Exit, Machine, MemDisk, cpio};
+use crate::{Error, Exit, Image, Machine, MemDisk, cpio};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
-/// The guest is the bundled initramfs, with busybox, plus the files that you
-/// [add](Self::file). Each run boots a new machine, so runs share nothing.
+/// The guest's root file system is the bundled initramfs, with busybox, or an
+/// [`Image`], plus the files that you [add](Self::file). Each run boots a new
+/// machine, so runs share nothing, and what they write is gone at the end.
 ///
 /// The output is handed over when the program has ended, not while it runs. It
 /// is kept in guest memory until then.
@@ -16,6 +17,8 @@ pub struct Command {
     args: Vec<String>,
     env: Vec<(String, String)>,
     cwd: String,
+    user: String,
+    image: Option<Image>,
     stdin: Vec<u8>,
     files: Vec<(String, u32, Vec<u8>)>,
     memory_mib: usize,
@@ -38,8 +41,8 @@ impl Output {
     }
 }
 
-const INIT: &str = "/.unkernel-aot/init";
-const STDIN: &str = "/.unkernel-aot/stdin";
+/// Where the initramfs has our files. `guest/init.sh` knows it too.
+const DIR: &str = "/.unkernel-aot";
 const CMDLINE: &str = "console=hvc0 quiet rdinit=/.unkernel-aot/init";
 
 /// The result disk: a header block, stdout from the second block on, and stderr
@@ -58,11 +61,10 @@ impl Command {
         Self {
             program: program.into(),
             args: Vec::new(),
-            env: vec![
-                ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
-                ("HOME".into(), "/root".into()),
-            ],
+            env: vec![("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())],
             cwd: "/".into(),
+            user: "0".into(),
+            image: None,
             stdin: Vec::new(),
             files: Vec::new(),
             memory_mib: 256,
@@ -80,7 +82,8 @@ impl Command {
         self
     }
 
-    /// Sets an environment variable. The host's environment is not passed on.
+    /// Sets an environment variable. The host's environment is not passed on. The
+    /// guest has a `PATH`, and a `HOME` from its `/etc/passwd`, if you set none.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
         self.env.retain(|(k, _)| *k != key);
@@ -88,7 +91,23 @@ impl Command {
         self
     }
 
-    /// The working directory in the guest (default `/`).
+    /// Uses the root file system of an image. The methods of [`Image`] that make
+    /// commands do this, and apply the image's configuration as well.
+    pub fn image(mut self, image: Image) -> Self {
+        self.image = Some(image);
+        self
+    }
+
+    /// Who runs the program (default: root). As in a Dockerfile, a name or a
+    /// number, and perhaps a group: `nobody`, `1000:1000`. Names are looked up in
+    /// the guest. Supplementary groups are not set.
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = user.into();
+        self
+    }
+
+    /// The working directory in the guest (default `/`). It is created if need
+    /// be.
     pub fn current_dir(mut self, dir: impl Into<String>) -> Self {
         self.cwd = dir.into();
         self
@@ -123,17 +142,19 @@ impl Command {
 
     /// Boots a machine, runs the program to its end, and collects its output.
     pub fn output(&self) -> Result<Output, Error> {
-        let script = self.script()?;
         let mut initrd = cpio::Archive::after(unkernel_kernel::INITRD);
-        for (path, mode, data) in &self.files {
-            if path.split('/').any(|c| c == "..") || path.contains('\0') || path.trim_matches('/').is_empty()
+        for (i, (path, mode, data)) in self.files.iter().enumerate() {
+            if path.split('/').any(|c| c == "..") || path.ends_with('/') || path.trim_matches('/').is_empty()
             {
                 return Err(Error::Config(format!("bad path for a guest file: {path:?}")));
             }
-            initrd.file(path, *mode, data);
+            initrd.file(&format!("{DIR}/files/{i}"), *mode, data);
         }
-        initrd.file(STDIN, 0o600, &self.stdin);
-        initrd.file(INIT, 0o700, script.as_bytes());
+        initrd.file(&format!("{DIR}/stdin"), 0o600, &self.stdin);
+        initrd.file(&format!("{DIR}/config"), 0o600, self.settings()?.as_bytes());
+        initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
+        initrd.file(&format!("{DIR}/start"), 0o600, include_bytes!("guest/start.sh"));
+        initrd.file(&format!("{DIR}/init"), 0o700, include_bytes!("guest/init.sh"));
 
         let console = Arc::new(Mutex::new(Vec::new()));
         let sink = console.clone();
@@ -148,8 +169,11 @@ impl Command {
                 kept.extend_from_slice(bytes);
                 let excess = kept.len().saturating_sub(CONSOLE_KEPT);
                 kept.drain(..excess);
-            })
-            .spawn()?;
+            });
+        if let Some(image) = &self.image {
+            machine = machine.disk(image.disk());
+        }
+        let mut machine = machine.spawn()?;
         let exit = match self.timeout {
             None => machine.wait(),
             Some(timeout) => machine.wait_timeout(timeout).ok_or(Error::TimedOut)?,
@@ -163,53 +187,39 @@ impl Command {
         Err(Error::Machine { exit, console: String::from_utf8_lossy(&console).trim().to_string() })
     }
 
-    /// The guest's init: runs the program and writes the result disk.
-    fn script(&self) -> Result<String, Error> {
-        // `env` would take a program with a `=` for a variable.
-        if self.program.is_empty() || self.program.contains('=') {
-            return Err(Error::Config(format!("bad program name: {:?}", self.program)));
+    /// The part of the guest's init that depends on the command: shell
+    /// assignments, and a function that runs the program.
+    fn settings(&self) -> Result<String, Error> {
+        if self.program.is_empty() {
+            return Err(Error::Config("the name of the program is empty".into()));
         }
-        let mut run = String::from("env -i");
+        let mut out = String::new();
+        let image = if self.image.is_some() { "1" } else { "" };
+        for (name, value) in [("image", image), ("cwd", &self.cwd), ("user", &self.user)] {
+            out += &format!("{name}={}\n", quote(value)?);
+        }
+        out += "put_files() {\n:\n";
+        for (i, (path, ..)) in self.files.iter().enumerate() {
+            out += &format!("put {i} {}\n", quote(&format!("/{}", path.trim_start_matches('/')))?);
+        }
+        out += "}\nrun() {\nexec $box env -i";
+        if !self.env.iter().any(|(k, _)| k == "HOME") {
+            out += " HOME=\"$home\"";
+        }
         for (key, value) in &self.env {
             if key.is_empty() || key.contains('=') {
                 return Err(Error::Config(format!("bad name of an environment variable: {key:?}")));
             }
-            run += " ";
-            run += &quote(&format!("{key}={value}"))?;
+            out += " ";
+            out += &quote(&format!("{key}={value}"))?;
         }
+        out += " $box nsenter -r. -w\"./$dir\" -S $uid -G $gid --";
         for word in std::iter::once(&self.program).chain(&self.args) {
-            run += " ";
-            run += &quote(word)?;
+            out += " ";
+            out += &quote(word)?;
         }
-        let cwd = quote(&self.cwd)?;
-        Ok(format!(
-            r#"#!/bin/busybox sh
-export PATH=/bin
-mount -t devtmpfs devtmpfs /dev
-mount -t proc -o nosuid,nodev,noexec proc /proc
-mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
-ln -sf /proc/self/fd /dev/fd
-ln -sf /proc/self/fd/0 /dev/stdin
-ln -sf /proc/self/fd/1 /dev/stdout
-ln -sf /proc/self/fd/2 /dev/stderr
-mkdir -p /run /tmp /root /dev/pts /dev/shm
-mount -t devpts -o nosuid,noexec devpts /dev/pts
-mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /dev/shm
-mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run
-mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
-echo 0 > /proc/sys/kernel/printk
-o=/run/.stdout e=/run/.stderr d=/dev/wda
-( cd {cwd} && exec {run} ) < {STDIN} > $o 2> $e
-c=$?
-o_len=$(stat -c %s $o) e_len=$(stat -c %s $e)
-dd if=$o of=$d bs={BLOCK} seek=1 conv=sync 2> /dev/null &&
-dd if=$e of=$d bs={BLOCK} seek=$((1 + (o_len + {BLOCK} - 1) / {BLOCK})) conv=sync 2> /dev/null &&
-sync &&
-echo "{MAGIC} $c $o_len $e_len" | dd of=$d bs={BLOCK} conv=sync 2> /dev/null &&
-sync
-poweroff -f
-"#
-        ))
+        out += "\n}\n";
+        Ok(out)
     }
 }
 
@@ -263,9 +273,9 @@ mod tests {
 
     #[test]
     fn rejects_bad_names() {
-        assert!(Command::new("a=b").script().is_err());
-        assert!(Command::new("").script().is_err());
-        assert!(Command::new("a").env("x=y", "z").script().is_err());
+        assert!(Command::new("").settings().is_err());
+        assert!(Command::new("a").env("x=y", "z").settings().is_err());
+        assert!(Command::new("a").file("/x\0", 0, "").settings().is_err());
     }
 
     #[test]

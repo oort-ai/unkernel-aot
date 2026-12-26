@@ -71,7 +71,7 @@ keeps the nesting; it differs in that one constant.
 The Node columns are the upstream package on the same machine, and leave out the
 boot. LLVM's own pass for this (`-enable-dfa-jump-thread`) made no difference.
 
-Booting, running `true` and powering off takes 34 ms (median of 20 runs of
+Booting, running `true` and powering off takes 46 ms (median of 20 runs of
 `cargo run --release --example bench`).
 
 ## Host calls
@@ -119,9 +119,49 @@ condition variable, using no CPU.
 
 ## Running a command
 
-`Command` appends a second cpio archive to the bundled initramfs, with an init
-script, stdin, and the caller's files. The script writes the exit code, stdout
-and stderr to a sparse in-memory disk, which the host reads after power-off. The
-streams stay separate and binary-safe, which the console, a terminal, would not
-allow. The price is that the output comes at the end. Streaming needs the vsock
-driver.
+`Command` appends a second cpio archive to the bundled initramfs, with
+[scripts](../crates/unkernel-aot/src/guest) that set the guest up, stdin, and the
+caller's files. They write the exit code, stdout and stderr to a sparse in-memory
+disk, which the host reads after power-off. The streams stay separate and
+binary-safe, which the console, a terminal, would not allow. The price is that the
+output comes at the end. Streaming needs the vsock driver.
+
+The program's streams are pipes, though the output ends up in files. If they were
+files, `echo x > /dev/stderr`, which is common in images' start scripts, would
+truncate what is there. A pipe ends when its last writer does, so the program runs
+in a process namespace: when it exits, the kernel kills what it left running.
+
+## Images
+
+```
+layers -> tree in memory ----------> directories and inodes
+      \-> contents of files --------> data blocks            -> one file
+```
+
+`unkernel-oci` turns an image into an EROFS file system. The guest mounts it
+read-only, with an overlayfs on top whose upper layer is in the guest's memory.
+
+- **Why EROFS.** The kernel has it, squashfs and ext4. ext4 is made to be
+  written. squashfs is always tables of compressed or stored blocks, and we do not
+  want compression: the guest would decompress in translated code. Uncompressed
+  EROFS is simple enough to write in 300 lines, and one file can serve any number
+  of machines.
+- **Why not unpack on the host.** That needs root for owners and devices, does
+  not work on Windows or on case-insensitive file systems, and is where hostile
+  archives escape with `..` and symbolic links. Here, paths are only ever looked
+  up in a tree in memory, by the rules the guest would use.
+- **One pass.** The contents of files go straight to the output. A file that a
+  later layer replaces or deletes still takes space there.
+- **Checks.** Each blob must have the size and SHA-256 that the manifest gives,
+  and each layer the digest in the configuration. Uncompressed layers may have 64
+  GiB in total, and JSON documents and extended tar headers have limits.
+- **The tar reader is ours**, except for parsing headers: the `tar` crate reads
+  extended headers into memory at whatever size they claim.
+
+In the guest, the image is the root of a mount namespace, not a chroot, so that
+the program sees only its own mounts, and can use user namespaces. busybox's
+`nsenter` sets the user. It sets no supplementary groups.
+
+Converting took 1 to 2.4 s with the download, for seven images from Alpine (9 MB)
+to `node:22-slim` (262 MB), on a data centre's network. We checked the results with
+`fsck.erofs`, and compared Debian's 4,221 files with the layer's archive.
