@@ -82,8 +82,8 @@ its operations. Things that we tried, and left out:
   kernel a trap instead of a hole in the host, so they stay.
 - Huge pages for the guest's memory: 0 to 4%.
 
-Being much faster takes compiling guest code while it runs. kwemu can do that, but
-its output is WebAssembly, which needs the engine that we want to do without.
+Being much faster takes compiling guest code while it runs. kwemu can do that,
+with WebAssembly as its output: see [below](#a-jit-without-a-webassembly-engine).
 
 Booting, running `true` and powering off takes 40 ms (median of 20 runs of
 `cargo run --release --example bench`).
@@ -95,9 +95,9 @@ Not part of this crate. A prototype showed what an optional one would take:
 - kwemu emits a small WebAssembly module per hot block and asks the host to put
   it in a slot of its function table. The modules use one function, about 80
   kinds of instructions, the memory and the table. Without the capabilities for
-  SIMD and tail calls, 600 lines on top of `wasmparser` and Cranelift, which is a
+  SIMD and tail calls, 500 lines on top of `wasmparser` and Cranelift, which is a
   code generator and not an engine, translate all that the workloads below emit.
-- Cranelift takes 5 to 10 times as long per module as V8's first tier. While the
+- Cranelift takes about 10 times as long per module as V8 does in Node. While the
   kernel waits for it, short commands get slower than with the interpreter. But
   a slot whose function returns `budget << 8` makes kwemu interpret the block, so
   a thread can compile while the guest goes on.
