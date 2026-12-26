@@ -52,9 +52,10 @@ The guest can reach what you give it and nothing else. It has no network device
 and does not see host files. Its memory is one buffer, and every access to it is
 bounds-checked; a kernel that goes wrong ends as `Exit::Trap`.
 
-Programs and images must be `linux/arm64`, on every host. Hosts are meant to be
-Linux and macOS on x86-64 and AArch64, and Windows on x86-64. So far only Linux
-on x86-64 has been tested.
+Programs and images must be `linux/arm64`, on every host. CI boots machines on
+Linux (x86-64), macOS (AArch64) and Windows (x86-64). Linux on AArch64 and macOS
+on x86-64 should work but are untested; Windows on AArch64 is
+[not supported](docs/design.md#tasks).
 
 ## How it works
 
