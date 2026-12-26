@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/unkernel-kernel", "crates/unkernel-aot", "crates/unkernel-oci", "xtask"]
+members = ["crates/unkernel-kernel", "crates/unkernel-aot", "crates/unkernel-jit", "crates/unkernel-oci", "xtask"]
 exclude = ["third_party"]
 # `xtask` must build before the kernel artifact has been fetched.
 default-members = ["crates/unkernel-kernel", "crates/unkernel-aot", "crates/unkernel-oci"]
@@ -27,6 +27,12 @@ miniz_oxide.opt-level = 3
 ruzstd.opt-level = 3
 sha2.opt-level = 3
 simd-adler32.opt-level = 3
+
+# The compiler of the JIT, and what its tests compare it with.
+cranelift-codegen.opt-level = 3
+cranelift-frontend.opt-level = 3
+regalloc2.opt-level = 3
+wasmi.opt-level = 3
 
 [profile.release.package.unkernel-kernel]
 opt-level = 3

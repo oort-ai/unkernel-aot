@@ -48,12 +48,11 @@ the repository.
   dynamic.
 - **Parallel code generation.** With `cgu`, functions are free functions in one
   module per file, and rustc gives each module a codegen unit.
-- **The JIT's emitter is a stub.** kwemu can compile hot guest code to
-  WebAssembly, for the host to instantiate. Its function `emitOp` has 110,000
-  instructions, and LLVM had not finished with it after 8 minutes. We report no JIT
-  (`kw_host_jit_caps` returns 0), and only the JIT calls it, so `build.rs`
-  replaces its body with `unreachable`. A build now takes 1 to 3.5 minutes, and
-  5.7 GB of memory at its peak.
+- **The JIT's emitter is a stub**, unless the feature `jit` is on. Its function
+  `emitOp`, which writes WebAssembly for the host to compile, has 110,000
+  instructions. Only the JIT calls it, and we then report none (`kw_host_jit_caps`
+  returns 0), so `build.rs` replaces its body with `unreachable`. A build takes 1 to
+  3.5 minutes, and 5.7 GB of memory at its peak.
 
 ### Making it fast
 
@@ -82,42 +81,67 @@ its operations. Things that we tried, and left out:
   kernel a trap instead of a hole in the host, so they stay.
 - Huge pages for the guest's memory: 0 to 4%.
 
-Being much faster takes compiling guest code while it runs. kwemu can do that,
-with WebAssembly as its output: see [below](#a-jit-without-a-webassembly-engine).
+Being much faster takes compiling guest code while it runs: see
+[below](#compiling-guest-code).
 
 Booting, running `true` and powering off takes 40 ms (median of 20 runs of
 `cargo run --release --example bench`).
 
-### A JIT without a WebAssembly engine
+### Compiling guest code
 
-Not part of this crate. A prototype showed what an optional one would take:
+With the feature `jit` and `Command::jit`, guest code that runs often is compiled to
+code of the host. Both are off by default: they add a code generator to the binary,
+and to what a hostile guest can attack.
 
-- kwemu emits a small WebAssembly module per hot block and asks the host to put
-  it in a slot of its function table. The modules use one function, about 80
-  kinds of instructions, the memory and the table. Without the capabilities for
-  SIMD and tail calls, 500 lines on top of `wasmparser` and Cranelift, which is a
-  code generator and not an engine, translate all that the workloads below emit.
-- Cranelift takes about 10 times as long per module as V8 does in Node. While the
-  kernel waits for it, short commands get slower than with the interpreter. But
-  a slot whose function returns `budget << 8` makes kwemu interpret the block, so
-  a thread can compile while the guest goes on.
-- Most accesses are at a bounded distance from two arguments. Checking those
-  once at the entry leaves 3 in 10 of the bounds checks, and nothing measurable
-  is left to gain from dropping the rest.
-- With today's layout of the generated code, `emitOp` does compile: the kernel's
-  release build took 4 minutes and 6 GB with it.
+kwemu does half of the work. It emits a small WebAssembly module per hot block, and
+asks the host to put it in one of 1024 slots of its function table. The modules use
+one function, about 80 kinds of instructions, the memory and the table. So it takes
+no engine to run them, but a translator for those instructions, on top of
+`wasmparser` and Cranelift. That is `unkernel-jit`, which knows nothing of the kernel.
 
-| Workload, with a boot (medians, s) | Interpreter | JIT | JIT, one CPU |
+- **The modules are not trusted.** They come out of the guest's memory. Each one is
+  validated. Cranelift is given blocks and values in proportion to the module, but
+  the product of the two is what counts: 50 KB of nested loops made it use more
+  than 8 GB. We count that product, and refuse a module at 6 times what the largest
+  of kwemu's takes.
+- **Bounds checks stay.** Most accesses are at a bounded distance from two arguments,
+  the addresses of the guest's registers and of kwemu's state. These are checked
+  once, at the start, which leaves 3 in 10 of the checks. Removing the rest too
+  gained nothing that we could measure. If an argument is too close to the end of
+  the memory, the code returns what the kernel's own function in the slot does, which
+  makes kwemu interpret the block.
+- **A thread compiles while the guest goes on.** Cranelift takes about 10 times as
+  long as V8 does in Node, about 5 ms a block. Waiting for it made short programs
+  slower than without a JIT. Until a block is there, the kernel's own function in the
+  slot runs. A second thread, or compiling the newest block first, made no difference
+  beyond the noise.
+- **Traps do not unwind compiled code**, which has no tables for that. It leaves a
+  number in its context and returns, and `enter` in `unkernel-kernel` panics in its
+  place. A panic below compiled code is caught, and goes on above it.
+- **Code outlives its slot** if a task sleeps in a function that the code called. It
+  is freed when nothing is in it any more.
+- **Pages are never writable and executable at once.** Each block has pages of its
+  own. A machine has at most 64 MiB of code in use, and stops compiling beyond that.
+
+`unkernel-jit` is tested against an interpreter, wasmi, on each instruction and on
+random programs. The other test suites run with the feature as well.
+
+| Workload, with a boot (medians of 5, s) | Interpreted | Compiled | Compiled, one CPU |
 | --- | --- | --- | --- |
-| `sha256sum` of 8 MiB | 2.62 | 0.65 | 0.62 |
-| Shell loop, 20,000 turns | 2.75 | 1.59 | 2.38 |
-| `seq 20000 \| sort -r \| gzip` | 1.36 | 1.07 | 1.47 |
-| `awk`, 20,000 turns | 0.74 | 0.65 | 0.85 |
-| 200 times `/bin/true` in a loop | 0.21 | 0.19 | 0.26 |
+| `sha256sum` of 8 MiB | 2.33 | 0.46 | 0.71 |
+| Shell loop, 20,000 turns | 2.31 | 1.36 | 1.87 |
+| `seq 20000 \| sort -r \| gzip` | 1.61 | 1.01 | 1.92 |
+| 100 times fork and exec | 0.13 | 0.12 | 0.14 |
+| Boot, `true`, power off (of 20) | 0.066 | 0.073 | 0.062 |
 
-It passed the boot and share tests, on x86-64 Linux only. It never freed code,
-kept it writable, and its traps are untested. It added 35 crates and 9 MB to a
-stripped binary.
+These are from `cargo run --release --features jit --example bench`, on a virtual
+machine with 4 CPUs whose speed varies by 10 to 20%. Python gets nothing from it in
+the first second, 1.6 times the speed in a computation of 5 seconds, and 2 times
+once all is compiled.
+
+With the feature, the kernel keeps `emitOp`, and a release build takes about 4 minutes
+and 6 GB. kwemu can also emit SIMD and calls from block to block. Both would make it
+faster, and need more of the translator. We do not offer them yet.
 
 ## Host calls
 

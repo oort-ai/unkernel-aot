@@ -66,6 +66,8 @@ pub struct Shared {
     pub vsock: Vsock,
     /// If the machine has a network device.
     pub net: Option<Link>,
+    #[cfg(feature = "jit")]
+    pub jit: Arc<crate::jit::Counts>,
 }
 
 impl Shared {
@@ -142,6 +144,8 @@ pub struct HostState {
     stderr: Vec<u8>,
     fds: BTreeMap<i32, Fd>,
     started: Instant,
+    #[cfg(feature = "jit")]
+    pub jit: Option<crate::jit::Start>,
 }
 
 impl HostState {
@@ -163,6 +167,8 @@ impl HostState {
             stderr: Vec::new(),
             fds: [(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr), (3, Fd::Root)].into(),
             started: Instant::now(),
+            #[cfg(feature = "jit")]
+            jit: None,
         }
     }
 
@@ -685,5 +691,10 @@ impl HostCalls for HostState {
             Ok(errno::SUCCESS)
         };
         wasi(write(mem))
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit(&mut self, env: unkernel_kernel::jit::Env) -> Option<Box<dyn unkernel_kernel::jit::Compiler>> {
+        self.jit?(env, self.shared.jit.clone())
     }
 }

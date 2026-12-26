@@ -1,10 +1,13 @@
 //! Boots machines on OCI images. The images are made here, from the bundled
 //! busybox, so that no network is needed.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::MaybeJit;
 use sha2::{Digest, Sha256};
 use tar::{Builder, EntryType, Header};
 use unkernel_aot::{Command, Image, unkernel_oci};
@@ -124,7 +127,7 @@ fn image(name: &str, layers: Vec<Layer>, config: serde_json::Value) -> PathBuf {
 }
 
 fn run(command: Command) -> String {
-    let out = command.timeout(LIMIT).output().unwrap();
+    let out = command.timeout(LIMIT).maybe_jit().output().unwrap();
     assert!(out.success() && out.stderr.is_empty(), "{out:?}\n{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }

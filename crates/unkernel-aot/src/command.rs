@@ -29,6 +29,8 @@ pub struct Command {
     network: Network,
     memory_mib: usize,
     timeout: Option<Duration>,
+    #[cfg(feature = "jit")]
+    jit: bool,
     max_output: usize,
 }
 
@@ -93,6 +95,8 @@ impl Command {
             network: Network::new(),
             memory_mib: 256,
             timeout: None,
+            #[cfg(feature = "jit")]
+            jit: false,
             max_output: 256 << 20,
         }
     }
@@ -205,6 +209,22 @@ impl Command {
         self
     }
 
+    /// Compiles guest code that runs often to code of the host (default: no). Programs
+    /// that compute for more than a moment run about 1.5 to 5 times as fast.
+    ///
+    /// It works on a thread of its own, and on a host with nothing to spare, short
+    /// programs get slower. If the host forbids making code at run time, or its
+    /// processor is neither x86-64 nor AArch64, this does nothing.
+    ///
+    /// The code is checked like the rest: it can access the guest's memory only. But
+    /// a compiler that takes input from the guest is more for a hostile guest to
+    /// attack.
+    #[cfg(feature = "jit")]
+    pub fn jit(mut self, on: bool) -> Self {
+        self.jit = on;
+        self
+    }
+
     /// How much [`output`](Self::output) and [`Child::wait_with_output`] collect
     /// of each stream, before they stop the machine and fail with
     /// [`Error::TooMuchOutput`] (default 256 MiB). It bounds what a guest can make
@@ -259,6 +279,10 @@ impl Command {
         machine = machine.network(self.network.clone());
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
+        }
+        #[cfg(feature = "jit")]
+        {
+            machine = machine.jit(self.jit);
         }
         let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
             let stdin = match &self.stdin {

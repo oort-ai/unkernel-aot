@@ -34,5 +34,5 @@ No part of the kernel, and no code generated from it, is in this repository.
 Upstream's repository describes how to build `unkernel.wasm` from source. To use
 a kernel of your own, set `UNKERNEL_WASM` to its path. `build.rs` changes it in
 these ways before the translation: custom sections are removed, the import module
-`wasi_snapshot_preview1` is renamed, and the body of the function
-`.La64.jit.emit.emitOp` is replaced with `unreachable`.
+`wasi_snapshot_preview1` is renamed, and, without the feature `jit`, the body of the
+function `.La64.jit.emit.emitOp` is replaced with `unreachable`.

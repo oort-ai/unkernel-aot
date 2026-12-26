@@ -8,7 +8,8 @@
 //!    become ordinary host calls that our runtime decides about.
 //! 3. Drop code that cannot run here (see `STUBS`).
 //! 4. Transpile.
-//! 5. Generate the `Imports` implementation for the concrete `Host` type.
+//! 5. With the feature `jit`, let the host replace functions (see `jit_hooks`).
+//! 6. Generate the `Imports` implementation for the concrete `Host` type.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -59,25 +60,35 @@ const CONSTANT: &[(&str, &str)] = &[
     ("unkernel_wasm_driver_block_reap", "0"),
     // Whether a connection survives a restored snapshot.
     ("unkernel_wasm_driver_vsock_keep", "0"),
-    // No host JIT: kwemu interprets.
-    ("unkernel_kw_host_jit_caps", "0"),
     // -EBUSY: snapshots are not implemented yet.
     ("unkernel_wasm_snapshot_point", "-16"),
 ];
 
+/// Without the feature `jit`, there is no JIT: kwemu interprets.
+const JIT_OFF: &[(&str, &str)] = &[("unkernel_kw_host_jit_caps", "0")];
+/// With it, `src/jit.rs` has these.
+const JIT_ON: &[(&str, &str)] = &[
+    ("unkernel_kw_host_jit_caps", "self.jit_caps()"),
+    ("unkernel_kw_host_jit_compile", "self.jit_compile(a0, a1, a2)"),
+    ("unkernel_kw_host_jit_free", "self.jit_free(a0)"),
+];
+
 const ENODEV: i32 = 19;
 
-/// Functions whose bodies are dropped. `emitOp` is the code generator of
-/// kwemu's JIT, which emits WebAssembly for the host to compile. This host
-/// offers no JIT (`kw_host_jit_caps`), so it is never called, but as one
-/// function of 110,000 instructions it kept LLVM busy for longer than the rest
-/// of the kernel together.
+/// Functions whose bodies are dropped without the feature `jit`. `emitOp` is the
+/// code generator of kwemu's JIT, which emits WebAssembly for the host to compile.
+/// It is then never called (`JIT_OFF`), but as one function of 110,000 instructions
+/// it takes LLVM a minute or more.
 const STUBS: &[&str] = &[".La64.jit.emit.emitOp"];
+
+/// The names of the functions that the JIT replaces: this, a number, and `).f`.
+const SLOT: &str = ".Lemu.jitcore.Stub(";
 
 /// A function body: no locals, `unreachable`, `end`.
 const UNREACHABLE: &[u8] = &[0x00, 0x00, 0x0b];
 
 fn main() {
+    let jit = env::var_os("CARGO_FEATURE_JIT").is_some();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=UNKERNEL_WASM");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -91,7 +102,7 @@ fn main() {
         )
     });
 
-    let module = split(&wasm);
+    let module = split(&wasm, if jit { &[] } else { STUBS });
     fs::write(out.join("initrd.cpio"), module.initrd).unwrap();
     fs::write(out.join("cmdline.txt"), module.cmdline).unwrap();
     let core = out.join("core.wasm");
@@ -127,8 +138,56 @@ fn main() {
         1,
     );
     assert_ne!(with_cached, generated, "no Imports trait");
-    fs::write(dir.join("lib.rs"), with_cached).unwrap();
-    fs::write(out.join("host_impl.rs"), host_impl(&generated)).unwrap();
+    let library = if jit { jit_hooks(&with_cached, &module.slots, &out) } else { with_cached };
+    fs::write(dir.join("lib.rs"), library).unwrap();
+    fs::write(out.join("host_impl.rs"), host_impl(&generated, if jit { JIT_ON } else { JIT_OFF })).unwrap();
+}
+
+/// kwemu has a function for each block of compiled code, at a slot of the function
+/// table. As such it does nothing, which makes kwemu interpret the block. The host
+/// is to put the compiled code in its place.
+///
+/// The generated table cannot hold such code. But all calls of the slots go through
+/// one generated function, which gets the index of a function: there we ask
+/// `jit::enter` first.
+fn jit_hooks(library: &str, slots: &BTreeSet<u32>, out: &Path) -> String {
+    let (first, last) = (*slots.first().expect("the kernel has no JIT"), *slots.last().unwrap());
+    assert_eq!((last - first) as usize + 1, slots.len(), "the JIT's functions are not in a row");
+    // `t[7805] = 15674u32;` in the generated table.
+    let index_in_table = |function: u32| {
+        let assignment = format!("] = {function}u32;");
+        let (before, _) = library.split_once(&assignment).expect("a slot is not in the table");
+        before.rsplit_once("t[").unwrap().1.parse::<u32>().unwrap()
+    };
+    let sum = first + index_in_table(first);
+    assert!(slots.iter().all(|f| f + index_in_table(*f) == sum), "the slots are not in a row");
+    let constants = format!(
+        "/// The functions that stand in for compiled code, and how many there are.\n\
+         pub const FIRST: u32 = {first};\npub const COUNT: usize = {};\n\
+         /// The index of any of them, plus its index in the table.\npub const SUM: u32 = {sum};\n",
+        slots.len(),
+    );
+    fs::write(out.join("jit_slots.rs"), constants).unwrap();
+
+    // The one that calls functions of four `i64`, which return one.
+    let signature = "(&mut self, f: u32, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {\n";
+    let (before, after) = library.split_once(signature).expect("no calls of compiled code");
+    assert!(!after.contains(signature), "several functions call compiled code");
+    let (rest, name) = before.rsplit_once("    pub fn ").unwrap();
+    let hooked = format!(
+        "{rest}    /// What `call_indirect` does.\n    \
+         pub fn call_slot(&mut self, slot: u32, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {{\n        \
+         let f = *self.table().get(slot as usize).unwrap_or_else(|| trap_table_oob());\n        \
+         self.{name}(f, a0, a1, a2, a3)\n    }}\n\n    \
+         pub fn {name}{signature}        \
+         if let Some(code) = self.imports.compiled(f) {{\n            \
+         return crate::jit::enter(self, code, [a0, a1, a2, a3]);\n        }}\n{after}"
+    );
+    hooked.replacen(
+        "pub trait Imports {\n",
+        "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n",
+        1,
+    )
 }
 
 fn wasm_path() -> PathBuf {
@@ -140,14 +199,17 @@ fn wasm_path() -> PathBuf {
 
 struct Module {
     core: Vec<u8>,
+    /// The indices of the functions that `SLOT` names.
+    slots: BTreeSet<u32>,
     initrd: Vec<u8>,
     cmdline: Vec<u8>,
 }
 
-fn split(wasm: &[u8]) -> Module {
+fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
     const IMPORT: u8 = 2;
     const CODE: u8 = 10;
-    let mut m = Module { core: wasm[..8].to_vec(), initrd: Vec::new(), cmdline: Vec::new() };
+    let mut m =
+        Module { core: wasm[..8].to_vec(), slots: BTreeSet::new(), initrd: Vec::new(), cmdline: Vec::new() };
 
     // The names come last in the file, but say which functions to stub.
     let mut imported = 0;
@@ -164,8 +226,14 @@ fn split(wasm: &[u8]) -> Module {
                 (_, KnownCustom::Name(names)) => {
                     for name in names {
                         let Name::Function(names) = name.expect("the name section") else { continue };
-                        let names = names.into_iter().map(|n| n.unwrap());
-                        stubs.extend(names.filter(|n| STUBS.contains(&n.name)).map(|n| n.index - imported));
+                        for name in names {
+                            let name = name.unwrap();
+                            if stubbed.contains(&name.name) {
+                                stubs.insert(name.index - imported);
+                            } else if name.name.starts_with(SLOT) {
+                                m.slots.insert(name.index);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -174,8 +242,8 @@ fn split(wasm: &[u8]) -> Module {
         }
     }
     assert!(!m.initrd.is_empty(), "the module bundles no initramfs");
-    if stubs.len() != STUBS.len() {
-        println!("cargo:warning=the kernel has no function {STUBS:?}; compiling it may take very long");
+    if stubs.len() != stubbed.len() {
+        println!("cargo:warning=the kernel has no function {stubbed:?}; compiling it may take very long");
     }
 
     let mut bodies = Vec::new();
@@ -288,8 +356,11 @@ fn cache_memory(source: &str, accessors: &[&str]) -> String {
 }
 
 /// Writes `impl Imports for Host` from the methods of the generated trait.
-fn host_impl(generated: &str) -> String {
+fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
+    if jit == JIT_ON {
+        out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
+    }
     out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
     out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");
     out.push_str(
@@ -314,7 +385,7 @@ fn host_impl(generated: &str) -> String {
             handled += 1;
             let args: String = args.iter().map(|a| format!(", {a}")).collect();
             format!("self.calls.{method}(&mut self.memory{args})")
-        } else if let Some((_, value)) = CONSTANT.iter().find(|(n, _)| *n == name) {
+        } else if let Some((_, value)) = CONSTANT.iter().chain(jit).find(|(n, _)| *n == name) {
             (*value).to_string()
         } else if name == "unkernel_wasm_dump_stacktrace" {
             // An empty C string; `a1` is the buffer's size.

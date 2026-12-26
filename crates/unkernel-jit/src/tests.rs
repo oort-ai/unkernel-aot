@@ -1,0 +1,619 @@
+//! Compares compiled code with what an interpreter, wasmi, makes of the module.
+
+use std::fmt::Write as _;
+
+use super::*;
+
+const PAGE: usize = 65536;
+
+/// What `call` finds at the context's address.
+#[repr(C)]
+struct Context {
+    trap: u32,
+    calls: Vec<(u32, [i64; 4])>,
+}
+
+/// Function 0 of the table traps, and the others compute something.
+unsafe extern "C" fn call(context: *mut u32, index: u32, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    // SAFETY: `run` passes a `Context`.
+    let context = unsafe { &mut *context.cast::<Context>() };
+    context.calls.push((index, [a, b, c, d]));
+    if index == 0 {
+        context.trap = 99;
+    }
+    callee(index, [a, b, c, d])
+}
+
+fn callee(index: u32, args: [i64; 4]) -> i64 {
+    args.iter().fold(i64::from(index), |sum, arg| sum.wrapping_mul(31).wrapping_add(*arg))
+}
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    /// Or the context's `u32`.
+    result: Result<i64, u32>,
+    calls: Vec<(u32, [i64; 4])>,
+}
+
+fn try_compile(module: &[u8], memory: &mut [u8]) -> Result<Code, Error> {
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call };
+    Compiler::new(env).unwrap().compile(module)
+}
+
+fn run(code: &Code, args: [i64; 4]) -> Outcome {
+    let mut context = Context { trap: 0, calls: Vec::new() };
+    let [a, b, c, d] = args;
+    // SAFETY: the memory is that of the caller, who has it borrowed.
+    let result = unsafe { code.entry()((&raw mut context).cast(), a, b, c, d) };
+    Outcome { result: if context.trap == 0 { Ok(result) } else { Err(context.trap) }, calls: context.calls }
+}
+
+fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
+    type Calls = Vec<(u32, [i64; 4])>;
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, module).unwrap();
+    let mut store = wasmi::Store::new(&engine, Calls::new());
+    let pages = (memory.len() / PAGE) as u32;
+    let wasm_memory = wasmi::Memory::new(&mut store, wasmi::MemoryType::new(pages, Some(pages))).unwrap();
+    wasm_memory.data_mut(&mut store).copy_from_slice(memory);
+    let ty = wasmi::TableType::new(wasmi::RefType::Func, 8, None);
+    let table = wasmi::Table::new(&mut store, ty, wasmi::Ref::Func(wasmi::Nullable::Null)).unwrap();
+    for index in 0..8 {
+        let f = move |mut caller: wasmi::Caller<'_, Calls>, a: i64, b: i64, c: i64, d: i64| {
+            caller.data_mut().push((index, [a, b, c, d]));
+            if index == 0 { Err(wasmi::Error::new("called 0")) } else { Ok(callee(index, [a, b, c, d])) }
+        };
+        let f = wasmi::Func::wrap(&mut store, f);
+        table.set(&mut store, index.into(), wasmi::Ref::Func(f.into())).unwrap();
+    }
+    let mut linker = wasmi::Linker::new(&engine);
+    linker.define("env", "memory", wasm_memory).unwrap().define("env", "table", table).unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let f = instance.get_typed_func::<(i64, i64, i64, i64), i64>(&store, "f").unwrap();
+    let result = f.call(&mut store, args.into()).map_err(|e| match e.as_trap_code() {
+        Some(wasmi::TrapCode::UnreachableCodeReached) => Trap::Unreachable as u32,
+        Some(wasmi::TrapCode::MemoryOutOfBounds) => Trap::OutOfBounds as u32,
+        Some(wasmi::TrapCode::IntegerDivisionByZero) => Trap::DivideByZero as u32,
+        Some(wasmi::TrapCode::IntegerOverflow) => Trap::Overflow as u32,
+        None => 99,
+        other => panic!("{other:?}"),
+    });
+    memory.copy_from_slice(wasm_memory.data(&store));
+    Outcome { result, calls: store.into_data() }
+}
+
+fn module(body: &str) -> Vec<u8> {
+    let text = format!(
+        "(module (type (func (param i64 i64 i64 i64) (result i64)))
+         (import \"env\" \"memory\" (memory 0)) (import \"env\" \"table\" (table 0 funcref))
+         (func (export \"f\") (type 0) {body}))"
+    );
+    wat::parse_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+/// Runs both, on memory with something in it.
+fn check(body: &str, args: [i64; 4]) -> Outcome {
+    let module = module(body);
+    let mut memory: Vec<u8> = (0..PAGE as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let mut expected_memory = memory.clone();
+    let expected = interpret(&module, &mut expected_memory, args);
+    let code = try_compile(&module, &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
+    let outcome = run(&code, args);
+    assert_eq!(outcome, expected, "{args:?}\n{body}");
+    assert!(memory == expected_memory, "memory differs: {args:?}\n{body}");
+    outcome
+}
+
+const INTS: [i64; 14] = [
+    0,
+    1,
+    -1,
+    2,
+    7,
+    -7,
+    63,
+    255,
+    0x8000,
+    i32::MAX as i64,
+    i32::MIN as i64,
+    i64::MAX,
+    i64::MIN,
+    0x0123_4567_89ab_cdef,
+];
+
+const FLOATS: [f64; 13] = [
+    0.0,
+    -0.0,
+    1.0,
+    -1.5,
+    2.5,
+    0.1,
+    1e10,
+    -1e19,
+    1e300,
+    f64::MIN_POSITIVE,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+];
+
+#[test]
+fn integer_operations() {
+    let binary = ["add", "sub", "mul", "div_s", "div_u", "rem_s", "rem_u", "and", "or", "xor"];
+    let binary = binary.into_iter().chain(["shl", "shr_s", "shr_u", "rotl", "rotr"]);
+    let compare = ["eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"];
+    let mut functions = Vec::new();
+    for op in binary {
+        functions.push(format!("(i64.{op} (local.get 0) (local.get 1))"));
+        functions.push(format!(
+            "(i64.extend_i32_s (i32.{op} (i32.wrap_i64 (local.get 0)) (i32.wrap_i64 (local.get 1))))"
+        ));
+    }
+    for op in compare {
+        functions.push(format!("(i64.extend_i32_u (i64.{op} (local.get 0) (local.get 1)))"));
+        let compare = format!("(i32.{op} (i32.wrap_i64 (local.get 0)) (i32.wrap_i64 (local.get 1)))");
+        functions.push(format!("(select (local.get 0) (i64.const 5) {compare})"));
+        functions.push(format!("(if (result i64) {compare} (then (i64.const 1)) (else (i64.const 2)))"));
+    }
+    for op in ["clz", "ctz", "popcnt", "extend8_s", "extend16_s"] {
+        functions.push(format!("(i64.{op} (local.get 0))"));
+        functions.push(format!("(i64.extend_i32_u (i32.{op} (i32.wrap_i64 (local.get 0))))"));
+    }
+    functions.push("(i64.extend32_s (local.get 0))".into());
+    functions.push("(i64.extend_i32_u (i64.eqz (local.get 0)))".into());
+    functions.push("(i64.extend_i32_u (i32.eqz (i32.wrap_i64 (local.get 0))))".into());
+    check_all(&functions, &INTS);
+}
+
+/// `functions` of the first two arguments, on all pairs of `values`.
+fn check_all(functions: &[String], values: &[i64]) {
+    for body in functions {
+        let module = module(body);
+        let code = try_compile(&module, &mut []).unwrap_or_else(|e| panic!("{e}\n{body}"));
+        for a in values {
+            for b in values {
+                let args = [*a, *b, 0, 0];
+                assert_eq!(run(&code, args), interpret(&module, &mut [], args), "{args:x?}\n{body}");
+            }
+        }
+    }
+}
+
+/// The bits of a float, or of one NaN: which one an operation makes is not defined.
+fn bits(ty: &str, value: &str) -> String {
+    let int = if ty == "f32" { "i32" } else { "i64" };
+    let bits = format!(
+        "({int}.reinterpret_{ty} (select (local.tee ${ty} {value}) ({ty}.const 7777)
+         ({ty}.eq (local.get ${ty}) (local.get ${ty}))))"
+    );
+    if ty == "f32" { format!("(i64.extend_i32_u {bits})") } else { bits }
+}
+
+#[test]
+fn float_operations() {
+    let mut functions = Vec::new();
+    let locals = "(local $f32 f32) (local $f64 f64)";
+    for (ty, other) in [("f32", "f64"), ("f64", "f32")] {
+        let arg = |i: u32| {
+            let value = format!("(f64.reinterpret_i64 (local.get {i}))");
+            if ty == "f32" { format!("(f32.demote_f64 {value})") } else { value }
+        };
+        let (a, b) = (arg(0), arg(1));
+        let mut float = |ty: &str, value: String| functions.push(format!("{locals} {}", bits(ty, &value)));
+        for op in ["add", "sub", "mul", "div", "min", "max"] {
+            float(ty, format!("({ty}.{op} {a} {b})"));
+        }
+        for op in ["abs", "neg", "sqrt", "ceil", "floor", "trunc", "nearest"] {
+            float(ty, format!("({ty}.{op} {a})"));
+        }
+        for (int, value) in [("i64", "(local.get 0)"), ("i32", "(i32.wrap_i64 (local.get 0))")] {
+            for sign in ["s", "u"] {
+                float(ty, format!("({ty}.convert_{int}_{sign} {value})"));
+            }
+        }
+        let between = if ty == "f32" { "f64.promote_f32" } else { "f32.demote_f64" };
+        float(other, format!("({between} {a})"));
+        for op in ["eq", "ne", "lt", "gt", "le", "ge"] {
+            functions.push(format!("(i64.extend_i32_u ({ty}.{op} {a} {b}))"));
+        }
+        for sign in ["s", "u"] {
+            functions.push(format!("(i64.trunc_sat_{ty}_{sign} {a})"));
+            functions.push(format!("(i64.extend_i32_u (i32.trunc_sat_{ty}_{sign} {a}))"));
+        }
+    }
+    functions.push(
+        "(i64.reinterpret_f64 (f64.copysign (f64.const 3) (f64.reinterpret_i64 (local.get 0))))".into(),
+    );
+    check_all(&functions, &FLOATS.map(|f| f.to_bits() as i64));
+}
+
+#[test]
+fn memory() {
+    let end = PAGE as i64;
+    for (load, n) in
+        [("i32.load", 4), ("i32.load8_s", 1), ("i32.load8_u", 1), ("i32.load16_s", 2), ("i32.load16_u", 2)]
+    {
+        for at in [0, 1, end - n, end - n + 1, end, -1, i64::from(u32::MAX) + 9] {
+            check(&format!("(i64.extend_i32_s ({load} (i32.wrap_i64 (local.get 2))))"), [0, 0, at, 0]);
+            check(
+                &format!("(i64.extend_i32_s ({load} offset=9 (i32.wrap_i64 (local.get 2))))"),
+                [0, 0, at - 9, 0],
+            );
+        }
+    }
+    for (load, n) in
+        [("i64.load", 8), ("i64.load8_s", 1), ("i64.load16_u", 2), ("i64.load32_s", 4), ("i64.load32_u", 4)]
+    {
+        for at in [3, end - n, end - n + 1] {
+            check(&format!("({load} offset=1 (i32.wrap_i64 (local.get 2)))"), [0, 0, at - 1, 0]);
+        }
+    }
+    for (store, n) in [("i64.store", 8), ("i64.store8", 1), ("i64.store16", 2), ("i64.store32", 4)] {
+        for at in [3, end - n, end - n + 1] {
+            let body = format!("({store} (i32.wrap_i64 (local.get 2)) (local.get 3)) (local.get 3)");
+            check(&body, [0, 0, at, 0x0123_4567_89ab_cdef]);
+        }
+    }
+    // Offsets go beyond 4 GiB, and do not wrap.
+    let far = check("(i64.load offset=0xffffffff (i32.const -1))", [0; 4]);
+    assert_eq!(far.result, Err(Trap::OutOfBounds as u32));
+}
+
+/// With a memory that ends at a page that cannot be accessed, so that a missing
+/// check is a crash.
+#[test]
+fn nothing_beyond_the_end() {
+    let body =
+        "(i64.add (i64.load (i32.wrap_i64 (i64.add (local.get 1) (i64.and (local.get 2) (i64.const 0xff0)))))
+                         (i64.load offset=24 (i32.wrap_i64 (local.get 0))))";
+    let mut memory = vec![1u8; PAGE];
+    let code = try_compile(&module(body), &mut memory).unwrap();
+    let end = PAGE as i64;
+    let one = 0x0101_0101_0101_0101i64;
+    assert_eq!(run(&code, [0, 0, -1, 77]).result, Ok(one * 2));
+    // The furthest that the accesses could go, whatever the third argument is.
+    assert_eq!(run(&code, [end - 32, end - 0xff8, 0xff0, 77]).result, Ok(one * 2));
+    // From there on it leaves the block to the interpreter.
+    let interpret = Ok(77 << 8);
+    for (a, b) in [(end - 31, 0), (0, end - 0xff7), (-1, 0), (0, -1), (i64::MIN, 0), (1 << 32, 0), (0, end)] {
+        assert_eq!(run(&code, [a, b, 0, 77]).result, interpret, "{a} {b}");
+    }
+    // Only for what it uses.
+    let code = try_compile(&module("(i64.load (i32.wrap_i64 (local.get 0)))"), &mut memory).unwrap();
+    assert_eq!(run(&code, [0, -1, 0, 77]).result, Ok(one));
+    // A distance that never fits is checked where it happens.
+    let far = "(i64.load offset=65536 (i32.wrap_i64 (local.get 0)))";
+    let code = try_compile(&module(far), &mut memory).unwrap();
+    assert_eq!(run(&code, [0, 0, 0, 77]).result, Err(Trap::OutOfBounds as u32));
+    // As if there were no memory at all.
+    let code = try_compile(&module(far), &mut []).unwrap();
+    assert_eq!(run(&code, [0, 0, 0, 77]).result, Err(Trap::OutOfBounds as u32));
+}
+
+/// The bases are only known while nobody assigns to them.
+#[test]
+fn assigned_parameters() {
+    let body = "(local.set 0 (i64.add (local.get 0) (local.get 2)))
+                (i64.load (i32.wrap_i64 (local.get 0)))";
+    assert_eq!(check(body, [8, 0, PAGE as i64, 0]).result, Err(Trap::OutOfBounds as u32));
+    check(body, [8, 0, -8, 0]);
+    let body = "(loop (local.set 1 (i64.add (local.get 1) (i64.const 4096)))
+                  (local.set 3 (i64.xor (local.get 3) (i64.load offset=8 (i32.wrap_i64 (local.get 1)))))
+                  (br_if 0 (i64.lt_u (local.get 1) (local.get 2))))
+                (local.get 3)";
+    check(body, [0, 0, 50_000, 5]);
+    assert_eq!(check(body, [0, 0, 70_000, 5]).result, Err(Trap::OutOfBounds as u32));
+}
+
+#[test]
+fn control_flow() {
+    let sum = "(local i64) (loop $l (local.set 4 (i64.add (local.get 4) (local.get 0)))
+               (br_if $l (i64.ne (local.tee 0 (i64.sub (local.get 0) (i64.const 1))) (i64.const 0)))) (local.get 4)";
+    assert_eq!(check(sum, [10, 0, 0, 0]).result, Ok(55));
+    let table = "(block $c (block $b (block $a (br_table $a $b $c $a (i32.wrap_i64 (local.get 0))))
+                 (return (i64.const 10))) (return (i64.const 20))) (i64.const 30)";
+    for index in [0, 1, 2, 3, 4, -1] {
+        check(table, [index, 0, 0, 0]);
+    }
+    let valued = "(block $b (result i64) (drop (br_if $b (i64.const 1) (i32.wrap_i64 (local.get 0))))
+                  (br_table $b $b (i64.const 2) (i32.const 0)))";
+    check(valued, [0; 4]);
+    check(valued, [1; 4]);
+    // Code that cannot be reached, in each kind of frame.
+    for body in [
+        "(block (br 0) (drop (i32.add (i32.const 1) (i32.const 2))) (block (loop (br 1)))) (local.get 0)",
+        "(if (i32.wrap_i64 (local.get 0)) (then (return (i64.const 1)) (if (i32.const 1) (then) (else)))
+          (else (return (i64.const 2)))) (unreachable)",
+        "(block (result i64) (loop (br 0 (br_if 1 (i64.const 3) (i32.const 1)))) (unreachable))",
+        "(loop (result i64) (return (local.get 0)) (i64.const 1))",
+        "(return (i64.const 4)) (block (br 0))",
+        "(if (result i64) (i64.eqz (local.get 0)) (then (unreachable)) (else (i64.const 6)))",
+    ] {
+        check(body, [0; 4]);
+        check(body, [1; 4]);
+    }
+}
+
+#[test]
+fn calls() {
+    let body = "(i64.store (i32.const 0) (i64.const 1))
+                (local.set 0 (call_indirect (type 0) (local.get 0) (local.get 1) (i64.const 3) (i64.const 4)
+                               (i32.wrap_i64 (local.get 2))))
+                (i64.store (i32.const 0) (i64.const 2))
+                (local.get 0)";
+    let outcome = check(body, [1, 2, 7, 0]);
+    assert_eq!(outcome.calls, [(7, [1, 2, 3, 4])]);
+    // The second store does not happen: `check` compares the memory.
+    assert_eq!(check(body, [1, 2, 0, 0]).result, Err(99));
+}
+
+/// Hundreds of values, so that the frame is larger than a page.
+#[test]
+fn large_frames() {
+    let mut body = String::from("(local");
+    (0..600).for_each(|_| body += " i64");
+    body += ")";
+    for i in 0..600 {
+        write!(body, "(local.set {} (i64.load offset={} (i32.const 0)))", i + 4, i * 8).unwrap();
+    }
+    body += "(drop (call_indirect (type 0) (local.get 0) (local.get 0) (local.get 0) (local.get 0) (i32.const 1)))";
+    body += "(i64.const 0)";
+    for i in 0..600 {
+        write!(body, "(i64.xor (i64.rotl (i64.const 1)) (local.get {}))", i + 4).unwrap();
+    }
+    check(&body, [0; 4]);
+}
+
+#[test]
+fn refuses_other_modules() {
+    let refused = |text: &str| {
+        let module = wat::parse_str(text).unwrap();
+        assert!(matches!(try_compile(&module, &mut []), Err(Error::Module(_))), "{text}");
+    };
+    let ty = "(type (func (param i64 i64 i64 i64) (result i64)))";
+    let memory = "(import \"env\" \"memory\" (memory 0))";
+    let table = "(import \"env\" \"table\" (table 0 funcref))";
+    let f = "(func (export \"f\") (type 0) (i64.const 0))";
+    refused("(module)");
+    refused(&format!("(module {ty} {f})"));
+    refused(&format!("(module {ty} {memory} {f})"));
+    refused(&format!("(module {ty} {memory} {table} (func (type 0) (i64.const 0)))"));
+    refused(&format!("(module {ty} {memory} {table} {f} (func))"));
+    refused(&format!("(module {ty} {memory} {table} {f} (global i32 (i32.const 0)))"));
+    refused(&format!("(module {ty} {memory} {table} {f} (data (i32.const 0) \"x\"))"));
+    refused(&format!("(module {ty} {memory} {table} (import \"env\" \"g\" (func)) {f})"));
+    refused(&format!("(module {ty} {memory} (import \"env\" \"table\" (table 1 funcref)) {f})"));
+    refused(&format!("(module {ty} (import \"env\" \"memory\" (memory i64 0)) {table} {f})"));
+    refused(&format!(
+        "(module (type (func (result i64))) {memory} {table} (func (export \"f\") (type 0) (i64.const 0)))"
+    ));
+
+    // What they are made of.
+    for body in ["(memory.grow (i32.const 1)) (drop) (i64.const 0)", "(i64.trunc_f64_s (f64.const 1))"] {
+        let result = try_compile(&module(body), &mut []);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{body}: {:?}", result.err());
+    }
+    // `call_indirect` of another type than `f`'s.
+    let other = format!(
+        "(module {ty} (type $t (func (result i64))) {memory} {table}
+         (func (export \"f\") (type 0) (call_indirect (type $t) (i32.const 1))))"
+    );
+    assert!(matches!(try_compile(&wat::parse_str(other).unwrap(), &mut []), Err(Error::Unsupported(_))));
+
+    let valid = module("(local.get 0)");
+    assert!(try_compile(&valid, &mut []).is_ok());
+    // Types that do not match, and what is cut off.
+    let text = "(local.get 0)";
+    let at = valid.len() - 3;
+    assert_eq!(valid[at..], [0x20, 0, 0x0b], "{text}");
+    let mut bad = valid.clone();
+    bad[at] = 0x41;
+    assert!(matches!(try_compile(&bad, &mut []), Err(Error::Module(_))));
+    for len in 0..valid.len() {
+        assert!(try_compile(&valid[..len], &mut []).is_err());
+    }
+    assert!(matches!(try_compile(&vec![0; MAX_MODULE + 1], &mut []), Err(Error::Module(_))));
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+
+    fn of<'a>(&mut self, options: &[&'a str]) -> &'a str {
+        options[self.below(options.len() as u64) as usize]
+    }
+
+    /// An address that is mostly in bounds, in one of the ways that kwemu makes them.
+    fn address(&mut self, depth: u32) -> String {
+        let index = self.int(depth);
+        match self.below(8) {
+            0..=2 => format!("(i32.wrap_i64 (local.get {}))", self.below(2)),
+            3 | 4 => format!(
+                "(i32.wrap_i64 (local.tee 5 (i64.add (local.get 1) (i64.and {index} (i64.const {})))))",
+                self.below(3000)
+            ),
+            5 => "(i32.wrap_i64 (local.get 5))".into(),
+            6 => format!("(i32.wrap_i64 (i64.and {index} (i64.const 32767)))"),
+            _ => format!("(i32.wrap_i64 (i64.shr_u {index} (i64.const 47)))"),
+        }
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return match self.below(4) {
+                0 => format!("(i64.const {})", INTS[self.below(14) as usize]),
+                1 => format!("(i64.const {})", self.below(5000)),
+                _ => format!("(local.get {})", self.below(7)),
+            };
+        }
+        let depth = depth - 1;
+        match self.below(12) {
+            0..=4 => {
+                let op = self.of(&[
+                    "add", "add", "and", "and", "sub", "mul", "or", "xor", "shl", "shr_u", "shr_s", "rotr",
+                ]);
+                format!("(i64.{op} {} {})", self.int(depth), self.int(depth))
+            }
+            5 => {
+                let op = self.of(&["div_s", "div_u", "rem_s", "rem_u"]);
+                format!("(i64.{op} {} (i64.or {} (i64.const 1)))", self.int(depth), self.int(depth))
+            }
+            6 => format!("(select {} {} {})", self.int(depth), self.int(depth), self.condition(depth)),
+            7 => format!(
+                "(if (result i64) {} (then {}) (else {}))",
+                self.condition(depth),
+                self.int(depth),
+                self.int(depth)
+            ),
+            8 => {
+                let op = self.of(&["clz", "ctz", "popcnt", "extend32_s"]);
+                format!("(i64.{op} {})", self.int(depth))
+            }
+            9 => {
+                let op = self.of(&["add", "sub", "mul", "div", "min"]);
+                let (a, b) = (self.int(depth), self.int(depth));
+                let value = format!("(f64.{op} (f64.convert_i64_s {a}) (f64.reinterpret_i64 {b}))");
+                bits("f64", &value)
+            }
+            _ => {
+                let op = self.of(&["load", "load32_u", "load32_s", "load16_u", "load8_u", "load8_s"]);
+                format!("(i64.{op} offset={} {})", self.below(600), self.address(depth))
+            }
+        }
+    }
+
+    fn condition(&mut self, depth: u32) -> String {
+        let op = self.of(&["eq", "ne", "lt_u", "lt_s", "ge_u", "gt_s"]);
+        match self.below(4) {
+            0 => format!("(i32.wrap_i64 {})", self.int(depth)),
+            1 => format!("(i64.eqz {})", self.int(depth)),
+            _ => format!("(i64.{op} {} {})", self.int(depth), self.int(depth)),
+        }
+    }
+
+    /// `assignable` are the locals from this one on.
+    fn statements(&mut self, depth: u32, assignable: u64) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + self.below(4) {
+            match self.below(if depth == 0 { 4 } else { 9 }) {
+                0 | 1 => {
+                    let local = assignable + self.below(7 - assignable);
+                    write!(out, "(local.set {local} {})", self.int(2))
+                }
+                2 | 3 => {
+                    let op = self.of(&["store", "store32", "store16", "store8"]);
+                    write!(out, "(i64.{op} offset={} {} {})", self.below(600), self.address(1), self.int(2))
+                }
+                4 => write!(
+                    out,
+                    "(if {} (then {}) (else {}))",
+                    self.condition(1),
+                    self.statements(depth - 1, assignable),
+                    self.statements(depth - 1, assignable)
+                ),
+                5 => write!(
+                    out,
+                    "(block (br_if 0 {}) {})",
+                    self.condition(1),
+                    self.statements(depth - 1, assignable)
+                ),
+                // `$n` bounds the turns of all loops together.
+                6 => write!(
+                    out,
+                    "(loop {} (br_if 0 (i32.and {} (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 1)))
+                     (i32.const 0)))))",
+                    self.statements(depth - 1, assignable),
+                    self.condition(1)
+                ),
+                7 => write!(
+                    out,
+                    "(block (block (block (br_table 0 1 2 (i32.wrap_i64 {}))) {}) {})",
+                    self.int(1),
+                    self.statements(depth - 1, assignable),
+                    self.statements(depth - 1, assignable)
+                ),
+                _ => write!(
+                    out,
+                    "(local.set 4 (call_indirect (type 0) {} {} {} {} (i32.const {})))",
+                    self.int(1),
+                    self.int(1),
+                    self.int(1),
+                    self.int(1),
+                    if self.below(40) == 0 { 0 } else { 1 + self.below(7) }
+                ),
+            }
+            .unwrap();
+        }
+        out
+    }
+}
+
+#[test]
+fn random_programs() {
+    let mut random = Random(1);
+    let mut results = [0; 2];
+    for i in 0..1500 {
+        // Every fourth assigns to the bases, too.
+        let assignable = if i % 4 == 0 { 0 } else { 4 };
+        let body = format!(
+            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local.set $n (i32.const 40)) {} {}",
+            random.statements(3, assignable),
+            random.int(3)
+        );
+        let base = |random: &mut Random| random.below(PAGE as u64 - 5000) as i64;
+        let args = [base(&mut random), base(&mut random), INTS[random.below(14) as usize], i];
+        let outcome = check(&body, args);
+        results[usize::from(outcome.result.is_ok())] += 1;
+    }
+    // Both happen, or this does not test much.
+    assert!(results[0] > 50 && results[1] > 500, "{results:?}");
+}
+
+/// What a hostile guest could send to use up the host's time or memory.
+#[test]
+fn compiling_is_bounded() {
+    // Every local has to be tracked through every loop.
+    let deep = |locals: usize, loops: usize| {
+        let mut body = format!("(local{})", " i64".repeat(locals));
+        body += &"loop ".repeat(loops);
+        for i in 4..4 + locals {
+            write!(body, "local.get {i} i64.const 1 i64.add local.set {i} ").unwrap();
+        }
+        body + &"local.get 0 i32.wrap_i64 br_if 0 end ".repeat(loops) + "local.get 4"
+    };
+    let tables = |locals: usize| {
+        let mut body = format!("(local{}) block loop ", " i64".repeat(locals));
+        for i in 4..4 + locals {
+            write!(body, "local.get {i} i64.const 1 i64.add local.set {i} ").unwrap();
+        }
+        format!("{body} (br_table {} (i32.wrap_i64 (local.get 0))) end end i64.const 0", "0 1 ".repeat(9_000))
+    };
+    let zero = "(i64.const 0)";
+    let fine = [
+        deep(50, 500),
+        format!("(local.get 0) {}", "(i64.popcnt)".repeat(60_000)),
+        format!("{}{} {zero}", "block ".repeat(20_000), "end ".repeat(20_000)),
+        format!("{}{} {zero}", "loop ".repeat(20_000), "end ".repeat(20_000)),
+        format!("{} {zero}", "(drop (i64.load (i32.wrap_i64 (local.get 2))))".repeat(9_000)),
+        format!("(block (block (br_table {} (i32.const 0)))) {zero}", "0 1 ".repeat(30_000)),
+        format!("(local{}) (local.get 40000)", " i64".repeat(49_000)),
+    ];
+    let blocks = "block local.get 1 i32.wrap_i64 br_if 0 end ".repeat(400);
+    let refused = [
+        deep(1000, 5000),
+        deep(100, 5000),
+        tables(1000),
+        format!("{} {blocks} {} {zero}", "local.get 0 i64.popcnt ".repeat(2000), "drop ".repeat(2000)),
+    ];
+    for body in fine {
+        assert!(try_compile(&module(&body), &mut []).is_ok(), "{}", &body[..60]);
+    }
+    for body in refused {
+        let result = try_compile(&module(&body), &mut []);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{}: {:?}", &body[..60], result.err());
+    }
+}

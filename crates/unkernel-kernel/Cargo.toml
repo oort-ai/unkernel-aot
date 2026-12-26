@@ -10,6 +10,12 @@ repository.workspace = true
 license = "(MIT OR Apache-2.0) AND GPL-2.0-only"
 publish = false
 
+[features]
+# Keeps the part of the kernel that emits code for the host to compile, and the
+# hooks to run it (`src/jit.rs`). Without a compiler from `HostCalls::jit`, nothing
+# changes but the time to build this.
+jit = []
+
 [lib]
 doctest = false
 test = false

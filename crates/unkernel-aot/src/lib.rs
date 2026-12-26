@@ -44,6 +44,8 @@ mod disk;
 mod fiber;
 mod host;
 mod image;
+#[cfg(feature = "jit")]
+mod jit;
 mod machine;
 mod mem;
 mod net;

@@ -1,4 +1,6 @@
 //! Times boots and guest computation: `cargo run --release --example bench`
+//!
+//! With `--features jit`, also with guest code compiled.
 
 use std::time::{Duration, Instant};
 
@@ -9,12 +11,20 @@ fn main() -> Result<(), unkernel_aot::Error> {
     let sh = |script: &str| Command::new("sh").arg("-c").arg(script);
     measure("100 fork + exec", 5, &sh("i=0; while [ $i -lt 100 ]; do /bin/true; i=$((i+1)); done"))?;
     measure("shell loop, 20k turns", 5, &sh("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"))?;
-    measure("sha256sum of 1 MiB", 5, &sh("head -c 1048576 /dev/zero | sha256sum"))?;
+    measure("sha256sum of 8 MiB", 5, &sh("head -c 8388608 /dev/zero | sha256sum"))?;
+    measure("seq | sort -r | gzip", 5, &sh("seq 20000 | sort -r | gzip | wc -c"))?;
+    Ok(())
+}
+
+fn measure(what: &str, runs: usize, command: &Command) -> Result<(), unkernel_aot::Error> {
+    time(what, runs, command)?;
+    #[cfg(feature = "jit")]
+    time("  compiled", runs, &command.clone().jit(true))?;
     Ok(())
 }
 
 /// Every time includes a boot.
-fn measure(what: &str, runs: usize, command: &Command) -> Result<(), unkernel_aot::Error> {
+fn time(what: &str, runs: usize, command: &Command) -> Result<(), unkernel_aot::Error> {
     let mut times = Vec::new();
     for _ in 0..runs {
         let started = Instant::now();

@@ -1,16 +1,19 @@
 //! The guest's network, against servers in this process.
 
+mod common;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::MaybeJit;
 use unkernel_aot::{Command, Error, Machine, Network, Output};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
 fn sh(script: &str, network: Network) -> Command {
-    Command::new("sh").args(["-c", script]).network(network).timeout(LIMIT)
+    Command::new("sh").args(["-c", script]).network(network).timeout(LIMIT).maybe_jit()
 }
 
 fn text(out: &Output) -> (i32, &str, &str) {

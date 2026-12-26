@@ -10,6 +10,8 @@
 //!
 //! It sees no files of the host, unless `-v HOST_DIR:GUEST_DIR` comes before the
 //! image, for reading, or `-v HOST_DIR:GUEST_DIR:rw`.
+//!
+//! With `cargo run --features jit`, guest code that runs often is compiled.
 
 use std::io::{copy, stderr, stdout};
 use std::path::Path;
@@ -40,6 +42,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let (host, guest) = paths.rsplit_once(':').ok_or(usage)?;
         Ok::<_, &str>(if writable { command.share_writable(host, guest) } else { command.share(host, guest) })
     })?;
+    #[cfg(feature = "jit")]
+    let command = command.jit(true);
     let mut child = command.network(network).memory_mib(1024).spawn()?;
     let mut errors = child.stderr.take().unwrap();
     let thread = std::thread::spawn(move || copy(&mut errors, &mut stderr()));

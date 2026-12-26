@@ -18,11 +18,12 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}${{ matrix.features && ', jit' }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        features: ["", "--features jit"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -33,17 +34,20 @@ jobs:
             ~/.cargo/registry
             artifacts
             target
-          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
+          key: ${{ matrix.os }}${{ matrix.features && '-jit' }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
       - run: cargo xtask fetch
-      - run: cargo test --locked --no-run
-      - run: cargo test --locked --no-fail-fast -- --test-threads=2
+      - if: matrix.features
+        run: cargo test --locked -p unkernel-jit
+      - run: cargo test --locked ${{ matrix.features }} --no-run
+      - run: cargo test --locked ${{ matrix.features }} --no-fail-fast -- --test-threads=2
 
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo fmt -p unkernel-kernel -p unkernel-aot -p unkernel-oci -p xtask --check
+      - run: cargo fmt -p unkernel-kernel -p unkernel-aot -p unkernel-jit -p unkernel-oci -p xtask --check
       - run: cargo xtask fetch
       - run: cargo clippy --locked --workspace --lib --bins --examples --tests --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot --no-default-features --lib --no-deps -- -D warnings
+      - run: cargo clippy --locked -p unkernel-aot --features jit --lib --examples --tests --no-deps -- -D warnings

@@ -1,9 +1,12 @@
 //! Directories of the host in the guest.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use common::MaybeJit;
 use unkernel_aot::{Command, Error};
 
 /// A new directory, which is removed at the end.
@@ -36,7 +39,7 @@ impl Drop for Temp {
 }
 
 fn sh(script: &str) -> Command {
-    Command::new("sh").args(["-c", script]).timeout(Duration::from_secs(60))
+    Command::new("sh").args(["-c", script]).timeout(Duration::from_secs(60)).maybe_jit()
 }
 
 /// Runs it, and returns what it wrote to both streams.

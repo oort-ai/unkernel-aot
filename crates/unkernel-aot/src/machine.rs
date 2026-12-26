@@ -51,6 +51,8 @@ pub struct MachineBuilder {
     disks: Vec<Box<dyn BlockDevice>>,
     network: Network,
     timeout: Option<Duration>,
+    #[cfg(feature = "jit")]
+    pub(crate) jit: Option<crate::jit::Start>,
 }
 
 impl MachineBuilder {
@@ -100,6 +102,13 @@ impl MachineBuilder {
         self
     }
 
+    /// Compiles guest code that runs often, like [`Command::jit`](crate::Command::jit).
+    #[cfg(feature = "jit")]
+    pub fn jit(mut self, on: bool) -> Self {
+        self.jit = on.then_some(crate::jit::start);
+        self
+    }
+
     /// Boots the machine, on a thread of its own.
     pub fn spawn(self) -> Result<Machine, Error> {
         self.spawn_with(|_| ()).map(|(machine, ())| machine)
@@ -139,7 +148,12 @@ impl MachineBuilder {
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
             let _down = down;
-            let host = HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks);
+            #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+            let mut host = HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks);
+            #[cfg(feature = "jit")]
+            {
+                host.jit = self.jit;
+            }
             let current = host.current.clone();
             let irq_word = host.irq_word.clone();
             let kernel = Kernel::new(pages, Box::new(host));
@@ -182,6 +196,8 @@ impl Machine {
             disks: Vec::new(),
             network: Network::new(),
             timeout: None,
+            #[cfg(feature = "jit")]
+            jit: None,
         }
     }
 

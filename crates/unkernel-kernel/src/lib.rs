@@ -12,6 +12,8 @@ mod kernel {
     include!(concat!(env!("OUT_DIR"), "/kernel/lib.rs"));
 }
 
+#[cfg(feature = "jit")]
+pub mod jit;
 mod memory;
 
 pub use kernel::Wasm2RsTrap as Trap;
@@ -82,6 +84,11 @@ pub trait HostCalls {
     ) -> i32;
     fn fd_close(&mut self, mem: &mut [u8], fd: i32) -> i32;
     fn fd_filestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32;
+
+    /// What compiles guest code for this kernel. Asked for once, when the emulator
+    /// starts. If there is none, it interprets.
+    #[cfg(feature = "jit")]
+    fn jit(&mut self, env: jit::Env) -> Option<Box<dyn jit::Compiler>>;
 }
 
 /// The memory is a field, not a method of `dyn HostCalls`: every guest load and
@@ -91,6 +98,8 @@ struct Host {
     memory: Vec<u8>,
     cached: Memory,
     calls: Box<dyn HostCalls>,
+    #[cfg(feature = "jit")]
+    jit: jit::Jit,
 }
 
 include!(concat!(env!("OUT_DIR"), "/host_impl.rs"));
@@ -117,7 +126,14 @@ impl Kernel {
         assert!(pages <= 65536, "the guest is limited to 4 GiB");
         let mut memory = vec![0; pages * PAGE_SIZE];
         let cached = Memory::new(&mut memory);
-        Self { instance: kernel::Instance::new(Host { memory, cached, calls }) }
+        let host = Host {
+            memory,
+            cached,
+            calls,
+            #[cfg(feature = "jit")]
+            jit: jit::Jit::default(),
+        };
+        Self { instance: kernel::Instance::new(host) }
     }
 
     /// Boots. Does not return: the kernel ends through [`HostCalls::proc_exit`].

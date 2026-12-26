@@ -116,6 +116,26 @@ The guest can reach what you give it and nothing else. Its memory is one buffer,
 and every access to it is bounds-checked; a kernel that goes wrong ends as
 `Exit::Trap`.
 
+### Faster programs
+
+With the feature `jit`, `Command::jit(true)` compiles guest code that runs often, on a
+thread beside the machine:
+
+```rust
+command.jit(true)
+```
+
+Programs that compute for more than a moment run about 1.5 to 5 times as fast. Short
+ones gain nothing, and lose a little if the host has just one CPU to spare. It needs
+Rust 1.98, an x86-64 or AArch64 host that allows making code at run time, and a few MB
+more in the binary. It is still no WebAssembly engine, but it is a compiler that takes
+input from the guest: leave it out if you do not trust your guests.
+[How it works](docs/design.md#compiling-guest-code).
+
+```bash
+cargo run --release --features jit --example oci -- python:3.13-alpine python -c 'print(sum(range(10**7)))'
+```
+
 ### Images without a registry
 
 [`unkernel-oci`](crates/unkernel-oci) does the conversion, and does not contain
@@ -142,6 +162,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
 | `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories, the network, `Machine`, `Command`, `Image`. |
+| `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -158,10 +179,8 @@ on x86-64 should work but are untested; Windows on AArch64 is
   terminal.
 - **Snapshots.**
 - **More than one CPU** per machine. Machines run in parallel with each other.
-- **Speed**: a run takes about 40 ms, but guest programs are interpreted, as
-  fast as upstream's interpreter in Node and 2 to 3 times slower than its JIT.
-  That JIT needs a WebAssembly engine on the host, which is what this project
-  leaves out.
+- **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
+  [compile them](#faster-programs). Even then they are far from native.
 - **A native stack overflow in the kernel ends the host process.** Each kernel
   task has 1 MiB of native stack with a guard page. Linux bounds its own stack
   use, but nothing here proves that a hostile guest cannot reach the guard, so
