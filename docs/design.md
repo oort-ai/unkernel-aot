@@ -88,6 +88,37 @@ its output is WebAssembly, which needs the engine that we want to do without.
 Booting, running `true` and powering off takes 40 ms (median of 20 runs of
 `cargo run --release --example bench`).
 
+### A JIT without a WebAssembly engine
+
+Not part of this crate. A prototype showed what an optional one would take:
+
+- kwemu emits a small WebAssembly module per hot block and asks the host to put
+  it in a slot of its function table. The modules use one function, about 80
+  kinds of instructions, the memory and the table. Without the capabilities for
+  SIMD and tail calls, 600 lines on top of `wasmparser` and Cranelift, which is a
+  code generator and not an engine, translate all that the workloads below emit.
+- Cranelift takes 5 to 10 times as long per module as V8's first tier. While the
+  kernel waits for it, short commands get slower than with the interpreter. But
+  a slot whose function returns `budget << 8` makes kwemu interpret the block, so
+  a thread can compile while the guest goes on.
+- Most accesses are at a bounded distance from two arguments. Checking those
+  once at the entry leaves 3 in 10 of the bounds checks, and nothing measurable
+  is left to gain from dropping the rest.
+- With today's layout of the generated code, `emitOp` does compile: the kernel's
+  release build took 4 minutes and 6 GB with it.
+
+| Workload, with a boot (medians, s) | Interpreter | JIT | JIT, one CPU |
+| --- | --- | --- | --- |
+| `sha256sum` of 8 MiB | 2.62 | 0.65 | 0.62 |
+| Shell loop, 20,000 turns | 2.75 | 1.59 | 2.38 |
+| `seq 20000 \| sort -r \| gzip` | 1.36 | 1.07 | 1.47 |
+| `awk`, 20,000 turns | 0.74 | 0.65 | 0.85 |
+| 200 times `/bin/true` in a loop | 0.21 | 0.19 | 0.26 |
+
+It passed the boot and share tests, on x86-64 Linux only. It never freed code,
+kept it writable, and its traps are untested. It added 35 crates and 9 MB to a
+stripped binary.
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's

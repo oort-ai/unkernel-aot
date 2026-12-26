@@ -36,7 +36,7 @@ jobs:
           key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
       - run: cargo xtask fetch
       - run: cargo test --locked --no-run
-      - run: cargo test --locked -- --test-threads=2
+      - run: cargo test --locked --no-fail-fast -- --test-threads=2
 
   lint:
     runs-on: ubuntu-latest
