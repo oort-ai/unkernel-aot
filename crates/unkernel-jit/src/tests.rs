@@ -40,6 +40,20 @@ fn try_compile(module: &[u8], memory: &mut [u8]) -> Result<Code, Error> {
     Compiler::new(env).unwrap().compile(module)
 }
 
+/// For this processor, and for the oldest one of its kind, which cannot do all.
+fn compile_twice(module: &[u8], memory: &mut [u8]) -> Result<Vec<Code>, Error> {
+    let mut codes = vec![try_compile(module, memory)?];
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call };
+    let mut compiler = Compiler::new(env).unwrap();
+    compiler.compiler = compile::Compiler::new(arch::Features::least());
+    match compiler.compile(module) {
+        Ok(code) => codes.push(code),
+        Err(Error::Unsupported(what)) => assert!(what.contains("this processor"), "{what}"),
+        Err(e) => return Err(e),
+    }
+    Ok(codes)
+}
+
 fn run(code: &Code, args: [i64; 4]) -> Outcome {
     let mut context = Context { trap: 0, calls: Vec::new() };
     let [a, b, c, d] = args;
@@ -74,7 +88,9 @@ fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
         Some(wasmi::TrapCode::UnreachableCodeReached) => Trap::Unreachable as u32,
         Some(wasmi::TrapCode::MemoryOutOfBounds) => Trap::OutOfBounds as u32,
         Some(wasmi::TrapCode::IntegerDivisionByZero) => Trap::DivideByZero as u32,
-        Some(wasmi::TrapCode::IntegerOverflow) => Trap::Overflow as u32,
+        Some(wasmi::TrapCode::IntegerOverflow | wasmi::TrapCode::BadConversionToInteger) => {
+            Trap::Overflow as u32
+        }
         None => 99,
         other => panic!("{other:?}"),
     });
@@ -95,13 +111,17 @@ fn module(body: &str) -> Vec<u8> {
 fn check(body: &str, args: [i64; 4]) -> Outcome {
     let module = module(body);
     let mut memory: Vec<u8> = (0..PAGE as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let before = memory.clone();
     let mut expected_memory = memory.clone();
     let expected = interpret(&module, &mut expected_memory, args);
-    let code = try_compile(&module, &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
-    let outcome = run(&code, args);
-    assert_eq!(outcome, expected, "{args:?}\n{body}");
-    assert!(memory == expected_memory, "memory differs: {args:?}\n{body}");
-    outcome
+    let codes = compile_twice(&module, &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
+    for code in codes {
+        memory.copy_from_slice(&before);
+        let outcome = run(&code, args);
+        assert_eq!(outcome, expected, "{args:?}\n{body}");
+        assert!(memory == expected_memory, "memory differs: {args:?}\n{body}");
+    }
+    expected
 }
 
 const INTS: [i64; 14] = [
@@ -121,7 +141,7 @@ const INTS: [i64; 14] = [
     0x0123_4567_89ab_cdef,
 ];
 
-const FLOATS: [f64; 13] = [
+const FLOATS: [f64; 25] = [
     0.0,
     -0.0,
     1.0,
@@ -135,6 +155,19 @@ const FLOATS: [f64; 13] = [
     f64::INFINITY,
     f64::NEG_INFINITY,
     f64::NAN,
+    // What is just inside and outside of integers.
+    -0.9,
+    -1.0,
+    2147483647.5,
+    2147483648.0,
+    -2147483648.9,
+    -2147483649.0,
+    4294967295.9,
+    4294967296.0,
+    9223372036854774784.0,
+    9223372036854775808.0,
+    -9223372036854775808.0,
+    18446744073709551616.0,
 ];
 
 #[test]
@@ -169,12 +202,168 @@ fn integer_operations() {
 fn check_all(functions: &[String], values: &[i64]) {
     for body in functions {
         let module = module(body);
-        let code = try_compile(&module, &mut []).unwrap_or_else(|e| panic!("{e}\n{body}"));
+        let codes = compile_twice(&module, &mut []).unwrap_or_else(|e| panic!("{e}\n{body}"));
         for a in values {
             for b in values {
                 let args = [*a, *b, 0, 0];
-                assert_eq!(run(&code, args), interpret(&module, &mut [], args), "{args:x?}\n{body}");
+                let expected = interpret(&module, &mut [], args);
+                for code in &codes {
+                    assert_eq!(run(code, args), expected, "{args:x?}\n{body}");
+                }
             }
+        }
+    }
+}
+
+/// The compiler treats an operand by where it is: a constant, a local, a register, or
+/// the frame. This has all pairs, with the result in a local and on the stack.
+#[test]
+fn operands_in_every_place() {
+    // Opening a block writes the stack to the frame.
+    let place = |local: u32, value: i64, kind: u32| match kind {
+        0 => format!("i64.const {value}"),
+        1 => format!("local.get {local}"),
+        2 => format!("local.get {local} i64.const 1 i64.rotl i64.const 1 i64.rotr"),
+        _ => format!("local.get {local} i64.const 1 i64.rotl i64.const 1 i64.rotr block end"),
+    };
+    let wrap = "i32.wrap_i64";
+    let mut binary = Vec::new();
+    for op in ["add", "sub", "mul", "and", "or", "xor", "shl", "shr_s", "shr_u", "rotl", "rotr"] {
+        binary.push((op, false));
+    }
+    for op in ["div_s", "div_u", "rem_s", "rem_u"] {
+        binary.push((op, false));
+    }
+    for op in ["eq", "lt_s", "gt_u", "le_s", "ge_u"] {
+        binary.push((op, true));
+    }
+    for (a, b) in [(-7, 3), (0x1234_5678_9abc_def0, -1), (5, 0x8000_0000), (1 << 40 | 9, 1 << 33 | 7)] {
+        for kinds in 0..16 {
+            let (x, y) = (place(0, a, kinds / 4), place(1, b, kinds % 4));
+            for (op, compares) in &binary {
+                let wide = if *compares { "i64.extend_i32_u" } else { "" };
+                let results = [
+                    format!("{x} {y} i64.{op} {wide}"),
+                    format!("{x} {wrap} {y} {wrap} i32.{op} i64.extend_i32_u"),
+                ];
+                for result in results {
+                    let body = format!(
+                        "(local i64) {result} {result} local.set 4 local.get 4 i64.const 77 i64.mul i64.add
+                         {result} local.set 0 local.get 0 i64.xor"
+                    );
+                    check(&body, [a, b, 0, 0]);
+                }
+            }
+            let select = format!("{x} {y} local.get 2 {wrap} select {x} {y} {y} {x} i64.lt_u select i64.sub");
+            check(&select, [a, b, 1, 0]);
+            check(&select, [a, b, 0, 0]);
+        }
+    }
+}
+
+/// Locals that are used more than all others, so that these are in the frame. `first`
+/// is the index of the first one.
+fn crowd(first: u32) -> (String, String) {
+    let uses: String = (first..first + 20).map(|i| format!("local.get {i} drop ")).collect();
+    (" i64".repeat(20), format!("loop loop loop loop {uses} end end end end "))
+}
+
+/// Registers that have a copy of a local for a while.
+#[test]
+fn copies_of_locals() {
+    let (locals, uses) = crowd(5);
+    let load = "local.get 2 i32.wrap_i64 i64.load";
+    for body in [
+        // The result goes to a register that could have the index.
+        "local.get 1 i32.wrap_i64 i64.load drop block (result i64) block (result i64) i64.const 5
+             local.get 1 i32.wrap_i64 br_table 0 1 0 end i64.const 100 i64.add end"
+            .to_string(),
+        // Changed on one path, or by itself.
+        format!("{load} drop local.get 0 i64.eqz if i64.const 16 local.set 2 end {load}"),
+        format!(
+            "{load} drop local.get 0 i64.eqz if i64.const 16 local.set 2 else i64.const 24 local.set 2 end
+                 {load}"
+        ),
+        format!("{load} drop local.get 0 i64.eqz if {load} return end local.get 2 {load} i64.add"),
+        format!("{load} drop block local.get 0 i64.eqz br_if 0 {load} local.set 2 end local.get 2"),
+        format!(
+            "{load} local.get 2 i64.const 8 i64.add local.tee 2 local.get 2 i64.mul i64.add {load} i64.add"
+        ),
+        format!("{load} drop local.get 2 local.set 4 i64.const 8 local.set 2 {load} local.get 4 i64.sub"),
+        format!(
+            "loop {load} drop local.get 2 i64.const 8 i64.add local.tee 2 i64.const 80 i64.lt_u br_if 0 end
+                 {load}"
+        ),
+        format!(
+            "{load} drop local.get 0 local.get 1 local.get 2 local.get 2 i32.const 2
+                 call_indirect (type 0) {load} i64.add"
+        ),
+    ] {
+        for index in [0, 1, 2] {
+            for a in [0, 1] {
+                check(&format!("(local i64{locals}) {uses} {body}"), [a, index, index, 0]);
+            }
+        }
+    }
+}
+
+/// More values than there are registers, and locals that change while they are on the
+/// stack.
+#[test]
+fn full_registers() {
+    let all = (0..12).map(|i| format!("local.get 0 i64.const {i} i64.mul ")).collect::<String>();
+    check(&format!("{all} {}", "i64.sub ".repeat(11)), [12345, 0, 0, 0]);
+    let calls = format!(
+        "{all} local.get 0 local.get 1 local.get 0 local.get 1 i32.const 3 call_indirect (type 0) {}",
+        "i64.sub ".repeat(12)
+    );
+    check(&calls, [12345, 678, 0, 0]);
+    let changes = (0..12)
+        .map(|i| {
+            format!("local.get 0 local.get 0 i64.const {i} i64.add local.set 0 local.get 1 local.tee 2 ")
+        })
+        .collect::<String>();
+    check(&format!("{changes} {}", "i64.sub ".repeat(23)), [5, 7, 0, 0]);
+    let floats =
+        (0..12).map(|i| format!("local.get 0 f64.convert_i64_s f64.const {i} f64.mul ")).collect::<String>();
+    check(&format!("{floats} {} i64.reinterpret_f64", "f64.sub ".repeat(11)), [12345, 0, 0, 0]);
+}
+
+/// Floats in memory, locals, results of blocks and calls, and what only looks at them.
+#[test]
+fn floats_go_everywhere() {
+    for (ty, int, wide) in [("f64", "i64", ""), ("f32", "i32", "i64.extend_i32_u")] {
+        let at = "i32.const 40000";
+        for body in [
+            format!("{at} {ty}.load offset=3 {int}.reinterpret_{ty} {wide}"),
+            format!("{at} i32.const 16 {ty}.load {ty}.store offset=1 i64.const 0"),
+            format!(
+                "(local {ty}) local.get 2 i32.wrap_i64 {ty}.load local.tee 4 {ty}.abs local.set 4 {at}
+                     local.get 4 {ty}.store local.get 4 {int}.reinterpret_{ty} {wide}"
+            ),
+            format!(
+                "(local {ty} {ty}) i32.const 8 {ty}.load local.set 4 local.get 4 local.get 5
+                     local.get 0 i32.wrap_i64 select {int}.reinterpret_{ty} {wide}"
+            ),
+            format!(
+                "local.get 0 i32.wrap_i64 if (result {ty}) {ty}.const 1.5 else i32.const 8 {ty}.load end
+                     {int}.reinterpret_{ty} {wide}"
+            ),
+            format!(
+                "block (result {ty}) {ty}.const -3 local.get 0 i32.wrap_i64 br_if 0 {ty}.neg end
+                     {int}.reinterpret_{ty} {wide}"
+            ),
+            format!(
+                "i32.const 8 {ty}.load local.get 0 local.get 0 local.get 0 local.get 0 i32.const 2
+                     call_indirect (type 0) drop {int}.reinterpret_{ty} {wide}"
+            ),
+            format!(
+                "{int}.const 0x3fc00000 {ty}.reinterpret_{int} i32.const 8 {ty}.load {ty}.copysign
+                     {int}.reinterpret_{ty} {wide}"
+            ),
+        ] {
+            check(&body, [0, 0, 24, 0]);
+            check(&body, [1, 0, 24, 0]);
         }
     }
 }
@@ -217,6 +406,8 @@ fn float_operations() {
             functions.push(format!("(i64.extend_i32_u ({ty}.{op} {a} {b}))"));
         }
         for sign in ["s", "u"] {
+            functions.push(format!("(i64.trunc_{ty}_{sign} {a})"));
+            functions.push(format!("(i64.extend_i32_u (i32.trunc_{ty}_{sign} {a}))"));
             functions.push(format!("(i64.trunc_sat_{ty}_{sign} {a})"));
             functions.push(format!("(i64.extend_i32_u (i32.trunc_sat_{ty}_{sign} {a}))"));
         }
@@ -389,7 +580,7 @@ fn refuses_other_modules() {
     ));
 
     // What they are made of.
-    for body in ["(memory.grow (i32.const 1)) (drop) (i64.const 0)", "(i64.trunc_f64_s (f64.const 1))"] {
+    for body in ["(memory.grow (i32.const 1)) (drop) (i64.const 0)", "(i64.extend_i32_u (memory.size))"] {
         let result = try_compile(&module(body), &mut []);
         assert!(matches!(result, Err(Error::Unsupported(_))), "{body}: {:?}", result.err());
     }
@@ -559,8 +750,10 @@ fn random_programs() {
     for i in 0..1500 {
         // Every fourth assigns to the bases, too.
         let assignable = if i % 4 == 0 { 0 } else { 4 };
+        let (locals, uses) = if i % 2 == 0 { crowd(9) } else { Default::default() };
         let body = format!(
-            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local.set $n (i32.const 40)) {} {}",
+            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local{locals}) (local.set $n (i32.const 40))
+             {uses} {} {}",
             random.statements(3, assignable),
             random.int(3)
         );
@@ -593,27 +786,95 @@ fn compiling_is_bounded() {
         format!("{body} (br_table {} (i32.wrap_i64 (local.get 0))) end end i64.const 0", "0 1 ".repeat(9_000))
     };
     let zero = "(i64.const 0)";
+    let blocks = "block local.get 1 i32.wrap_i64 br_if 0 end ".repeat(400);
+    let deep_stack = "local.get 1 ".repeat(9000);
     let fine = [
         deep(50, 500),
+        deep(1000, 5000),
+        tables(1000),
         format!("(local.get 0) {}", "(i64.popcnt)".repeat(60_000)),
         format!("{}{} {zero}", "block ".repeat(20_000), "end ".repeat(20_000)),
         format!("{}{} {zero}", "loop ".repeat(20_000), "end ".repeat(20_000)),
         format!("{} {zero}", "(drop (i64.load (i32.wrap_i64 (local.get 2))))".repeat(9_000)),
         format!("(block (block (br_table {} (i32.const 0)))) {zero}", "0 1 ".repeat(30_000)),
         format!("(local{}) (local.get 40000)", " i64".repeat(49_000)),
-    ];
-    let blocks = "block local.get 1 i32.wrap_i64 br_if 0 end ".repeat(400);
-    let refused = [
-        deep(1000, 5000),
-        deep(100, 5000),
-        tables(1000),
         format!("{} {blocks} {} {zero}", "local.get 0 i64.popcnt ".repeat(2000), "drop ".repeat(2000)),
+        format!(
+            "(local i64) {deep_stack} {} {} {zero}",
+            "local.get 4 local.set 4 ".repeat(5000),
+            "drop ".repeat(9000)
+        ),
+    ];
+    let mut many = String::from("(local");
+    many += &" i64".repeat(12_000);
+    many += ") ";
+    (4..12_004).for_each(|i| write!(many, "local.get {i} drop ").unwrap());
+    let refused = [
+        // They would need too much of the stack.
+        format!("{many} {zero}"),
+        format!("{} {} {zero}", "local.get 0 i64.popcnt ".repeat(12_000), "drop ".repeat(12_000)),
     ];
     for body in fine {
+        let started = std::time::Instant::now();
         assert!(try_compile(&module(&body), &mut []).is_ok(), "{}", &body[..60]);
+        assert!(started.elapsed().as_secs() < 10, "{:?}: {}", started.elapsed(), &body[..60]);
     }
     for body in refused {
         let result = try_compile(&module(&body), &mut []);
         assert!(matches!(result, Err(Error::Unsupported(_))), "{}: {:?}", &body[..60], result.err());
+    }
+}
+
+/// Where a jump cannot get that far, the module is refused.
+#[test]
+fn long_jumps() {
+    // Up to 1.1 MiB on AArch64, whose jumps reach 1 MiB.
+    for (forward, back) in [(1_000, 1_000), (28_000, 28_000), (55_000, 10), (10, 55_000)] {
+        let long = |count: usize| format!("local.get 1 {} local.set 1 ", "i64.popcnt ".repeat(count));
+        let body = format!(
+            "block local.get 0 i32.wrap_i64 br_if 0 {} end
+             loop {} local.get 0 i64.const 1 i64.add local.tee 0 i64.const 3 i64.lt_s br_if 0 end local.get 1",
+            long(forward),
+            long(back)
+        );
+        let module = module(&body);
+        match try_compile(&module, &mut []) {
+            Ok(code) => {
+                for a in [0, 1] {
+                    let args = [a, i64::MAX, 0, 0];
+                    assert_eq!(run(&code, args), interpret(&module, &mut [], args), "{forward} {back}");
+                }
+            }
+            Err(Error::Unsupported(what)) => assert!(what.contains("long") && forward != back, "{what}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Code that is dropped makes room, whatever the order.
+#[test]
+fn room_is_used_again() {
+    let mut memory = [0u8; 0];
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: 0, call };
+    let mut compiler = Compiler::new(env).unwrap();
+    const SIZE: usize = 1 << 20;
+    compiler.arena = Arena::new(SIZE).unwrap();
+    let large = |n: i64| module(&format!("(i64.const {n}) {}", "(i64.mul (local.get 0))".repeat(9_000)));
+    let mut codes = Vec::new();
+    loop {
+        match compiler.compile(&large(codes.len() as i64)) {
+            Ok(code) => codes.push(code),
+            Err(Error::Full) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let count = codes.len();
+    assert!(count * codes[0].size() > SIZE / 2, "{count}");
+    codes.remove(count / 2);
+    codes.push(compiler.compile(&large(count as i64 / 2)).unwrap());
+    assert!(matches!(compiler.compile(&large(0)), Err(Error::Full)));
+    codes.sort_by_key(|code| run(code, [1, 0, 0, 0]).result.unwrap());
+    for (i, code) in codes.iter().enumerate() {
+        assert_eq!(run(code, [1, 0, 0, 0]).result, Ok(i as i64));
     }
 }

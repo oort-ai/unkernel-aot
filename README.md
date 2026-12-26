@@ -143,18 +143,16 @@ disks that it writes to.
 
 ### Faster programs
 
-With the feature `jit`, `Command::jit(true)` compiles guest code that runs often, on a
-thread beside the machine:
+With the feature `jit`, `Command::jit(true)` compiles guest code that runs often:
 
 ```rust
 command.jit(true)
 ```
 
-Programs that compute for more than a moment run about 1.5 to 5 times as fast. Short
-ones gain nothing, and lose a little if the host has just one CPU to spare. It needs
-Rust 1.98, an x86-64 or AArch64 host that allows making code at run time, and a few MB
-more in the binary. It is still no WebAssembly engine, but it is a compiler that takes
-input from the guest: leave it out if you do not trust your guests.
+Programs that compute for more than a moment run about 1.5 to 6 times as fast, and
+short ones as fast as before. It needs a host that allows making code at run time. It is
+still no WebAssembly engine, but it is a compiler that takes input from the guest: leave
+it out if you do not trust your guests.
 [How it works](docs/design.md#compiling-guest-code).
 
 ```bash

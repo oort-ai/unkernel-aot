@@ -28,10 +28,7 @@ ruzstd.opt-level = 3
 sha2.opt-level = 3
 simd-adler32.opt-level = 3
 
-# The compiler of the JIT, and what its tests compare it with.
-cranelift-codegen.opt-level = 3
-cranelift-frontend.opt-level = 3
-regalloc2.opt-level = 3
+# What the tests of the JIT compare it with.
 wasmi.opt-level = 3
 
 [profile.release.package.unkernel-kernel]

@@ -1,42 +1,19 @@
-//! Compiles guest code on a thread beside the machine's.
+//! Compiles guest code, while the guest waits.
 //!
-//! Compiling a block takes milliseconds, and hundreds get hot in the first second
-//! of a program. So the guest goes on, interpreted, and uses the code once it is
-//! there.
+//! Compiling a block takes about 0.1 ms, which it makes up for the next few times that
+//! it runs. A thread for this would cost more than it saves.
 
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-use unkernel_jit::{Code, MAX_MODULE};
+use unkernel_jit::Code;
 use unkernel_kernel::jit::{Block, Compiler, Env};
 
-/// Of the code that a machine has in use. A shell script uses about 2 MiB.
-const MAX_CODE: usize = 64 << 20;
-
-/// Modules that wait. kwemu has 1024 slots, and each can only wait for one.
-const MAX_QUEUE: usize = 1024;
-
-/// Compiling is recursive in places.
-const STACK_SIZE: usize = 8 << 20;
-
-/// The machine's end of the thread. Dropping it ends that, but does not wait for
-/// it: the thread uses nothing of the machine's.
-pub struct Jit(Arc<Shared>);
-
-#[derive(Default)]
-struct Shared {
-    queue: Mutex<Queue>,
-    wake: Condvar,
+/// Makes a machine's code.
+pub struct Jit {
+    compiler: unkernel_jit::Compiler,
     counts: Arc<Counts>,
-}
-
-#[derive(Default)]
-struct Queue {
-    /// Without a strong reference, the slot is in other use by now.
-    jobs: VecDeque<(Vec<u8>, Weak<Block>)>,
-    closed: bool,
 }
 
 /// What a machine's JIT did.
@@ -63,91 +40,38 @@ impl Drop for InUse {
 /// Gives a machine a compiler.
 pub type Start = fn(Env, Arc<Counts>) -> Option<Box<dyn Compiler>>;
 
-/// The [`Start`] of [`Jit`]. `None` if this host cannot have one: its processor is
-/// not supported, or it forbids making code.
+/// The [`Start`] of [`Jit`]. `None` if this host cannot have one: it forbids making
+/// code.
 pub fn start(env: Env, counts: Arc<Counts>) -> Option<Box<dyn Compiler>> {
     let env = unkernel_jit::Env { memory: env.memory, size: env.size as u64, call: env.call };
     let compiler = unkernel_jit::Compiler::new(env).ok()?;
-    let shared = Arc::new(Shared { counts, ..Shared::default() });
-    let for_thread = shared.clone();
-    std::thread::Builder::new()
-        .name("unkernel-jit".into())
-        .stack_size(STACK_SIZE)
-        .spawn(move || for_thread.work(compiler))
-        .ok()?;
-    Some(Box::new(Jit(shared)))
-}
-
-impl Drop for Jit {
-    fn drop(&mut self) {
-        self.0.queue().closed = true;
-        self.0.wake.notify_one();
-    }
+    Some(Box::new(Jit { compiler, counts }))
 }
 
 impl Compiler for Jit {
     fn compile(&mut self, module: &[u8]) -> Option<Arc<Block>> {
-        if module.len() > MAX_MODULE || self.0.counts.bytes.load(Ordering::Relaxed) > MAX_CODE {
+        // The guest chooses the modules, so one that finds a bug must not end more than
+        // this. The compiler starts anew with each.
+        let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile(module)));
+        let Ok(Ok(code)) = code else {
+            self.counts.failed.fetch_add(1, Ordering::Relaxed);
             return None;
-        }
+        };
+        self.counts.compiled.fetch_add(1, Ordering::Relaxed);
+        self.counts.bytes.fetch_add(code.size(), Ordering::Relaxed);
+        let entry = code.entry();
+        let code = InUse { code, counts: self.counts.clone() };
         let block = Arc::new(Block::default());
-        let mut queue = self.0.queue();
-        if queue.jobs.len() >= MAX_QUEUE {
-            queue.jobs.retain(|(_, block)| block.strong_count() > 0);
-        }
-        queue.jobs.push_back((module.to_vec(), Arc::downgrade(&block)));
-        self.0.wake.notify_one();
+        // SAFETY: the code only accesses the memory of `env`, within its bounds, and
+        // calls its function. It lives as long as `code`. This is the kernel's thread.
+        unsafe { block.set(entry, Box::new(code)) };
         Some(block)
-    }
-}
-
-impl Shared {
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn work(&self, mut compiler: unkernel_jit::Compiler) {
-        loop {
-            let mut queue = self.queue();
-            let (module, block) = loop {
-                if queue.closed {
-                    return;
-                }
-                match queue.jobs.pop_front() {
-                    Some(job) => break job,
-                    None => queue = self.wake.wait(queue).unwrap_or_else(PoisonError::into_inner),
-                }
-            };
-            drop(queue);
-            if block.strong_count() == 0 {
-                continue;
-            }
-            if self.counts.bytes.load(Ordering::Relaxed) > MAX_CODE {
-                self.counts.failed.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // Cranelift panics on its own bugs, which a hostile guest may know. A block
-            // without code is interpreted.
-            let code = catch_unwind(AssertUnwindSafe(|| compiler.compile(&module)));
-            let Ok(Ok(code)) = code else {
-                self.counts.failed.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            self.counts.compiled.fetch_add(1, Ordering::Relaxed);
-            self.counts.bytes.fetch_add(code.size(), Ordering::Relaxed);
-            let entry = code.entry();
-            let code = InUse { code, counts: self.counts.clone() };
-            let Some(block) = block.upgrade() else { continue };
-            // SAFETY: the code only accesses the memory of `env`, within its bounds, and
-            // calls its function. It lives as long as `code`.
-            unsafe { block.set(entry, Box::new(code)) };
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     use unkernel_kernel::jit::{Call, Entry};

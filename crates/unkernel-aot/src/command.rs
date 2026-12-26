@@ -227,11 +227,8 @@ impl Command {
     }
 
     /// Compiles guest code that runs often to code of the host (default: no). Programs
-    /// that compute for more than a moment run about 1.5 to 5 times as fast.
-    ///
-    /// It works on a thread of its own, and on a host with nothing to spare, short
-    /// programs get slower. If the host forbids making code at run time, or its
-    /// processor is neither x86-64 nor AArch64, this does nothing.
+    /// that compute for more than a moment run about 1.5 to 6 times as fast. If the host
+    /// forbids making code at run time, this does nothing.
     ///
     /// The code is checked like the rest: it can access the guest's memory only. But
     /// a compiler that takes input from the guest is more for a hostile guest to

@@ -3,20 +3,25 @@ name = "unkernel-jit"
 description = "Native code for the WebAssembly functions that unkernel's emulator emits at run time"
 version.workspace = true
 edition.workspace = true
-# What Cranelift needs. More than the other crates, which do without this one.
-rust-version = "1.98"
+rust-version.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "host-arch"] }
-cranelift-frontend = "0.139"
-cranelift-native = "0.139"
-memmap2 = "0.9.11"
 wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
-# Pinned to Cranelift's release.
-wasmtime-internal-jit-icache-coherence = "52"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }

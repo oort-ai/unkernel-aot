@@ -12,7 +12,7 @@ publish = false
 default = ["pull"]
 # `Image::pull`. Without it, nothing here needs a C compiler to build.
 pull = ["unkernel-oci/registry"]
-# `Command::jit`: compiles guest code that runs often. Needs Rust 1.98.
+# `Command::jit`: compiles guest code that runs often.
 jit = ["dep:unkernel-jit", "unkernel-kernel/jit"]
 
 [dependencies]

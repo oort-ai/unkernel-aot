@@ -96,48 +96,55 @@ and to what a hostile guest can attack.
 kwemu does half of the work. It emits a small WebAssembly module per hot block, and
 asks the host to put it in one of 1024 slots of its function table. The modules use
 one function, about 80 kinds of instructions, the memory and the table. So it takes
-no engine to run them, but a translator for those instructions, on top of
-`wasmparser` and Cranelift. That is `unkernel-jit`, which knows nothing of the kernel.
+no engine to run them, but a translator for those instructions. That is `unkernel-jit`,
+which knows nothing of the kernel, and uses `wasmparser` for validation only.
 
+- **It goes over the code once**, and writes machine code as it goes, like Liftoff in V8
+  or Winch in Wasmtime. The operand stack only exists while compiling: an entry can be
+  a constant, a local, or a register, and is written to the frame when registers run out
+  or paths meet. Validation counts the uses of each local before that, and the most used
+  get registers for the whole function. The others are in the frame, and registers that
+  are free keep copies.
+- **The guest waits for it.** We used Cranelift first. It took about 6.5 ms a block without
+  optimisations, so it had to run on a thread, and short programs, or ones with a single
+  CPU, got nothing out of it. This takes about 0.2 ms, for 4000 instructions of WebAssembly.
+  With that, a thread made no difference beyond the noise, with four CPUs or with one.
+- **Code goes to an arena** of 32 MiB, that is mapped twice: writable at one address,
+  executable at another. A new block needs no system call, and no address is ever both.
+  Where the second mapping is refused, there is one, whose protection changes for each
+  block. The arena takes back the place of a block that is dropped. If there is none
+  left, kwemu goes on interpreting.
 - **The modules are not trusted.** They come out of the guest's memory. Each one is
-  validated. Cranelift is given blocks and values in proportion to the module, but
-  the product of the two is what counts: 50 KB of nested loops made it use more
-  than 8 GB. We count that product, and refuse a module at 6 times what the largest
-  of kwemu's takes.
+  validated. The time and memory to compile one grow with its size, which is at most
+  64 KiB, and a frame has at most 64 KiB.
 - **Bounds checks stay.** Most accesses are at a bounded distance from two arguments,
   the addresses of the guest's registers and of kwemu's state. These are checked
-  once, at the start, which leaves 3 in 10 of the checks. Removing the rest too
-  gained nothing that we could measure. If an argument is too close to the end of
-  the memory, the code returns what the kernel's own function in the slot does, which
-  makes kwemu interpret the block.
-- **A thread compiles while the guest goes on.** Cranelift takes about 10 times as
-  long as V8 does in Node, about 5 ms a block. Waiting for it made short programs
-  slower than without a JIT. Until a block is there, the kernel's own function in the
-  slot runs. A second thread, or compiling the newest block first, made no difference
-  beyond the noise.
+  once, at the start. If an argument is too close to the end of the memory, the code
+  returns what the kernel's own function in the slot does, which makes kwemu interpret
+  the block. An address in a local that was checked is not checked again until the
+  local changes.
 - **Traps do not unwind compiled code**, which has no tables for that. It leaves a
   number in its context and returns, and `enter` in `unkernel-kernel` panics in its
   place. A panic below compiled code is caught, and goes on above it.
 - **Code outlives its slot** if a task sleeps in a function that the code called. It
   is freed when nothing is in it any more.
-- **Pages are never writable and executable at once.** Each block has pages of its
-  own. A machine has at most 64 MiB of code in use, and stops compiling beyond that.
 
-`unkernel-jit` is tested against an interpreter, wasmi, on each instruction and on
-random programs. The other test suites run with the feature as well.
+There is one backend for x86-64 and one for AArch64. `unkernel-jit` is tested against an
+interpreter, wasmi, on each instruction, with operands in every place that they can
+be, and on random programs. The other test suites run with the feature as well.
 
-| Workload, with a boot (medians of 5, s) | Interpreted | Compiled | Compiled, one CPU |
-| --- | --- | --- | --- |
-| `sha256sum` of 8 MiB | 2.33 | 0.46 | 0.71 |
-| Shell loop, 20,000 turns | 2.31 | 1.36 | 1.87 |
-| `seq 20000 \| sort -r \| gzip` | 1.61 | 1.01 | 1.92 |
-| 100 times fork and exec | 0.13 | 0.12 | 0.14 |
-| Boot, `true`, power off (of 20) | 0.066 | 0.073 | 0.062 |
+| Workload, with a boot (medians, s) | Interpreted | Cranelift | Compiled | Interpreted, one CPU | Cranelift, one CPU | Compiled, one CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sha256sum` of 8 MiB | 2.28 | 0.49 | 0.40 | 2.41 | 0.49 | 0.39 |
+| Shell loop, 20,000 turns | 2.61 | 1.47 | 1.37 | 2.70 | 1.85 | 1.35 |
+| `seq 20000 \| sort -r \| gzip` | 1.21 | 0.98 | 0.70 | 1.23 | 1.51 | 0.78 |
+| `awk`, 20,000 turns | 0.85 | 0.52 | 0.56 | 0.82 | 0.87 | 0.49 |
+| 200 times `/bin/true` | 0.128 | 0.142 | 0.129 | 0.123 | 0.195 | 0.129 |
+| Boot, `true`, power off | 0.044 | 0.045 | 0.045 | 0.043 | 0.046 | 0.042 |
 
-These are from `cargo run --release --features jit --example bench`, on a virtual
-machine with 4 CPUs whose speed varies by 10 to 20%. Python gets nothing from it in
-the first second, 1.6 times the speed in a computation of 5 seconds, and 2 times
-once all is compiled.
+Each is the median of 12 or 13 runs, which took turns, on a virtual machine whose speed
+varies by 20% and more. So small differences mean nothing. The programs are those of
+`cargo run --release --features jit --example bench`.
 
 With the feature, the kernel keeps `emitOp`, and a release build takes about 4 minutes
 and 6 GB. kwemu can also emit SIMD and calls from block to block. Both would make it
