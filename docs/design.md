@@ -71,6 +71,20 @@ keeps the nesting; it differs in that one constant.
 The Node columns are the upstream package on the same machine, and leave out the
 boot. LLVM's own pass for this (`-enable-dfa-jump-thread`) made no difference.
 
+`build.rs` also makes the generated functions keep the address and the size of the
+memory in local variables. LLVM cannot know that a store to the memory leaves
+these alone, and loaded them again for every access. That gave 4 to 5%.
+
+What is left is the interpreter itself, at about 60 host instructions for each of
+its operations. Things that we tried, and left out:
+
+- No bounds checks: about 5% faster. They are what makes a stray access of the
+  kernel a trap instead of a hole in the host, so they stay.
+- Huge pages for the guest's memory: 0 to 4%.
+
+Being much faster takes compiling guest code while it runs. kwemu can do that, but
+its output is WebAssembly, which needs the engine that we want to do without.
+
 Booting, running `true` and powering off takes 40 ms (median of 20 runs of
 `cargo run --release --example bench`).
 

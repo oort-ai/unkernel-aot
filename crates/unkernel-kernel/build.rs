@@ -111,6 +111,23 @@ fn main() {
     wasm2rs::build::run_to_dir(&transpiler, &out, &core, "kernel").expect("transpiling the kernel");
 
     let generated = fs::read_to_string(dir.join("lib.rs")).unwrap();
+    let accessors = accessors(&generated);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_str().unwrap().starts_with("funcs_") {
+            let source = fs::read_to_string(&path).unwrap();
+            // It would leave the copies that `cache_memory` makes dangling.
+            assert!(!source.contains("memory_grow"), "the kernel grows its memory");
+            fs::write(&path, cache_memory(&source, &accessors)).unwrap();
+        }
+    }
+    let with_cached = generated.replacen(
+        "pub trait Imports {\n",
+        "pub trait Imports {\n    fn cached(&self) -> crate::Memory;\n",
+        1,
+    );
+    assert_ne!(with_cached, generated, "no Imports trait");
+    fs::write(dir.join("lib.rs"), with_cached).unwrap();
     fs::write(out.join("host_impl.rs"), host_impl(&generated)).unwrap();
 }
 
@@ -220,9 +237,60 @@ fn rename_wasi(section: &mut [u8]) {
     }
 }
 
+/// The names of the generated methods that load and store: `r32`, `w8_64`, ...
+fn accessors(generated: &str) -> Vec<&str> {
+    let names: Vec<&str> = generated
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("fn ")?.split_once('('))
+        .filter(|(_, rest)| {
+            let rest = rest.trim_start_matches("&mut self").trim_start_matches("&self");
+            rest.starts_with(", addr: i32, offset: u32")
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(names.contains(&"r64") && names.contains(&"w64"), "wasm2rs changed its accessors: {names:?}");
+    names
+}
+
+/// Makes functions load and store through a local copy of the memory's address
+/// and size, which never change (`Memory` in `src/lib.rs`).
+///
+/// wasm2rs goes through the instance each time. LLVM cannot know that a store to
+/// the memory does not change these fields, so it loaded both again for every
+/// access, and the interpreter makes about five of them per guest instruction.
+fn cache_memory(source: &str, accessors: &[&str]) -> String {
+    let mut out = String::with_capacity(source.len() + source.len() / 16);
+    let mut lines = source.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        if !line.starts_with("pub fn func") || !line.ends_with("{\n") {
+            continue;
+        }
+        let mut body = String::new();
+        while let Some(line) = lines.next_if(|l| *l != "}\n") {
+            body.push_str(line);
+        }
+        let mut cached = String::with_capacity(body.len());
+        let mut rest = &*body;
+        while let Some((before, after)) = rest.split_once("__inst.") {
+            cached.push_str(before);
+            let accesses = after.split_once('(').is_some_and(|(name, _)| accessors.contains(&name));
+            cached.push_str(if accesses { "__mem." } else { "__inst." });
+            rest = after;
+        }
+        cached.push_str(rest);
+        if cached.contains("__mem.") {
+            out.push_str("    let __mem = __inst.imports.cached();\n");
+        }
+        out.push_str(&cached);
+    }
+    out
+}
+
 /// Writes `impl Imports for Host` from the methods of the generated trait.
 fn host_impl(generated: &str) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
+    out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
     out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");
     out.push_str(
         "    #[inline(always)]\n    fn memory_mut(&mut self) -> &mut Vec<u8> { &mut self.memory }\n",

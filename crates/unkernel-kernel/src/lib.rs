@@ -12,7 +12,10 @@ mod kernel {
     include!(concat!(env!("OUT_DIR"), "/kernel/lib.rs"));
 }
 
+mod memory;
+
 pub use kernel::Wasm2RsTrap as Trap;
+use memory::Memory;
 
 /// The initramfs that unkernel bundles: an uncompressed `newc` cpio archive
 /// with busybox.
@@ -84,7 +87,9 @@ pub trait HostCalls {
 /// The memory is a field, not a method of `dyn HostCalls`: every guest load and
 /// store goes through it.
 struct Host {
+    /// The guest's memory. Its size does not change, see [`Memory`].
     memory: Vec<u8>,
+    cached: Memory,
     calls: Box<dyn HostCalls>,
 }
 
@@ -110,8 +115,9 @@ impl Kernel {
     /// If there are not enough pages for the kernel image, or more than 65536.
     pub fn new(pages: usize, calls: Box<dyn HostCalls>) -> Self {
         assert!(pages <= 65536, "the guest is limited to 4 GiB");
-        let memory = vec![0; pages * PAGE_SIZE];
-        Self { instance: kernel::Instance::new(Host { memory, calls }) }
+        let mut memory = vec![0; pages * PAGE_SIZE];
+        let cached = Memory::new(&mut memory);
+        Self { instance: kernel::Instance::new(Host { memory, cached, calls }) }
     }
 
     /// Boots. Does not return: the kernel ends through [`HostCalls::proc_exit`].
