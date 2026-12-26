@@ -1,23 +1,20 @@
 //! The thread that relays between the guest's packets and the host's sockets.
 //!
-//! smoltcp ends the guest's TCP connections, whatever their destination is. The
-//! guest gets its SYN answered when the host has connected, so that it sees the
-//! failures as well. UDP and what else a network has is simple enough to do here.
+//! lightstack ends the guest's TCP connections, whatever their destination is, and
+//! hands out its datagrams. The guest gets its SYN answered when the host has
+//! connected, so that it sees the failures as well. ARP and DHCP are done here.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use lightstack::wire::IpPacket;
+use lightstack::{Accept, Config, Datagram, Endpoint, Event, Reject, TcpHandle, TcpState};
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token, Waker};
-use smoltcp::iface::{self, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{self, Checksum, DeviceCapabilities, Medium};
-use smoltcp::socket::tcp::{self, State};
-use smoltcp::time;
-use smoltcp::wire::{HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 
 use super::dns::{MAX_ANSWERS, Query};
 use super::policy::{Name, Policy};
@@ -56,25 +53,41 @@ pub fn start(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
 fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::io::Result<Stack> {
     let poll = Poll::new()?;
     let shared = shared(Link::new(Waker::new(poll.registry(), WAKE)?));
-    let mut wire = Wire::default();
-    let mut config = iface::Config::new(HardwareAddress::Ip);
-    config.random_seed = getrandom::u64().map_err(std::io::Error::from)?;
-    let mut iface = Interface::new(config, &mut wire, time::Instant::ZERO);
-    iface.update_ip_addrs(|a| a.push(IpCidr::new(GATEWAY.into(), 24)).expect("there is room for one"));
-    // It takes packets for any address that it has a route to by way of itself.
-    iface.set_any_ip(true);
-    iface.routes_mut().add_default_ipv4_route(GATEWAY).expect("there is room for one");
+    let config = Config {
+        addresses: vec![GATEWAY.into(), DNS.into()],
+        any_ip: true,
+        mtu: MTU,
+        headroom: ETHERNET,
+        // Nothing gets damaged on the way. The guest's driver knows that too.
+        transport_checksums: false,
+        delayed_ack: Duration::ZERO,
+        // More than we take, for those that are about to end.
+        max_connections: 2 * MAX_TCP,
+        max_pending_connections: MAX_TCP,
+        queue_packets: MAX_QUEUED,
+        send_buffer: BUFFER,
+        receive_buffer: BUFFER,
+        max_receive_buffer: BUFFER,
+        memory_limit: 64 << 20,
+        forward_udp: true,
+        // We do not send pings, so an answer in the name of others would be a lie.
+        forward_ping: true,
+        ..Config::default()
+    };
+    let mut ip = lightstack::Stack::new(config, Instant::now()).map_err(Error::other)?;
+    ip.listen(Endpoint::Any, Accept::Deferred).map_err(Error::other)?;
     let (lookup_done, lookups_done) = mpsc::channel();
     Ok(Stack {
         shared,
         policy,
         poll,
-        epoch: Instant::now(),
-        iface,
-        sockets: SocketSet::new(Vec::new()),
-        wire,
+        ip,
+        frames: Vec::new(),
+        room: MAX_QUEUED,
         next_token: 1,
         tcp: HashMap::new(),
+        tokens: HashMap::new(),
+        active: Vec::new(),
         udp: HashMap::new(),
         lookups: HashMap::new(),
         lookup_done,
@@ -86,17 +99,15 @@ fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
 type Flow = (u16, SocketAddrV4);
 
 struct Tcp {
-    token: Token,
     stream: TcpStream,
-    handle: SocketHandle,
+    handle: TcpHandle,
     connected: bool,
     /// Whether to try, until the host's socket would block.
     readable: bool,
     writable: bool,
-    /// The host's socket has no more, or will not take more.
+    /// The host's socket has no more, or the guest.
     read_all: bool,
     wrote_all: bool,
-    failed: bool,
 }
 
 struct Udp {
@@ -110,12 +121,15 @@ struct Stack {
     shared: Arc<Shared>,
     policy: Policy,
     poll: Poll,
-    epoch: Instant,
-    iface: Interface,
-    sockets: SocketSet<'static>,
-    wire: Wire,
+    ip: lightstack::Stack,
+    /// Frames for the guest, and how many there may be.
+    frames: Vec<Vec<u8>>,
+    room: usize,
     next_token: usize,
-    tcp: HashMap<Flow, Tcp>,
+    tcp: HashMap<Token, Tcp>,
+    tokens: HashMap<TcpHandle, Token>,
+    /// The connections that something has happened to.
+    active: Vec<Token>,
     udp: HashMap<Flow, Udp>,
     /// Those who wait for a name: their port and query.
     lookups: HashMap<String, Vec<(u16, Query)>>,
@@ -126,8 +140,9 @@ struct Stack {
 impl Stack {
     fn run(mut self) {
         let mut events = Events::with_capacity(256);
-        let mut timeout = None;
         loop {
+            let udp = (!self.udp.is_empty()).then_some(UDP_IDLE / 4);
+            let timeout = self.ip.poll_delay(Instant::now()).into_iter().chain(udp).min();
             match self.poll.poll(&mut events, timeout) {
                 Err(e) if e.kind() != ErrorKind::Interrupted => return,
                 // The events are those of the last time.
@@ -136,15 +151,14 @@ impl Stack {
             }
             self.mark(&events);
             let Some(frames) = self.link().take() else { return };
+            let now = Instant::now();
+            for frame in &frames {
+                self.frame(frame, now);
+            }
             while let Ok((name, addresses)) = self.lookups_done.try_recv() {
-                self.finish_lookup(&name, &addresses);
+                self.finish_lookup(&name, &addresses, now);
             }
-            for frame in frames {
-                self.frame(frame);
-            }
-            self.relay_udp();
-            self.relay_tcp();
-            timeout = self.timeout();
+            self.relay(now);
         }
     }
 
@@ -152,42 +166,81 @@ impl Stack {
         self.shared.net.as_ref().expect("the network was started with a link")
     }
 
-    fn now(&self) -> time::Instant {
-        time::Instant::from_micros(self.epoch.elapsed().as_micros() as i64)
-    }
-
-    fn timeout(&mut self) -> Option<Duration> {
-        let now = self.now();
-        // If the guest has no room, it says when it does.
-        let tcp = (self.wire.room > 0).then(|| self.iface.poll_delay(now, &self.sockets)).flatten();
-        let udp = (!self.udp.is_empty()).then_some(UDP_IDLE / 4);
-        tcp.map(Duration::from).into_iter().chain(udp).min()
-    }
-
     /// Notes which of the host's sockets are ready.
     fn mark(&mut self, events: &Events) {
         for event in events.iter().filter(|e| e.token() != WAKE) {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
             let writable = event.is_writable() || event.is_write_closed() || event.is_error();
-            if let Some(c) = self.tcp.values_mut().find(|c| c.token == event.token()) {
+            if let Some(c) = self.tcp.get_mut(&event.token()) {
                 c.readable |= readable;
                 c.writable |= writable;
+                self.active.push(event.token());
             } else if let Some(c) = self.udp.values_mut().find(|c| c.token == event.token()) {
                 c.readable |= readable;
             }
         }
     }
 
+    /// Does everything that can be done now.
+    fn relay(&mut self, now: Instant) {
+        self.ip.poll_timers(now);
+        self.flush();
+        // What is relayed can lead to more events, and what is sent makes room.
+        loop {
+            self.handle_events(now);
+            self.relay_udp(now);
+            if !self.transmit(now) && self.active.is_empty() {
+                break;
+            }
+            self.active.sort_unstable();
+            self.active.dedup();
+            for token in std::mem::take(&mut self.active) {
+                self.relay_tcp(token, now);
+            }
+        }
+        self.udp.retain(|_, u| now.saturating_duration_since(u.used) < UDP_IDLE);
+    }
+
+    fn handle_events(&mut self, now: Instant) {
+        while let Some(event) = self.ip.poll_event() {
+            match event {
+                Event::Incoming(handle) => self.connect(handle, now),
+                Event::Connected(handle)
+                | Event::Readable(handle)
+                | Event::Writable(handle)
+                | Event::Closed(handle) => self.active.extend(self.tokens.get(&handle)),
+                _ => {}
+            }
+        }
+        while let Some(datagram) = self.ip.poll_datagram() {
+            self.datagram(&datagram, now);
+        }
+        while self.ip.poll_ping().is_some() {}
+    }
+
+    /// Takes packets for the guest from the stack, as long as there is room for them.
+    /// Returns whether there were any.
+    fn transmit(&mut self, now: Instant) -> bool {
+        while self.frames.len() < self.room {
+            let Some(mut packet) = self.ip.poll_transmit(now) else { break };
+            packet.with_headroom()[..ETHERNET].copy_from_slice(&ethernet(0x0800));
+            self.frames.push(packet.into_vec());
+        }
+        let any = !self.frames.is_empty();
+        self.flush();
+        any
+    }
+
     /// Hands frames over to the guest, and finds out how many more it can have.
     fn flush(&mut self) {
-        let sent = !self.wire.sent.is_empty();
+        let sent = !self.frames.is_empty();
         let queued = {
             let mut queues = self.shared.net.as_ref().expect("see `link`").lock();
-            queues.to_guest.extend(self.wire.sent.drain(..));
+            queues.to_guest.extend(self.frames.drain(..));
             queues.full = queues.to_guest.len() >= MAX_QUEUED;
             queues.to_guest.len()
         };
-        self.wire.room = MAX_QUEUED.saturating_sub(queued);
+        self.room = MAX_QUEUED.saturating_sub(queued);
         if sent {
             self.shared.raise(IRQ_NET);
         }
@@ -199,127 +252,103 @@ impl Stack {
     }
 
     /// A frame from the guest. What is not understood is dropped.
-    fn frame(&mut self, mut frame: Vec<u8>) {
-        match frame.get(12..ETHERNET) {
-            Some([8, 6]) => self.wire.sent.extend(arp_reply(&frame[ETHERNET..])),
-            Some([8, 0]) => {
-                frame.drain(..ETHERNET);
-                self.packet(frame);
+    fn frame(&mut self, frame: &[u8], now: Instant) {
+        let Some((header, packet)) = frame.split_at_checked(ETHERNET) else { return };
+        match header[12..] {
+            [8, 6] => self.frames.extend(arp_reply(packet)),
+            [8, 0] => {
+                let Ok(ip) = IpPacket::parse(packet) else { return };
+                if let Some(request) = dhcp_request(&ip) {
+                    if let Some(reply) = dhcp_reply(request) {
+                        self.send_udp(SocketAddrV4::new(GATEWAY, DHCP_SERVER), DHCP_CLIENT, &reply, now);
+                    }
+                } else if ip.src == GUEST {
+                    let _ = self.ip.receive(now, packet);
+                }
             }
             _ => {}
         }
     }
 
-    fn packet(&mut self, bytes: Vec<u8>) {
-        let Ok(ip) = Ipv4Packet::new_checked(&bytes[..]) else { return };
-        if ip.more_frags() || ip.frag_offset() != 0 {
-            return;
-        }
-        let protocol = ip.next_header();
-        if protocol == IpProtocol::Udp {
-            let Ok(udp) = UdpPacket::new_checked(ip.payload()) else { return };
-            let to = SocketAddrV4::new(ip.dst_addr(), udp.dst_port());
-            if to.port() == DHCP_SERVER {
-                self.wire.sent.extend(dhcp_reply(udp.payload()));
-            } else if ip.src_addr() == GUEST {
-                self.datagram((udp.src_port(), to), udp.payload());
-            }
-        } else if protocol == IpProtocol::Tcp && ip.src_addr() == GUEST {
-            let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else { return };
-            let flow = (tcp.src_port(), SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()));
-            if tcp.syn() && !tcp.ack() && !self.tcp.contains_key(&flow) {
-                self.connect(flow);
-            }
-            // Those without a connection are answered with a reset.
-            self.wire.received = Some(bytes);
-            self.poll_iface();
-        }
+    /// Like any datagram, it may get lost.
+    fn send_udp(&mut self, from: SocketAddrV4, port: u16, data: &[u8], now: Instant) {
+        let _ = self.ip.send_udp(now, from.into(), SocketAddrV4::new(GUEST, port).into(), data);
     }
 
-    fn poll_iface(&mut self) {
-        let now = self.now();
-        self.iface.poll(now, &mut self.wire, &mut self.sockets);
-    }
-
-    /// Starts a connection, if it is allowed, for a SYN that comes next.
-    fn connect(&mut self, flow: Flow) {
-        let (_, to) = flow;
-        let Some(destination) = self.policy.destination(to) else { return };
-        if self.tcp.len() >= MAX_TCP {
-            return;
-        }
-        let Ok(mut stream) = TcpStream::connect(SocketAddr::V4(destination)) else { return };
+    /// Starts a connection, if it is allowed. The guest waits.
+    fn connect(&mut self, handle: TcpHandle, now: Instant) {
         let token = self.token();
-        if self.poll.registry().register(&mut stream, token, Interest::READABLE | Interest::WRITABLE).is_err()
-        {
+        let Ok(tcp) = self.ip.tcp(now, handle) else { return };
+        let to = v4(tcp.local_addr());
+        let allowed = to.filter(|_| self.tcp.len() < MAX_TCP).and_then(|to| self.policy.destination(to));
+        let stream = allowed.ok_or(ErrorKind::PermissionDenied.into()).and_then(|to| {
+            let mut stream = TcpStream::connect(SocketAddr::V4(to))?;
+            let interest = Interest::READABLE | Interest::WRITABLE;
+            self.poll.registry().register(&mut stream, token, interest)?;
+            Ok(stream)
+        });
+        match stream {
+            Ok(stream) => {
+                self.tokens.insert(handle, token);
+                let connection = Tcp {
+                    stream,
+                    handle,
+                    connected: false,
+                    readable: false,
+                    writable: false,
+                    read_all: false,
+                    wrote_all: false,
+                };
+                self.tcp.insert(token, connection);
+            }
+            Err(e) => drop(tcp.reject(refusal(&e))),
+        }
+    }
+
+    /// Moves what can be moved, and ends the connection if it is over.
+    fn relay_tcp(&mut self, token: Token, now: Instant) {
+        let Some(c) = self.tcp.get_mut(&token) else { return };
+        let Ok(tcp) = self.ip.tcp(now, c.handle) else { unreachable!("we did not end it") };
+        let result = c.relay(tcp);
+        if matches!(result, Ok(true)) {
             return;
         }
-        let buffer = || tcp::SocketBuffer::new(vec![0; BUFFER]);
-        let mut socket = tcp::Socket::new(buffer(), buffer());
-        socket.set_nagle_enabled(false);
-        socket.set_ack_delay(None);
-        socket.pause_synack(true);
-        socket.listen((*to.ip(), to.port())).expect("the port is not 0, and the socket is new");
-        let connection = Tcp {
-            token,
-            stream,
-            handle: self.sockets.add(socket),
-            connected: false,
-            readable: false,
-            writable: false,
-            read_all: false,
-            wrote_all: false,
-            failed: false,
-        };
-        self.tcp.insert(flow, connection);
-    }
-
-    fn relay_tcp(&mut self) {
-        loop {
-            self.flush();
-            self.poll_iface();
-            let mut progress = false;
-            for c in self.tcp.values_mut() {
-                progress |= c.relay(self.sockets.get_mut(c.handle));
-            }
-            if !progress {
-                break;
-            }
+        let mut c = self.tcp.remove(&token).expect("it was just there");
+        self.tokens.remove(&c.handle);
+        let _ = self.poll.registry().deregister(&mut c.stream);
+        let Ok(tcp) = self.ip.tcp(now, c.handle) else { unreachable!("we did not end it") };
+        match result {
+            Ok(_) => tcp.close(),
+            Err(e) if tcp.state() == TcpState::Pending => drop(tcp.reject(refusal(&e))),
+            Err(_) => tcp.abort(),
         }
-        let (sockets, registry) = (&mut self.sockets, self.poll.registry());
-        self.tcp.retain(|_, c| {
-            let keep = !c.is_over(sockets.get(c.handle));
-            if !keep {
-                sockets.remove(c.handle);
-                let _ = registry.deregister(&mut c.stream);
-            }
-            keep
-        });
-        self.flush();
     }
 
-    fn datagram(&mut self, flow: Flow, data: &[u8]) {
-        let (port, to) = flow;
+    fn datagram(&mut self, datagram: &Datagram, now: Instant) {
+        let Some(to) = v4(datagram.dst) else { return };
+        let flow = (datagram.src.port(), to);
         if to == SocketAddrV4::new(DNS, 53) {
-            if let Some(query) = Query::parse(data) {
-                self.query(port, query);
+            if let Some(query) = Query::parse(&datagram.payload) {
+                self.query(flow.0, query, now);
             }
             return;
         }
         if !self.udp.contains_key(&flow) {
-            let Some(destination) = self.policy.destination(to) else { return };
+            let Some(destination) = self.policy.destination(to) else {
+                return self.ip.reject_datagram(now, datagram);
+            };
             if self.udp.len() >= MAX_UDP {
                 let oldest = self.udp.iter().min_by_key(|(_, u)| u.used).map(|(flow, _)| *flow);
                 self.udp.remove(&oldest.expect("there are some"));
             }
             let token = self.token();
             let Ok(socket) = self.open_udp(destination, token) else { return };
-            self.udp.insert(flow, Udp { token, socket, readable: false, used: Instant::now() });
+            self.udp.insert(flow, Udp { token, socket, readable: false, used: now });
         }
         let udp = self.udp.get_mut(&flow).expect("it was just added");
-        udp.used = Instant::now();
+        udp.used = now;
         // Like any datagram, it may get lost.
-        let _ = udp.socket.send(data);
+        let _ = udp.socket.send(&datagram.payload);
     }
 
     fn open_udp(&self, to: SocketAddrV4, token: Token) -> std::io::Result<UdpSocket> {
@@ -332,19 +361,21 @@ impl Stack {
         Ok(socket)
     }
 
-    fn relay_udp(&mut self) {
-        if self.udp.is_empty() {
+    fn relay_udp(&mut self, now: Instant) {
+        if self.udp.values().all(|u| !u.readable) {
             return;
         }
         let mut buf = [0; 1 << 16];
-        for ((port, from), udp) in &mut self.udp {
+        let mut udp = std::mem::take(&mut self.udp);
+        for ((port, from), udp) in &mut udp {
             // Datagrams can come faster than the guest takes them. The host's
             // socket then drops them.
-            while udp.readable && self.wire.sent.len() < self.wire.room {
+            while udp.readable && self.room > 0 {
                 match udp.socket.recv(&mut buf) {
                     Ok(n) => {
-                        udp.used = Instant::now();
-                        self.wire.sent.extend(udp_frame(*from, *port, &buf[..n]));
+                        udp.used = now;
+                        self.send_udp(*from, *port, &buf[..n], now);
+                        self.transmit(now);
                     }
                     // Nobody was there, for a datagram before.
                     Err(e)
@@ -353,10 +384,10 @@ impl Stack {
                 }
             }
         }
-        self.udp.retain(|_, u| u.used.elapsed() < UDP_IDLE);
+        self.udp = udp;
     }
 
-    fn query(&mut self, port: u16, query: Query) {
+    fn query(&mut self, port: u16, query: Query, now: Instant) {
         let host = [GATEWAY];
         let answer = match self.policy.name(&query.name) {
             Name::Unknown => query.answer(None),
@@ -373,7 +404,7 @@ impl Stack {
                 return;
             }
         };
-        self.wire.sent.extend(udp_frame(SocketAddrV4::new(DNS, 53), port, &answer));
+        self.send_udp(SocketAddrV4::new(DNS, 53), port, &answer, now);
     }
 
     /// The host's resolver blocks, so it gets a thread.
@@ -395,11 +426,11 @@ impl Stack {
         thread.is_ok()
     }
 
-    fn finish_lookup(&mut self, name: &str, addresses: &[Ipv4Addr]) {
+    fn finish_lookup(&mut self, name: &str, addresses: &[Ipv4Addr], now: Instant) {
         self.policy.resolved(name, addresses);
         let answer = (!addresses.is_empty()).then_some(addresses);
         for (port, query) in self.lookups.remove(name).into_iter().flatten() {
-            self.wire.sent.extend(udp_frame(SocketAddrV4::new(DNS, 53), port, &query.answer(answer)));
+            self.send_udp(SocketAddrV4::new(DNS, 53), port, &query.answer(answer), now);
         }
     }
 }
@@ -413,174 +444,106 @@ impl Link {
 }
 
 impl Tcp {
-    /// Moves what can be moved. Returns whether there was anything.
-    fn relay(&mut self, socket: &mut tcp::Socket) -> bool {
-        if self.failed || !self.connected && !self.finish_connecting(socket) {
-            return false;
-        }
-        let mut progress = false;
-        while self.writable && socket.can_recv() && !self.failed {
-            let written = socket.recv(|data| match self.stream.write(data) {
-                Ok(n) => (n, Ok(n)),
-                Err(e) => (0, Err(e)),
-            });
-            match written.expect("it can receive") {
-                Ok(n) if n > 0 => progress = true,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
-                _ => self.fail(socket),
+    /// Moves what can be moved. Returns whether the connection goes on, or why it
+    /// broke.
+    fn relay(&mut self, mut tcp: lightstack::Tcp) -> std::io::Result<bool> {
+        if !self.connected {
+            // The guest may have given up.
+            if let Some(e) = tcp.error() {
+                return Err(e.into());
             }
+            if !self.is_connected()? {
+                return Ok(true);
+            }
+            let _ = self.stream.set_nodelay(true);
+            tcp.confirm()?;
+            (self.connected, self.readable, self.writable) = (true, true, true);
         }
-        while self.readable && !self.read_all && socket.can_send() && !self.failed {
-            let read = socket.send(|room| match self.stream.read(room) {
-                Ok(n) => (n, Ok(n)),
-                Err(e) => (0, Err(e)),
+        while self.writable && !self.wrote_all {
+            let written = tcp.recv_with(|data| match data {
+                [] => (0, Ok(0)),
+                _ => count(self.stream.write(data)),
             });
-            match read.expect("it can send") {
-                Ok(n) => {
-                    progress = true;
-                    if n == 0 {
-                        self.read_all = true;
-                        socket.close();
-                    }
+            match written {
+                Ok(Ok(0)) => {
+                    self.wrote_all = true;
+                    let _ = self.stream.shutdown(std::net::Shutdown::Write);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.readable = false,
-                Err(_) => self.fail(socket),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
+                Ok(Err(e)) => return Err(e),
+                Err(lightstack::Error::WouldBlock) => break,
+                Err(e) => return Err(e.into()),
             }
         }
-        let guest_done =
-            matches!(socket.state(), State::CloseWait | State::LastAck | State::Closing | State::TimeWait);
-        if guest_done && !socket.can_recv() && !self.wrote_all {
-            self.wrote_all = true;
-            let _ = self.stream.shutdown(std::net::Shutdown::Write);
-        }
-        progress | self.failed
-    }
-
-    fn finish_connecting(&mut self, socket: &mut tcp::Socket) -> bool {
-        if !std::mem::take(&mut self.writable) {
-            return false;
-        }
-        match (self.stream.take_error(), self.stream.peer_addr()) {
-            (Ok(None), Ok(_)) => {
-                let _ = self.stream.set_nodelay(true);
-                socket.pause_synack(false);
-                (self.connected, self.readable, self.writable) = (true, true, true);
+        while self.readable && !self.read_all {
+            match tcp.send_with(BUFFER, |room| count(self.stream.read(room))) {
+                Ok(Ok(0)) => {
+                    self.read_all = true;
+                    tcp.shutdown_write();
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => self.readable = false,
+                Ok(Err(e)) => return Err(e),
+                Err(lightstack::Error::WouldBlock) => break,
+                Err(e) => return Err(e.into()),
             }
-            // Not yet.
-            (Ok(None), Err(e)) if e.kind() == ErrorKind::NotConnected => return false,
-            _ => self.fail(socket),
         }
-        // Either way, there is something to tell the guest.
-        true
+        if let Some(e) = tcp.error() {
+            return Err(e.into());
+        }
+        Ok(!(self.read_all && self.wrote_all))
     }
 
-    /// Resets the guest's connection.
-    fn fail(&mut self, socket: &mut tcp::Socket) {
-        self.failed = true;
-        socket.abort();
-    }
-
-    fn is_over(&self, socket: &tcp::Socket) -> bool {
-        let over = match socket.state() {
-            // The guest has given up, before the connection was there.
-            State::Listen => true,
-            // The guest knows of its end.
-            State::Closed => socket.remote_endpoint().is_none(),
-            State::TimeWait => true,
-            _ => false,
-        };
-        over && (self.failed || !self.connected || !socket.can_recv())
-    }
-}
-
-/// The stack's end of the cable. It carries IP packets for smoltcp.
-#[derive(Default)]
-struct Wire {
-    received: Option<Vec<u8>>,
-    /// Frames for the guest, and how many there may be.
-    sent: Vec<Vec<u8>>,
-    room: usize,
-}
-
-struct Incoming(Vec<u8>);
-struct Outgoing<'a>(&'a mut Vec<Vec<u8>>);
-
-impl phy::RxToken for Incoming {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+    fn is_connected(&mut self) -> std::io::Result<bool> {
+        if !self.writable {
+            return Ok(false);
+        }
+        if let Some(e) = self.stream.take_error()? {
+            return Err(e);
+        }
+        match self.stream.peer_addr() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotConnected => {
+                self.writable = false;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
-impl phy::TxToken for Outgoing<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut frame = ethernet(0x0800, len);
-        frame.resize(ETHERNET + len, 0);
-        let result = f(&mut frame[ETHERNET..]);
-        self.0.push(frame);
-        result
+/// How much was read or written, for the stack, and the result.
+fn count(result: std::io::Result<usize>) -> (usize, std::io::Result<usize>) {
+    (*result.as_ref().unwrap_or(&0), result)
+}
+
+/// Tells the guest why there is no connection, as well as TCP can.
+fn refusal(e: &Error) -> Reject {
+    match e.kind() {
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::TimedOut => {
+            Reject::Unreachable
+        }
+        _ => Reject::Reset,
     }
 }
 
-impl phy::Device for Wire {
-    type RxToken<'a> = Incoming;
-    type TxToken<'a> = Outgoing<'a>;
-
-    fn receive(&mut self, _: time::Instant) -> Option<(Incoming, Outgoing<'_>)> {
-        let packet = self.received.take()?;
-        Some((Incoming(packet), Outgoing(&mut self.sent)))
-    }
-
-    fn transmit(&mut self, _: time::Instant) -> Option<Outgoing<'_>> {
-        (self.sent.len() < self.room).then_some(Outgoing(&mut self.sent))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut capabilities = DeviceCapabilities::default();
-        capabilities.medium = Medium::Ip;
-        capabilities.max_transmission_unit = MTU;
-        // Nothing gets damaged on the way. The guest's driver knows that too, but
-        // its kernel still checks the IP header.
-        capabilities.checksum.ipv4 = Checksum::Tx;
-        capabilities.checksum.tcp = Checksum::None;
-        capabilities
+fn v4(address: SocketAddr) -> Option<SocketAddrV4> {
+    match address {
+        SocketAddr::V4(address) => Some(address),
+        SocketAddr::V6(_) => None,
     }
 }
 
 /// The header of a frame for the guest.
-fn ethernet(kind: u16, len: usize) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(ETHERNET + len);
-    frame.extend_from_slice(&GUEST_MAC);
-    frame.extend_from_slice(&GATEWAY_MAC);
-    frame.extend_from_slice(&kind.to_be_bytes());
-    frame
-}
-
-/// `None` if it does not fit into a frame.
-fn udp_frame(from: SocketAddrV4, to_port: u16, data: &[u8]) -> Option<Vec<u8>> {
-    let len = 28 + data.len();
-    if len > MTU {
-        return None;
-    }
-    let mut frame = ethernet(0x0800, len);
-    let be = |n: usize| (n as u16).to_be_bytes();
-    // Version, no options; not to be fragmented; a TTL of 64; UDP.
-    let [l0, l1] = be(len);
-    let mut ip = [0x45, 0, l0, l1, 0, 0, 0x40, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    ip[12..16].copy_from_slice(&from.ip().octets());
-    ip[16..].copy_from_slice(&GUEST.octets());
-    let sum: u32 = ip.chunks(2).map(|b| u32::from(b[0]) << 8 | u32::from(b[1])).sum();
-    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
-    ip[10..12].copy_from_slice(&sum.to_be_bytes());
-    frame.extend_from_slice(&ip);
-    frame.extend_from_slice(&from.port().to_be_bytes());
-    frame.extend_from_slice(&to_port.to_be_bytes());
-    frame.extend_from_slice(&be(8 + data.len()));
-    // No checksum, which is allowed.
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(data);
-    Some(frame)
+fn ethernet(kind: u16) -> [u8; ETHERNET] {
+    let mut header = [0; ETHERNET];
+    header[..6].copy_from_slice(&GUEST_MAC);
+    header[6..12].copy_from_slice(&GATEWAY_MAC);
+    header[12..].copy_from_slice(&kind.to_be_bytes());
+    header
 }
 
 fn arp_reply(request: &[u8]) -> Option<Vec<u8>> {
@@ -589,7 +552,7 @@ fn arp_reply(request: &[u8]) -> Option<Vec<u8>> {
     if request[..8] != [0, 1, 8, 0, 6, 4, 0, 1] || ![GATEWAY, DNS].contains(&target.into()) {
         return None;
     }
-    let mut reply = ethernet(0x0806, 28);
+    let mut reply = ethernet(0x0806).to_vec();
     reply.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
     reply.extend_from_slice(&GATEWAY_MAC);
     reply.extend_from_slice(&target);
@@ -599,6 +562,16 @@ fn arp_reply(request: &[u8]) -> Option<Vec<u8>> {
 
 const DHCP_SERVER: u16 = 67;
 const DHCP_CLIENT: u16 = 68;
+
+/// The message for a DHCP server, if it is one. The guest has no address yet, and
+/// sends it to everybody, so the stack would not take it.
+fn dhcp_request<'a>(ip: &IpPacket<'a>) -> Option<&'a [u8]> {
+    const UDP: u8 = 17;
+    let is_dhcp = ip.protocol == UDP
+        && ip.fragment.is_none()
+        && ip.payload.get(2..4).is_some_and(|port| *port == DHCP_SERVER.to_be_bytes());
+    if is_dhcp { ip.payload.get(8..) } else { None }
+}
 
 /// Gives the guest its address, if it asks. `Command` knows it already.
 fn dhcp_reply(request: &[u8]) -> Option<Vec<u8>> {
@@ -633,7 +606,7 @@ fn dhcp_reply(request: &[u8]) -> Option<Vec<u8>> {
     }
     // The lease does not end.
     reply.extend_from_slice(&[51, 4, 255, 255, 255, 255, 255]);
-    udp_frame(SocketAddrV4::new(GATEWAY, DHCP_SERVER), DHCP_CLIENT, &reply)
+    Some(reply)
 }
 
 #[cfg(test)]
@@ -648,20 +621,36 @@ mod tests {
 
     /// What the guest gets for a frame.
     fn answers(stack: &mut Stack, frame: &[u8]) -> Vec<Vec<u8>> {
-        stack.frame(frame.to_vec());
-        stack.relay_udp();
-        stack.relay_tcp();
+        let now = Instant::now();
+        stack.frame(frame, now);
+        stack.relay(now);
         std::iter::from_fn(|| stack.link().receive()).collect()
     }
 
-    /// Turns one of our frames around, so that it comes from the guest.
     fn from_guest(to: SocketAddrV4, from_port: u16, data: &[u8]) -> Vec<u8> {
-        let mut frame = udp_frame(to, 0, data).unwrap();
-        frame[26..30].copy_from_slice(&GUEST.octets());
-        frame[30..34].copy_from_slice(&to.ip().octets());
-        frame[34..36].copy_from_slice(&from_port.to_be_bytes());
-        frame[36..38].copy_from_slice(&to.port().to_be_bytes());
+        let be = |n: usize| (n as u16).to_be_bytes();
+        // Version, no options; not to be fragmented; a TTL of 64; UDP.
+        let [l0, l1] = be(28 + data.len());
+        let mut ip = [0x45, 0, l0, l1, 0, 0, 0x40, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        ip[12..16].copy_from_slice(&GUEST.octets());
+        ip[16..].copy_from_slice(&to.ip().octets());
+        let mut frame = ethernet(0x0800).to_vec();
+        frame.extend_from_slice(&ip);
+        for field in [be(from_port.into()), be(to.port().into()), be(8 + data.len()), [0, 0]] {
+            frame.extend_from_slice(&field);
+        }
+        frame.extend_from_slice(data);
+        fill_checksum(&mut frame);
         frame
+    }
+
+    /// The one of the IP header, if there is one.
+    fn fill_checksum(frame: &mut [u8]) {
+        if let Some(ip) = frame.get_mut(ETHERNET..ETHERNET + 20) {
+            ip[10..12].fill(0);
+            let sum = lightstack::wire::checksum(ip);
+            ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
     }
 
     fn syn(to: SocketAddrV4) -> Vec<u8> {
@@ -669,11 +658,12 @@ mod tests {
         frame[23] = 6;
         // The ports; a sequence number; no acknowledgement; SYN; a window.
         frame[38..54].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 1, 0, 0, 0, 0, 0]);
+        fill_checksum(&mut frame);
         frame
     }
 
     fn arp(target: Ipv4Addr) -> Vec<u8> {
-        let mut frame = ethernet(0x0806, 28);
+        let mut frame = ethernet(0x0806).to_vec();
         frame.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
         frame.extend_from_slice(&GUEST_MAC);
         frame.extend_from_slice(&GUEST.octets());
@@ -703,6 +693,47 @@ mod tests {
         let reset = answers(&mut stack, &syn("192.0.2.1:2".parse().unwrap()));
         assert_eq!((reset.len(), &reset[0][42..46], reset[0][47]), (1, &[0, 0, 0, 2][..], 0x14));
         assert!(stack.tcp.is_empty());
+
+        // A ping, to us and to somebody else.
+        let ping = |to| {
+            let mut frame = from_guest(SocketAddrV4::new(to, 0), 0x800, &[]);
+            frame[23] = 1;
+            let sum = lightstack::wire::checksum(&frame[34..]);
+            frame[36..38].copy_from_slice(&sum.to_be_bytes());
+            fill_checksum(&mut frame);
+            frame
+        };
+        assert_eq!(answers(&mut stack, &ping(GATEWAY)).len(), 1);
+        assert!(answers(&mut stack, &ping([192, 0, 2, 1].into())).is_empty());
+    }
+
+    #[test]
+    fn large_datagrams_come_in_fragments() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut stack = stack(&Network::new().allow(format!("host.internal:{port}")));
+        assert!(answers(&mut stack, &from_guest(SocketAddrV4::new(GATEWAY, port), 1000, b"x")).is_empty());
+        let (n, from) = server.recv_from(&mut [0; 9]).unwrap();
+        // macOS sends no more than this by default.
+        server.send_to(&[1; 9000], from).unwrap();
+        server.send_to(&[1; 9000], from).unwrap();
+        assert_eq!(n, 1);
+        let mut frames = Vec::new();
+        let mut events = Events::with_capacity(8);
+        while frames.len() < 2 {
+            stack.poll.poll(&mut events, Some(Duration::from_secs(10))).unwrap();
+            assert!(!events.is_empty(), "the answer did not come");
+            stack.mark(&events);
+            stack.relay(Instant::now());
+            frames.extend(std::iter::from_fn(|| stack.link().receive()));
+        }
+        assert!(frames.iter().all(|f| f.len() == ETHERNET + 28 + 9000));
+
+        let now = Instant::now();
+        stack.send_udp(SocketAddrV4::new(GATEWAY, port), 1000, &[1; 40_000], now);
+        stack.relay(now);
+        let sizes: Vec<_> = std::iter::from_fn(|| stack.link().receive()).map(|f| f.len()).collect();
+        assert!(sizes.len() == 3 && sizes.iter().all(|n| *n <= ETHERNET + MTU), "{sizes:?}");
     }
 
     /// The guest can send anything.
@@ -730,6 +761,10 @@ mod tests {
             }
             if random(4) == 0 {
                 frame.truncate(random(frame.len()));
+            }
+            // Most would not get far otherwise.
+            if frame.get(12) == Some(&8) && frame.get(13) == Some(&0) && random(4) > 0 {
+                fill_checksum(&mut frame);
             }
             answers(&mut stack, &frame);
             assert!(stack.tcp.len() <= MAX_TCP && stack.udp.len() <= MAX_UDP);

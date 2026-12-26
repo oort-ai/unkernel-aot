@@ -23,6 +23,11 @@ No part of the kernel, and no code generated from it, is in this repository.
 | Linux 7.x for `arch/wasm`, with unkernel's patches and the `kwemu` emulator | GPL-2.0-only as a whole | [pithings/unkernel](https://github.com/pithings/unkernel), tag `v0.3.0-261211-8c60aa6` |
 | BusyBox 1.37.0 (Alpine's `busybox-static`), in the bundled initramfs | GPL-2.0-only | [busybox.net](https://busybox.net), [aports](https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/busybox) |
 
+The crates that cargo downloads have licences of their own, all permissive.
+[lightstack](https://github.com/oort-ai/lightstack), the network stack, is under
+MIT OR Apache-2.0, but for its BBR congestion control, which is under BSD-3-Clause.
+A binary has to come with [that notice](https://github.com/oort-ai/lightstack/blob/main/LICENSE-BBR).
+
 ## Reproducing the artifact
 
 | | |

@@ -221,12 +221,14 @@ user network, whose addresses we use: the guest is 10.0.2.15, the gateway
 packets and ordinary sockets of the host. That needs no privileges and no set-up,
 and is the same on all three systems.
 
-- **TCP** ends at [smoltcp](https://github.com/smoltcp-rs/smoltcp), whatever its
+- **TCP** ends at [lightstack](https://github.com/oort-ai/lightstack), whatever its
   destination. The guest's SYN is answered once the host has connected, so that
   the guest sees a refused connection as one. Each side has 128 KiB of buffer; if
   that is full, the sender waits.
 - **UDP** gets a host socket for each pair of guest port and destination, until it
-  has been idle for a minute.
+  has been idle for a minute. Large datagrams are taken apart and put together.
+- **Pings** are answered by the gateway and the DNS server. Others get no answer,
+  because the host sends none.
 - **DNS** goes to the host's own resolver (`getaddrinfo`), with its configuration.
   It answers queries for IPv4 addresses; to others, it says that there is no such
   record.
