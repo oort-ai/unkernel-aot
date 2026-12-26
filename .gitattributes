@@ -1,0 +1,2 @@
+# wasm2rs parses its own templates by line, and guest scripts must not have CRs.
+* text=auto eol=lf
