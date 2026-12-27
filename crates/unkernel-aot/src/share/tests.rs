@@ -18,6 +18,10 @@ fn setup(name: &str) -> PathBuf {
 /// closed, the shared directory too.
 fn clean_up(dir: &Path) {
     fn unlock(path: &Path) {
+        // macOS does not take a longer one. `remove_dir_all` goes from one to the next.
+        if cfg!(target_os = "macos") && path.as_os_str().len() >= 1000 {
+            return;
+        }
         let metadata = fs::symlink_metadata(path).unwrap();
         if metadata.is_symlink() {
             return;
