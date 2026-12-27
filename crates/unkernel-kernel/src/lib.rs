@@ -91,6 +91,29 @@ pub trait HostCalls {
     /// it, or it is to be reset.
     fn vsock_keep(&mut self, mem: Memory<'_>, guest_port: i32, host_port: i32) -> i32;
 
+    /// Whether there is a device that shares files in memory (`/dev/kwshm`). Its requests
+    /// have `size` bytes. Bit 7 of the interrupt word says that there are some.
+    fn shm_init(&mut self, mem: Memory<'_>, size: i32) -> i32;
+    /// Writes the next request to `buf`, of `max` bytes, and returns its size, or 0.
+    fn shm_request(&mut self, mem: Memory<'_>, buf: i64, max: i32) -> i32;
+    /// The answer to a request: what it asked for, or a negative errno.
+    fn shm_reply(&mut self, mem: Memory<'_>, tag: i32, result: i32);
+    /// The file `id` has `size` bytes in `count` pages of 4 KiB, whose addresses are at
+    /// `pages`, 32 bits each. These replace those that it had. If `flags` has bit 0, the
+    /// host may write them. Bit 1 is set if a program of the guest asked for this.
+    fn shm_attach(
+        &mut self,
+        mem: Memory<'_>,
+        id: i32,
+        flags: i32,
+        generation: i32,
+        size: i64,
+        pages: i64,
+        count: i32,
+    );
+    /// When this returns, the pages of file `id` are the guest's.
+    fn shm_detach(&mut self, mem: Memory<'_>, id: i32);
+
     /// Bit 8 of the interrupt word asks for this. All tasks are parked such that
     /// [`Kernel::resume`] can go on with a copy of `mem`, if `result` is 0. Otherwise,
     /// it is a negative errno, and `blocker` a C string of up to 64 bytes: the name of

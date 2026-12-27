@@ -2,6 +2,7 @@
 # out who runs the program, and where. Uses no program of the image.
 
 own=/dev/.unkernel-aot box=/dev/.unkernel-aot/busybox
+umask 022
 fail() {
 	echo "unkernel-aot: $*" > /dev/hvc0
 	exit 1

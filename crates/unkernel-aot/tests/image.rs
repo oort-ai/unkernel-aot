@@ -246,6 +246,24 @@ fn machines_share_an_image_but_not_their_writes() {
     });
 }
 
+/// The program's `/dev/shm` is that of the host, for all users.
+#[test]
+fn files_in_memory() {
+    let path = image("shm", vec![base()], serde_json::json!({ "User": "1000" }));
+    let script = "read x; cd /dev/shm; tr a-z A-Z < in > out; echo ! >> in; id -u; umask; stat -c %a out";
+    let command = Image::open(path).unwrap().command_with(["sh", "-c", script]).unwrap();
+    let mut child = command.shm(true).stdin_piped().timeout(LIMIT).with_features().spawn().unwrap();
+    let shm = child.shm().unwrap();
+    // This comes long before that directory is there.
+    let file = shm.create("in", 6).unwrap();
+    file.write_at(0, b"hello\n").unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+    let mut said = [0; 14];
+    child.stdout.as_mut().unwrap().read_exact(&mut said).unwrap();
+    assert_eq!(str::from_utf8(&said).unwrap(), "1000\n0022\n644\n");
+    child.wait().unwrap();
+}
+
 #[test]
 fn snapshots_need_their_image() {
     let mut l = base();

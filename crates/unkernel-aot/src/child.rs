@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::host::Shared;
 use crate::terminal::Screen;
 use crate::vsock::Stream;
-use crate::{Error, Exit, Machine, Output, Snapshot};
+use crate::{Error, Exit, Machine, Output, Shm, Snapshot};
 
 /// A program that runs in a machine of its own. Dropping it stops the machine,
 /// unlike a [`std::process::Child`].
@@ -59,6 +59,12 @@ impl Child {
     /// The same for a [UDP port](crate::Network::publish_udp).
     pub fn published_udp(&self, guest_port: u16) -> Option<SocketAddr> {
         self.machine.published_udp(guest_port)
+    }
+
+    /// The files in the program's `/dev/shm`, if the command [asked](crate::Command::shm)
+    /// for them.
+    pub fn shm(&self) -> Option<Shm> {
+        self.machine.shm()
     }
 
     /// Tells the program the new size of its [terminal](crate::Command::terminal).

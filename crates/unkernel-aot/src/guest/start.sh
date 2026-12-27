@@ -1,5 +1,6 @@
 # The first process of the program's namespaces. See `init`.
 
+umask 022
 . $own/config
 [ "$groups" ] && umount /etc/passwd && umount /etc/group
 cd $root

@@ -19,6 +19,7 @@ use crate::fiber;
 use crate::fiber::Current;
 use crate::net::{self, Link};
 use crate::share::{self, Served};
+use crate::shm;
 use crate::snapshot::{self, Data, Disk, Snapshot};
 use crate::vsock::{self, Vsock};
 use crate::{BlockDevice, Error, Exit};
@@ -44,6 +45,7 @@ const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
 const EROFS: i32 = 30;
 #[cfg(feature = "smp")]
 const ENOSYS: i32 = 38;
@@ -53,6 +55,7 @@ const EOPNOTSUPP: i32 = 95;
 const IRQ_CONSOLE: u32 = 1 << 1;
 pub const IRQ_NET: u32 = 1 << 2;
 pub const IRQ_VSOCK: u32 = 1 << 6;
+pub const IRQ_SHM: u32 = 1 << 7;
 /// Asks the kernel to park its tasks and call `snapshot_point`.
 const IRQ_SNAPSHOT: u32 = 1 << 8;
 
@@ -125,6 +128,8 @@ pub struct Shared {
     pub vsock: Vsock,
     /// If the machine has a network device.
     pub net: Option<Link>,
+    /// If the machine shares files in memory.
+    pub shm: Option<shm::Device>,
     /// The directories that the machine has, if any.
     pub shares: OnceLock<Vec<Served>>,
     #[cfg(feature = "jit")]
@@ -153,6 +158,9 @@ impl Shared {
         if let Some(net) = &self.net {
             net.shut_down();
         }
+        if let Some(shm) = &self.shm {
+            shm.end();
+        }
     }
 
     /// Everything that a restored machine has to be told of.
@@ -162,7 +170,7 @@ impl Shared {
         self.vsock.restore(&data.vsock);
         self.booted.store(true, Ordering::Relaxed);
         // The kernel had not dealt with some of these, perhaps.
-        self.raise(IRQ_CONSOLE | IRQ_NET | IRQ_VSOCK);
+        self.raise(IRQ_CONSOLE | IRQ_NET | IRQ_VSOCK | IRQ_SHM);
     }
 
     fn request(&self) -> MutexGuard<'_, Request> {
@@ -401,6 +409,9 @@ impl HostState {
         if self.common.shared.is_late() {
             self.current.exit(Exit::TimedOut);
         }
+        if let Some(shm) = &self.common.shared.shm {
+            shm.gate.pass();
+        }
         if self.common.shared.irqs.load(Ordering::Relaxed) != 0 {
             self.take_irqs(mem);
         }
@@ -541,6 +552,9 @@ impl HostState {
         // Other processors change this, and call `wake_first` then.
         let word = shared.irq_word.load(Ordering::Relaxed);
         let interrupted = || cfg!(feature = "smp") && mem.read_u32(word) != Ok(0);
+        if let Some(shm) = &shared.shm {
+            shm.gate.sleep();
+        }
         let mut input = shared.input();
         shared.sleeping.store(true, Ordering::Relaxed);
         while shared.irqs.load(Ordering::Relaxed) == 0
@@ -559,6 +573,10 @@ impl HostState {
             };
         }
         shared.sleeping.store(false, Ordering::Relaxed);
+        drop(input);
+        if let Some(shm) = &shared.shm {
+            shm.gate.wake();
+        }
     }
 
     fn subscription(&self, mem: Memory<'_>, at: usize) -> Result<Sub, Fault> {
@@ -618,9 +636,18 @@ impl HostState {
         // Before anything here is locked, because it waits for their threads.
         let served = self.common.shared.shares.get().map_or(&[][..], |served| served);
         let (shares, vsock) = share::save(served, &self.common.shared.vsock);
+        let save = || snapshot::Memory::save(mem, free);
+        let (memory, shm) = match &self.common.shared.shm {
+            Some(shm) => {
+                let (memory, files) = shm.save(save);
+                (memory, Some(files))
+            }
+            None => (save(), None),
+        };
         Ok(Snapshot::new(Data {
             pages: mem.len() / PAGE_SIZE,
-            memory: snapshot::Memory::save(mem, free),
+            memory,
+            shm,
             cpus: self.common.cpus,
             clock: self.common.monotonic(),
             console_size: self.common.shared.console_size.load(Ordering::Relaxed),
@@ -859,6 +886,53 @@ impl HostCalls for HostState {
 
     fn vsock_keep(&mut self, _: Memory<'_>, guest_port: i32, host_port: i32) -> i32 {
         self.common.shared.vsock.is_connected(guest_port as u32, host_port as u32).into()
+    }
+
+    fn shm_init(&mut self, _: Memory<'_>, size: i32) -> i32 {
+        match self.common.shared.shm {
+            Some(_) if addr(size) == shm::REQUEST => 0,
+            Some(_) => -EINVAL,
+            None => -ENODEV,
+        }
+    }
+
+    fn shm_request(&mut self, mem: Memory<'_>, buf: i64, max: i32) -> i32 {
+        let request = self.common.shared.shm.as_ref().and_then(shm::Device::next_request);
+        let Some(request) = request else { return 0 };
+        let n = request.len().min(addr(max));
+        // Nobody else gives it a wrong address.
+        let _ = mem.write(buf as usize, &request[..n]);
+        n as i32
+    }
+
+    fn shm_reply(&mut self, _: Memory<'_>, tag: i32, result: i32) {
+        if self.common.shared.shm.as_ref().is_some_and(|shm| shm.reply(tag as u32, result)) {
+            self.common.shared.raise(IRQ_SHM);
+        }
+    }
+
+    fn shm_attach(
+        &mut self,
+        mem: Memory<'_>,
+        id: i32,
+        flags: i32,
+        _generation: i32,
+        size: i64,
+        pages: i64,
+        count: i32,
+    ) {
+        // Without any, the pointer means nothing.
+        let pages = if count == 0 { Ok(Vec::new()) } else { mem.read_vec(pages as usize, addr(count) * 4) };
+        if let Some(shm) = &self.common.shared.shm {
+            // If they are wrong, there is no such file.
+            shm.attach(id as u32, flags as u32, size as u64, &pages.unwrap_or_default());
+        }
+    }
+
+    fn shm_detach(&mut self, _: Memory<'_>, id: i32) {
+        if let Some(shm) = &self.common.shared.shm {
+            shm.detach(id as u32);
+        }
     }
 
     fn snapshot_point(

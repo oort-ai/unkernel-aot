@@ -392,12 +392,27 @@ impl Memory<'_> {
         self.range(at, len).map(|to| unsafe { to.write_bytes(value, len) })
     }
 
+    /// Sees all that was written before what stored the value. Has to be aligned.
+    pub fn load_u32(self, at: usize) -> Result<u32, Fault> {
+        self.check_aligned(at)?;
+        Ok(u32::from_le(self.atomic::<AtomicU32>(at as u64).load(SeqCst)))
+    }
+
+    /// Who loads the value sees all that was written before. Has to be aligned.
+    pub fn store_u32(self, at: usize, value: u32) -> Result<(), Fault> {
+        self.check_aligned(at)?;
+        self.atomic::<AtomicU32>(at as u64).store(value.to_le(), SeqCst);
+        Ok(())
+    }
+
+    fn check_aligned(self, at: usize) -> Result<(), Fault> {
+        self.check(at, 4)?;
+        if at.is_multiple_of(4) { Ok(()) } else { Err(Fault) }
+    }
+
     /// What other processors see at once, if it is aligned. The value before.
     pub fn fetch_or_u32(self, at: usize, bits: u32) -> Result<u32, Fault> {
-        self.check(at, 4)?;
-        if !at.is_multiple_of(4) {
-            return Err(Fault);
-        }
+        self.check_aligned(at)?;
         Ok(self.atomic::<AtomicU32>(at as u64).fetch_or(bits.to_le(), SeqCst))
     }
 }

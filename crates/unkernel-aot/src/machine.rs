@@ -13,7 +13,7 @@ use unkernel_kernel::{Kernel, PAGE_SIZE, SharedMemory};
 use crate::host::{Common, ConsoleSink, HostState, Shared};
 use crate::net::{self, Policy, Published};
 use crate::snapshot::{Disk, Snapshot};
-use crate::{BlockDevice, Error, Network, fiber};
+use crate::{BlockDevice, Error, Network, Shm, fiber, shm};
 
 /// Room that the kernel needs besides its image and the initramfs.
 const MIN_FREE: usize = 32 << 20;
@@ -56,6 +56,7 @@ pub struct MachineBuilder {
     console: ConsoleSink,
     disks: Vec<Box<dyn BlockDevice>>,
     network: Network,
+    shm: bool,
     timeout: Option<Duration>,
     restored: Option<Snapshot>,
     /// Whether that is of a `Child`.
@@ -113,6 +114,13 @@ impl MachineBuilder {
         self
     }
 
+    /// Lets the host use files in the guest's memory, with [`Machine::shm`] (default: no).
+    /// A restored machine can if the saved one could.
+    pub fn shm(mut self, on: bool) -> Self {
+        self.shm = on;
+        self
+    }
+
     /// Stops the machine after this long (default: never).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -167,6 +175,15 @@ impl MachineBuilder {
         let parking = memory.parking().clone();
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
         let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref());
+        let has_shm = match &self.restored {
+            Some(snapshot) => snapshot.data().shm.is_some(),
+            None => self.shm,
+        };
+        let new_shared = |net| {
+            let mut shared = Shared::new(deadline, parking.clone(), net);
+            shared.shm = has_shm.then(shm::Device::default);
+            Arc::new(shared)
+        };
         let (mut published, mut published_udp) = (Vec::new(), Vec::new());
         let (shared, network) = match Policy::new(&self.network)? {
             Some(policy) => {
@@ -174,11 +191,10 @@ impl MachineBuilder {
                 published.extend(ports.iter().map(|p| (p.guest_port, p.address)));
                 let udp = Published::listen_udp(&self.network)?;
                 published_udp.extend(udp.iter().map(|p| (p.guest_port, p.address)));
-                let shared = |link| Arc::new(Shared::new(deadline, parking.clone(), Some(link)));
-                let (shared, thread) = net::start(policy, ports, udp, old, shared)?;
+                let (shared, thread) = net::start(policy, ports, udp, old, |link| new_shared(Some(link)))?;
                 (shared, Some(thread))
             }
-            None => (Arc::new(Shared::new(deadline, parking, None)), None),
+            None => (new_shared(None), None),
         };
         // From here on, also if the thread cannot be started, or panics.
         let down = ShutDown(shared.clone());
@@ -202,6 +218,8 @@ impl MachineBuilder {
             let host = HostState::new(common, &self.cmdline, self.initrd, self.disks);
             let current = host.current.clone();
             let host = Box::new(host);
+            let shm_memory = memory.clone();
+            let files = self.restored.as_ref().and_then(|s| s.data().shm.clone()).unwrap_or_default();
             let (kernel, first): (_, fn(&mut Kernel)) = match self.restored {
                 Some(snapshot) => {
                     let saved = &snapshot.data().memory;
@@ -210,6 +228,9 @@ impl MachineBuilder {
                 None => (Kernel::new(memory, host), Kernel::start),
             };
             for_thread.irq_word.store(kernel.irq_word(), Ordering::Relaxed);
+            if let Some(shm) = &for_thread.shm {
+                shm.start(shm_memory, files);
+            }
             debug_assert!(kernel.image_end() + floor <= pages * PAGE_SIZE);
             for_thread.end(fiber::run(kernel, &current, first));
             // This was the only one that starts them.
@@ -253,6 +274,9 @@ impl MachineBuilder {
             (true, false) => return config("the machine had a network, and needs one again"),
             (false, true) => return config("the machine had no network"),
             _ => {}
+        }
+        if self.shm && snapshot.data().shm.is_none() {
+            return config("the machine did not share files in memory");
         }
         let expected = &snapshot.data().disks;
         if self.disks.len() != expected.len() {
@@ -302,6 +326,7 @@ impl Machine {
             console: Box::new(|_| {}),
             disks: Vec::new(),
             network: Network::new(),
+            shm: false,
             timeout: None,
             restored: None,
             program: false,
@@ -372,6 +397,12 @@ impl Machine {
     /// Types on the console.
     pub fn write(&self, bytes: impl AsRef<[u8]>) {
         self.shared.send(bytes.as_ref());
+    }
+
+    /// The files in the guest's memory, if it was [told](MachineBuilder::shm) to share
+    /// them. Wait with [`Shm::create`] until the guest has its `/dev/shm`.
+    pub fn shm(&self) -> Option<Shm> {
+        self.shared.shm.as_ref().map(|_| Shm(self.shared.clone()))
     }
 
     /// Tells the guest the size of its console.

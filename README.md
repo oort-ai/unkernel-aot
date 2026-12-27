@@ -179,6 +179,21 @@ as they are then. They can also be other directories, for example one for each c
 The guest cannot leave it, by `..` or by a symbolic link. Files belong to the user
 that runs the program.
 
+`Command::shm` lets the host use the files in the program's `/dev/shm`, which are in the
+guest's memory. The program can `mmap` them, and the host copies to and from the same
+pages, at several GB/s:
+
+```rust
+let mut child = command.shm(true).stdin_piped().spawn()?;
+let shm = child.shm().unwrap();
+shm.create("input", size)?.write_at(0, &data)?;
+// Tell the program, by its standard input for example. When it says that it is done:
+shm.open("output")?.read_at(0, &mut result)?;
+```
+
+Programs can also export files without a name (`memfd_create`), by the ioctl of
+`/dev/kwshm`, which gives them a number for `shm.open_id`.
+
 The guest can reach what you give it and nothing else. Its memory is one buffer,
 and every access to it is bounds-checked; a kernel that goes wrong ends as
 `Exit::Trap`.
@@ -283,7 +298,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | Crate | |
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
-| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories, the network, `Machine`, `Command`, `Image`. |
+| `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories and memory, the network, `Machine`, `Command`, `Image`. |
 | `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. With `jit-direct`, an experiment, it compiles the guest's code itself. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |

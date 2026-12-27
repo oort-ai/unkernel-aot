@@ -615,6 +615,36 @@ wrote at 290 MB/s; `ls -l` of 1,000 files takes 0.35 s, and creating as many 0.8
 Files that the guest opened to append are open like that here, too. Before, the guest
 decided where the end was, and overwrote what others had written since it last looked.
 
+## Shared memory
+
+The kernel has a driver, `/dev/kwshm`, for files in its memory: those in `/dev/shm`, and those
+of `memfd_create`. It pins the pages of one and tells the host their addresses, if the host
+([`shm.rs`](../crates/unkernel-aot/src/shm.rs)) asks for it by name, or a program by an
+ioctl. Everything of the guest is in our memory already, so nothing has to be mapped.
+
+- **There are no references to these pages**, only copies in and out, and atomic loads and
+  stores of one number. A slice of them would have to stay the same for as long as somebody
+  has it, but the guest can write them, or release them, at any time.
+- **With several processors, the host copies while the guest runs.** All of the guest's
+  memory is accessed as something that others change ([above](#several-processors)).
+- **With one, the guest stops for it.** Its code is compiled as if nobody else had the
+  memory, which is what makes it faster. So the host's threads wait until it sleeps, or
+  makes one of the calls with which it looks for interrupts, and the guest waits until they
+  have left. It lets in those who wait at that moment, and then goes on, so that a host that
+  asks all the time does not stop it.
+- **Pages are only used with a lock**, which the kernel's calls take that replace or
+  withdraw them. The kernel frees a page after that call has returned.
+- **The addresses are not trusted.** They are checked like any others of the guest's.
+- **Files can be made before the program starts.** The host asks until there is a
+  `/dev/shm`. The guest's init first mounts it elsewhere and then moves it, or the host could
+  find the directory below it for a moment.
+- **Snapshots** have the list of files, since the kernel does not tell it again.
+
+Reading or writing 64 MiB goes at about 6.8 GB/s in this container. One number takes less than
+1 µs if the guest is idle or has several processors. With one that computes, it is 50 µs in
+the median and at most 0.2 ms. To open a file takes about 1 ms then, since a task of the guest
+has to do it.
+
 ## Images
 
 ```

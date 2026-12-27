@@ -69,6 +69,7 @@ mod layer;
 mod machine;
 mod net;
 mod share;
+mod shm;
 mod snapshot;
 mod terminal;
 mod vsock;
@@ -80,6 +81,7 @@ pub use image::Image;
 pub use layer::Layer;
 pub use machine::{Exit, Machine, MachineBuilder};
 pub use net::Network;
+pub use shm::{Shm, ShmFile};
 pub use snapshot::Snapshot;
 pub use unkernel_oci;
 

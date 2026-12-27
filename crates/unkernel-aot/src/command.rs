@@ -34,6 +34,7 @@ pub struct Command {
     files: Vec<(String, u32, Vec<u8>)>,
     shares: Vec<Shared>,
     network: Network,
+    shm: bool,
     memory_mib: usize,
     cpus: usize,
     timeout: Option<Duration>,
@@ -119,6 +120,7 @@ impl Command {
             files: Vec::new(),
             shares: Vec::new(),
             network: Network::new(),
+            shm: false,
             memory_mib: 256,
             cpus: 1,
             timeout: None,
@@ -299,6 +301,16 @@ impl Command {
         self
     }
 
+    /// Lets the host read and write files in the program's `/dev/shm`, with
+    /// [`Child::shm`] (default: no). That is the fastest way to pass much data.
+    ///
+    /// A restored program has this if it had it when it was saved. Files of the host's are
+    /// closed then, and can be opened again.
+    pub fn shm(mut self, on: bool) -> Self {
+        self.shm = on;
+        self
+    }
+
     /// The machine's memory, which also holds the files that you add and that the
     /// program writes (default 256 MiB).
     pub fn memory_mib(mut self, mib: usize) -> Self {
@@ -371,7 +383,7 @@ impl Command {
         let sink = console.clone();
         let screen = self.terminal.map(|_| Arc::<Screen>::default());
         let writer = screen.clone().map(Writer);
-        let mut machine = machine.network(self.network.clone()).console(move |bytes| {
+        let mut machine = machine.network(self.network.clone()).shm(self.shm).console(move |bytes| {
             let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
             kept.extend_from_slice(bytes);
             let excess = kept.len().saturating_sub(CONSOLE_KEPT);
@@ -556,6 +568,7 @@ impl Command {
             ("terminal", if self.terminal.is_some() { "1" } else { "" }),
             ("network", network),
             ("shares", shares),
+            ("shm", if self.shm { "1" } else { "" }),
             ("cwd", &self.cwd),
             ("user", &self.user),
         ] {

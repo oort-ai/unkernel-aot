@@ -13,6 +13,7 @@ use unkernel_kernel::{Fault, MAX_CPUS, Memory as Guest, PAGE_SIZE};
 
 use crate::net::Flow;
 use crate::share::{self, Saved};
+use crate::shm;
 use crate::vsock;
 use crate::{BlockDevice, Error};
 
@@ -20,7 +21,7 @@ use crate::{BlockDevice, Error};
 const PAGE: usize = 4096;
 
 /// Ends in the version of the format.
-const MAGIC: [u8; 8] = *b"UNKSNAP\x03";
+const MAGIC: [u8; 8] = *b"UNKSNAP\x04";
 
 /// More than any machine has.
 const MAX_CONNECTIONS: u32 = 1 << 10;
@@ -61,6 +62,8 @@ pub(crate) struct Data {
     pub vsock: vsock::State,
     /// The directories of the host that it had.
     pub shares: Vec<Saved>,
+    /// If it shares files in memory: these.
+    pub shm: Option<shm::Saved>,
 }
 
 impl Data {
@@ -166,7 +169,7 @@ impl Snapshot {
     /// This makes large writes only, but for a few at the start, so there is no need
     /// for a [`BufWriter`](io::BufWriter). It does not compress.
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares } =
+        let Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares, shm } =
             self.data();
         let mut w = Encoder(Vec::new());
         w.0.extend_from_slice(&MAGIC);
@@ -193,6 +196,10 @@ impl Snapshot {
         vsock.encode(&mut w);
         w.u32(shares.len() as u32);
         shares.iter().for_each(|share| share.encode(&mut w));
+        w.bool(shm.is_some());
+        if let Some(files) = shm {
+            shm::encode(files, &mut w);
+        }
         w.u32(memory.runs.len() as u32);
         for (first, n) in &memory.runs {
             w.u32(*first);
@@ -245,6 +252,7 @@ impl Snapshot {
         let shares = (0..r.count(1 << 16)?).map(|_| Saved::decode(&mut r)).collect::<Result<_, _>>()?;
 
         let limit = (pages * PAGE_SIZE / PAGE) as u32;
+        let shm = if r.bool()? { Some(shm::decode(&mut r, limit)?) } else { None };
         let mut runs = Vec::new();
         let (mut end, mut count) = (0, 0);
         for _ in 0..r.count(limit)? {
@@ -258,7 +266,19 @@ impl Snapshot {
         }
         let data = r.take(count * PAGE)?;
         let memory = Memory { runs, data };
-        Ok(Self::new(Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares }))
+        Ok(Self::new(Data {
+            pages,
+            cpus,
+            memory,
+            clock,
+            console_size,
+            input,
+            disks,
+            network,
+            vsock,
+            shares,
+            shm,
+        }))
     }
 }
 
@@ -384,6 +404,7 @@ mod tests {
             network: Some(vec![(4000, "192.0.2.1:80".parse().unwrap())]),
             vsock: vsock::State::default(),
             shares: Vec::new(),
+            shm: Some(shm::Saved::new()),
         })
     }
 

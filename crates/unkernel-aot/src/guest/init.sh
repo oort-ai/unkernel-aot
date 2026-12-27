@@ -3,16 +3,30 @@
 # in it, and connects its streams to the host.
 
 export PATH=/bin
-mount -t devtmpfs devtmpfs /dev
+own=/.unkernel-aot box=/bin/busybox
+. $own/config
+
+shm_options=nosuid,nodev,mode=1777
+if [ "$shm" ]; then
+	# The kernel applies ours to the files that the host makes, which all users of the
+	# guest can use. The other scripts set the usual one.
+	umask 0
+	# The host makes files in there, perhaps as soon as there is such a directory. So it
+	# must never see the one below.
+	mkdir -p $own/dev
+	mount -t devtmpfs devtmpfs $own/dev
+	mkdir -p $own/dev/shm
+	mount -t tmpfs -o $shm_options tmpfs $own/dev/shm
+	mount -o move $own/dev /dev
+else
+	mount -t devtmpfs devtmpfs /dev
+fi
 mount -t proc proc /proc
 echo 0 > /proc/sys/kernel/printk
 fail() {
 	echo "unkernel-aot: $*" > /dev/hvc0
 	poweroff -f
 }
-
-own=/.unkernel-aot box=/bin/busybox
-. $own/config
 
 if [ "$image" ]; then
 	root=$own/root lower=$own/image upper=$own/upper
@@ -35,12 +49,12 @@ if [ "$image" ]; then
 	mount -t overlay -o lowerdir=$lower,upperdir=$upper/files,workdir=$upper/work overlay $root ||
 		fail "the overlay cannot be mounted"
 	cd $root
-	mkdir -p dev proc sys
+	mkdir -p -m 755 dev proc sys
 	mount -t devtmpfs devtmpfs dev
 else
 	root=/
 	cd /
-	mkdir -p run root tmp
+	mkdir -p -m 755 run root tmp
 	chmod 1777 tmp
 fi
 
@@ -52,7 +66,11 @@ ln -sf /proc/self/fd/1 dev/stdout
 ln -sf /proc/self/fd/2 dev/stderr
 mkdir -p dev/pts dev/shm
 mount -t devpts -o nosuid,noexec,mode=620,ptmxmode=666 devpts dev/pts
-mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs dev/shm
+if [ -z "$shm" ]; then
+	mount -t tmpfs -o $shm_options tmpfs dev/shm
+elif [ "$image" ]; then
+	mount -o bind /dev/shm dev/shm
+fi
 ip link set lo up
 [ "$network" ] && {
 	# Says that it is up as soon as it is, with its address. Clients of published ports
