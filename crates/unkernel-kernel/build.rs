@@ -185,7 +185,7 @@ fn main() {
                 // Lets the host compile the guest's code before kwemu emits a module for it.
                 let emit = "if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }";
                 hooks += usize::from(hook(&mut source, module.emit, emit));
-                hooks += hook_countdown(&mut source);
+                hooks += usize::from(hook_decoded(&mut source));
             }
             fs::write(&path, source).unwrap();
         }
@@ -255,7 +255,7 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
          fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n    \
-         fn countdown(&mut self, cpu: i64, block: i64) -> i32;\n    \
+         fn decoded(&mut self, cpu: i64, block: i64) -> i32;\n    \
          fn entered(&mut self, regs: i64);\n",
         1,
     )
@@ -269,36 +269,32 @@ fn hook(source: &mut String, function: u32, first: &str) -> bool {
     true
 }
 
-/// Lets the host say how many instructions run in a block that kwemu has just decoded, before
-/// that is compiled. Returns how many places there are for that in this file.
-fn hook_countdown(source: &mut String) -> usize {
-    // Two lines, for some `block` and `cpu`:
-    // `__mem.w32(block as i32, 52, 0i32);`
-    // `__mem.w32(block as i32, 48, __mem.r32(cpu as i32, 9292116));`
-    // The second one alone is also where a block loses its code.
-    const HITS: &str = " as i32, 52, 0i32);\n";
-    const START: &str = "__mem.w32(";
-    const COUNTDOWN: &str = " as i32, 48, __mem.r32(";
-    const USUAL: &str = " as i32, 9292116));";
-    let mut out = String::with_capacity(source.len());
-    let mut count = 0;
-    let mut last = "";
-    for line in source.split_inclusive('\n') {
-        let names = line.trim().strip_prefix(START).and_then(|line| line.split_once(COUNTDOWN));
-        match names.and_then(|(block, rest)| Some((block, rest.strip_suffix(USUAL)?))) {
-            Some((block, cpu)) if last.trim_start() == format!("{START}{block}{HITS}") => {
-                out += &line.replace(
-                    &format!("__mem.r32({cpu}{}", USUAL.trim_end_matches(';')),
-                    &format!("__inst.imports.countdown({cpu}, {block}))"),
-                );
-                count += 1;
-            }
-            _ => out += line,
+/// Lets the host say when a block is to be compiled that kwemu has just decoded: it writes
+/// a number from its state there, which is how many instructions have to run in it before.
+/// This is the only place that does so right after it reset another field. Returns whether
+/// it is in this file.
+fn hook_decoded(source: &mut String) -> bool {
+    const RESET: &str = " as i32, 52, 0i32);\n";
+    const READ: &str = ", __mem.r32(";
+    const HOT: &str = " as i32, 9292116));\n";
+    let mut found = None;
+    for (at, _) in source.match_indices(RESET) {
+        let next = at + RESET.len();
+        let line = &source[next..next + source[next..].find('\n').unwrap() + 1];
+        let block = &source[source[..at].rfind('(').unwrap() + 1..at];
+        let Some(rest) = line.trim_start().strip_prefix(&format!("__mem.w32({block} as i32, 48{READ}"))
+        else {
+            continue;
+        };
+        if let Some(cpu) = rest.strip_suffix(HOT) {
+            assert!(found.is_none(), "kwemu decodes blocks in several places");
+            let hooked = format!("__mem.w32({block} as i32, 48, __inst.imports.decoded({cpu}, {block}));\n");
+            found = Some((next..next + line.len(), hooked));
         }
-        last = line;
     }
-    *source = out;
-    count
+    let Some((line, hooked)) = found else { return false };
+    source.replace_range(line, &hooked);
+    true
 }
 
 fn wasm_path() -> PathBuf {
@@ -526,10 +522,10 @@ fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
     if jit == JIT_ON {
         out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
-        out.push_str(
-            "    fn countdown(&mut self, cpu: i64, block: i64) -> i32 { self.jit_countdown(cpu, block) }\n",
-        );
         out.push_str("    fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool { self.jit_direct(result, cpu, block, region, limit) }\n");
+        out.push_str(
+            "    fn decoded(&mut self, cpu: i64, block: i64) -> i32 { self.jit_decoded(cpu, block) }\n",
+        );
         out.push_str(
             "    #[inline(always)]\n    fn entered(&mut self, regs: i64) { self.jit_entered(regs) }\n",
         );

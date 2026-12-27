@@ -35,6 +35,8 @@ pub struct Counts {
     pub direct: AtomicUsize,
     /// Of the code in use.
     pub bytes: AtomicUsize,
+    /// What is likely to be worth it. All processors share this.
+    pub known: Arc<jit::Known>,
 }
 
 /// Code that is in use.
@@ -102,6 +104,10 @@ impl Compiler for Jit {
         let code = InUse { code, counts: self.counts.clone() };
         // SAFETY: like above.
         Some((unsafe { jit::Code::new(entry, Box::new(code)) }.with_direct(fast), length))
+    }
+
+    fn known(&self) -> Arc<jit::Known> {
+        self.counts.known.clone()
     }
 
     fn features(&self) -> jit::Features {
@@ -174,6 +180,22 @@ mod tests {
         assert!(console.contains(&format!("sum: {expected:.6}")), "{console}");
         assert!(counts.compiled.load(Ordering::Relaxed) > 20, "{counts:?}");
         assert_eq!(counts.failed.load(Ordering::Relaxed), 0, "{counts:?}");
+    }
+
+    /// The second `awk` has its code at another address, and is not to wait as long as the
+    /// first one until that is compiled. With a path, the shell does not run it itself.
+    #[test]
+    fn code_is_known_again() {
+        let run = |times: u32| {
+            let awk = "/bin/awk 'BEGIN { for (i = 0; i < 5000; i++) s += i % 7; print s }'";
+            let script = format!("for i in $(seq {times}); do {awk}; done");
+            let command = Command::new("sh").args(["-c", &script]).jit(true);
+            let mut child = command.timeout(Duration::from_secs(120)).spawn().unwrap();
+            assert_eq!(child.wait().unwrap(), 0);
+            child.machine.shared.jit.clone()
+        };
+        let (once, more) = (run(1), run(4));
+        assert!(more.known.found() > once.known.found() + 60, "{once:?} {more:?}");
     }
 
     #[test]

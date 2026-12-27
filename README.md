@@ -257,7 +257,7 @@ let command = command.jit(true).fixed_addresses(true).jit_profile(&profile);
 
 It takes `fixed_addresses`, or machines that are [restored](#snapshots) from the same snapshot,
 because code is only known again at the same address. It saves
-[up to half of a short run](docs/design.md#what-earlier-machines-found-out), and nothing for
+[about a tenth of a short run](docs/design.md#what-earlier-machines-found-out), and nothing for
 programs that run long. The profile lives as long as your process, and has no compiled code
 in it.
 

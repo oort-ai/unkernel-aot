@@ -21,7 +21,7 @@ use crate::{BlockDevice, Error};
 const PAGE: usize = 4096;
 
 /// Ends in the version of the format.
-const MAGIC: [u8; 8] = *b"UNKSNAP\x04";
+const MAGIC: [u8; 8] = *b"UNKSNAP\x05";
 
 /// More than any machine has.
 const MAX_CONNECTIONS: u32 = 1 << 10;
@@ -64,7 +64,12 @@ pub(crate) struct Data {
     pub shares: Vec<Saved>,
     /// If it shares files in memory: these.
     pub shm: Option<shm::Saved>,
+    /// Which code was compiled. The code itself is not saved.
+    pub known: Vec<u64>,
 }
+
+/// The most of those.
+const MAX_KNOWN: u32 = 1 << 14;
 
 impl Data {
     /// Where the monotonic clock goes on. If there are shared directories, that is a
@@ -169,8 +174,20 @@ impl Snapshot {
     /// This makes large writes only, but for a few at the start, so there is no need
     /// for a [`BufWriter`](io::BufWriter). It does not compress.
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares, shm } =
-            self.data();
+        let Data {
+            pages,
+            cpus,
+            memory,
+            clock,
+            console_size,
+            input,
+            disks,
+            network,
+            vsock,
+            shares,
+            shm,
+            known,
+        } = self.data();
         let mut w = Encoder(Vec::new());
         w.0.extend_from_slice(&MAGIC);
         w.0.extend_from_slice(&unkernel_kernel::ID);
@@ -200,6 +217,8 @@ impl Snapshot {
         if let Some(files) = shm {
             shm::encode(files, &mut w);
         }
+        w.u32(known.len() as u32);
+        known.iter().for_each(|hash| w.u64(*hash));
         w.u32(memory.runs.len() as u32);
         for (first, n) in &memory.runs {
             w.u32(*first);
@@ -253,6 +272,7 @@ impl Snapshot {
 
         let limit = (pages * PAGE_SIZE / PAGE) as u32;
         let shm = if r.bool()? { Some(shm::decode(&mut r, limit)?) } else { None };
+        let known = (0..r.count(MAX_KNOWN)?).map(|_| r.u64()).collect::<Result<_, _>>()?;
         let mut runs = Vec::new();
         let (mut end, mut count) = (0, 0);
         for _ in 0..r.count(limit)? {
@@ -278,6 +298,7 @@ impl Snapshot {
             vsock,
             shares,
             shm,
+            known,
         }))
     }
 }
@@ -405,6 +426,7 @@ mod tests {
             vsock: vsock::State::default(),
             shares: Vec::new(),
             shm: Some(shm::Saved::new()),
+            known: vec![1, u64::MAX],
         })
     }
 
@@ -423,7 +445,7 @@ mod tests {
             (a.pages, a.cpus, a.clock, a.console_size, &a.network),
             (b.pages, b.cpus, b.clock, b.console_size, &b.network)
         );
-        assert!(a.input == b.input && a.disks == b.disks);
+        assert!(a.input == b.input && a.disks == b.disks && a.known == b.known);
         assert!(a.memory.runs == b.memory.runs && a.memory.data == b.memory.data);
 
         for len in 0..end {

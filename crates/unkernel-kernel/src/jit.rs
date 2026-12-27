@@ -8,9 +8,11 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::hash::{DefaultHasher, Hasher};
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::kernel::{Imports, Instance};
 use crate::{Host, Memory, Trap};
@@ -61,6 +63,11 @@ pub trait Compiler {
         Features::default()
     }
 
+    /// It is the same one for all processors of a machine.
+    fn known(&self) -> Arc<Known> {
+        Arc::default()
+    }
+
     /// Compiles the guest's code itself, before kwemu makes a module of it. Also returns
     /// how many instructions that is. `None` makes kwemu emit the module.
     fn compile_directly(&mut self, _memory: Memory<'_>, _blocks: Blocks) -> Option<(Code, usize)> {
@@ -108,6 +115,67 @@ pub struct Features {
     pub multiply_add: bool,
     /// [`Compiler::compile_directly`] takes most code, so compiling costs little.
     pub direct: bool,
+}
+
+/// Which code was compiled before, on any processor of a machine and in any program.
+///
+/// Each processor counts for itself how much runs in a block, and starts again for each
+/// program that has the same code at another address. That takes far longer than to compile
+/// it. So blocks that are in here have to do less. It is only a hint: a block can also be
+/// forgotten, or taken for another one.
+pub struct Known {
+    hashes: Box<[AtomicU64]>,
+    /// How many blocks it had when they were decoded.
+    found: AtomicUsize,
+}
+
+impl Known {
+    /// Each block has one place. The most that a processor has compiled is 16,384.
+    pub const SIZE: usize = 1 << 14;
+
+    fn place(&self, hash: u64) -> &AtomicU64 {
+        &self.hashes[hash as usize % Self::SIZE]
+    }
+
+    fn add(&self, hash: u64) {
+        self.place(hash).store(hash, Ordering::Relaxed);
+    }
+
+    /// What it has, for [`restore`](Self::restore).
+    pub fn save(&self) -> Vec<u64> {
+        self.hashes.iter().map(|hash| hash.load(Ordering::Relaxed)).filter(|hash| *hash != 0).collect()
+    }
+
+    pub fn restore(&self, saved: &[u64]) {
+        saved.iter().for_each(|hash| self.add(*hash));
+    }
+
+    fn has(&self, hash: u64) -> bool {
+        let has = self.place(hash).load(Ordering::Relaxed) == hash;
+        if has {
+            self.found.fetch_add(1, Ordering::Relaxed);
+        }
+        has
+    }
+
+    /// How many blocks had less to do because of this.
+    pub fn found(&self) -> usize {
+        self.found.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        // 0 is an empty place.
+        let hashes = std::iter::repeat_with(|| AtomicU64::new(0)).take(Self::SIZE).collect();
+        Self { hashes, found: AtomicUsize::new(0) }
+    }
+}
+
+impl fmt::Debug for Known {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Known({} found)", self.found())
+    }
 }
 
 /// The code of a module.
@@ -171,6 +239,9 @@ pub(crate) struct Jit {
     regs: u32,
     /// When to compile.
     hot: Hot,
+    known: Arc<Known>,
+    /// Of the blocks that are being compiled.
+    hashes: Vec<u64>,
     /// Out of use, but some call has not returned, or had not when we last looked.
     /// They are freed at the latest with the kernel, after all tasks: a task that is
     /// abandoned in a call never returns from it.
@@ -193,6 +264,8 @@ impl Hot {
     const KWEMU: u32 = 1 << 17;
     const MODULES: Self = Self { instructions: 1 << 16, exits: 1 << 14 };
     const DIRECT: Self = Self { instructions: 1 << 14, exits: 1 << 13 };
+    /// What is [`Known`] has to run this part of the instructions.
+    const KNOWN: u32 = 8;
 }
 
 impl Default for Jit {
@@ -203,6 +276,8 @@ impl Default for Jit {
             pending: None,
             regs: 0,
             hot: Hot::MODULES,
+            known: Arc::default(),
+            hashes: Vec::new(),
             retired: Vec::new(),
         }
     }
@@ -216,6 +291,9 @@ impl Jit {
     }
 }
 
+/// Where that number of [`Hot`] is in kwemu's state.
+const INSTRUCTIONS: usize = 9_292_116;
+
 /// The index of the first slot in the kernel's table, where the last function is.
 const FIRST_SLOT: u32 = SUM - (FIRST + COUNT as u32 - 1);
 
@@ -224,33 +302,39 @@ fn slot_index(slot: i32) -> Option<usize> {
     (slot as u32).checked_sub(FIRST_SLOT).map(|i| i as usize).filter(|i| *i < COUNT)
 }
 
-/// Where kwemu has [`Hot::instructions`], in its state of a processor.
-const INSTRUCTIONS: usize = 9_292_116;
-
-/// Reads a block that kwemu has decoded: its copy of the instructions, and where they are in the
-/// program. `unkernel-jit` has more about these places.
-fn fingerprint(memory: Memory<'_>, cpu: i64, block: i64) -> Option<Fingerprint> {
-    const FIRST_KEPT: usize = 144;
-    const KEPT_MASK: usize = 168;
-    const OPS: usize = 2_525_456;
+/// Of the instructions of a block that kwemu has decoded. Where they are does not
+/// matter, as that is another place in each program.
+fn hash(memory: Memory<'_>, cpu: u32, block: u32) -> Option<u64> {
+    const OPS: u64 = 2_525_456;
     const MAX_LENGTH: usize = 64;
-    let (cpu, block) = (cpu as u32 as usize, block as u32 as usize);
-    let op = u64::from(memory.read_u32(block + 32).ok()?);
-    let ops = u64::from(memory.read_u16(block + 36).ok()?);
-    let length = usize::from(memory.read_u16(block + 38).ok()?);
-    let first_kept = memory.read_u64(cpu + FIRST_KEPT).ok()?;
+    let read = |at: u32, offset: u32| memory.read_u64(at.wrapping_add(offset) as usize).ok();
+    // Its first operation, how many it has, and how many instructions.
+    let block = read(block, 32)?;
+    let (op, ops, length) = (block & 0xffff_ffff, block >> 32 & 0xffff, (block >> 48) as usize);
+    // Operations are numbered. From one number on, the places for them are used again.
+    let first_kept = read(cpu, 144)?;
     let index = match op.checked_sub(first_kept) {
-        Some(kept) => first_kept.wrapping_add(kept & memory.read_u64(cpu + KEPT_MASK).ok()?),
+        Some(kept) => first_kept.wrapping_add(kept & read(cpu, 168)?),
         None => op,
     };
-    let index = index.checked_add(ops).filter(|i| *i < 1 << 28)? as usize;
+    // Each has 16 bytes. The instructions come after those of the block.
+    let at = u64::from(cpu) + OPS + index.checked_add(ops).filter(|i| *i < 1 << 28)? * 16;
     let mut code = [0; 4 * MAX_LENGTH];
     let code = code.get_mut(..4 * length)?;
-    memory.read(cpu + OPS + index * 16, code).ok()?;
-    let mut hasher = DefaultHasher::new();
-    hasher.write_u64(memory.read_u64(block).ok()?);
-    hasher.write(code);
-    Some(Fingerprint(hasher.finish()))
+    memory.read(usize::try_from(at).ok()?, code).ok()?;
+    let mut hash = length as u64;
+    for word in code.chunks(4) {
+        let word = u32::from_le_bytes(word.try_into().unwrap());
+        hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    // The upper bits are the better ones, and 0 stands for none.
+    Some((hash ^ hash >> 32).max(1))
+}
+
+/// The same with where they are in the program, for other machines.
+fn fingerprint(memory: Memory<'_>, cpu: u32, block: u32) -> Option<Fingerprint> {
+    let pc = memory.read_u64(block as usize).ok()?;
+    Some(Fingerprint(hash(memory, cpu, block)?.rotate_left(1) ^ pc))
 }
 
 /// The imports of kwemu.
@@ -275,6 +359,7 @@ impl Host {
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
         let Some(compiler) = compiler else { return 0 };
         let Features { vectors, multiply_add, direct } = compiler.features();
+        self.jit.known = compiler.known();
         self.jit.hot = if direct { Hot::DIRECT } else { Hot::MODULES };
         let mut caps = AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS;
         if cfg!(feature = "smp") {
@@ -304,6 +389,7 @@ impl Host {
         };
         match { code }() {
             Some((index, Code { entry, direct, owner })) => {
+                self.jit.hashes.drain(..).for_each(|hash| self.jit.known.add(hash));
                 self.jit.replace(
                     index,
                     Some(Box::new(Slot { entry, direct, calls: Cell::new(0), _owner: owner })),
@@ -317,10 +403,10 @@ impl Host {
     /// Instead of kwemu's `emitModule`: whether it is done. If so, `result` is the size of
     /// the module, and that there was no error.
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
-        self.set_hot(cpu);
+        self.hash_blocks(cpu as u32, block as u32, region as u32);
         self.jit.pending = None;
         if let Some(Some(compiler)) = &mut self.jit.compiler
-            && let Some(block) = fingerprint(self.memory, cpu, block)
+            && let Some(block) = fingerprint(self.memory, cpu as u32, block as u32)
         {
             compiler.is_hot(block);
         }
@@ -348,17 +434,45 @@ impl Host {
         Some(code)
     }
 
-    /// What a block that kwemu has just decoded counts down from, before it is compiled.
-    pub(crate) fn jit_countdown(&mut self, cpu: i64, block: i64) -> i32 {
+    /// kwemu has decoded a block. Returns how many instructions have to run in it before it
+    /// is compiled.
+    pub(crate) fn jit_decoded(&mut self, cpu: i64, block: i64) -> i32 {
+        self.set_hot(cpu);
+        let hot = self.memory.read_u32((cpu as u32 as usize).saturating_add(INSTRUCTIONS)).unwrap_or(0);
+        let (cpu, block) = (cpu as u32, block as u32);
         let memory = self.memory;
-        let usual = memory.read_u32(cpu as u32 as usize + INSTRUCTIONS).unwrap_or(Hot::KWEMU);
         match &mut self.jit.compiler {
-            // 0 is for blocks that are never compiled, and less for those that are.
-            Some(Some(compiler)) if usual > 1 => {
-                compiler.countdown(&|| fingerprint(memory, cpu, block), usual).clamp(1, usual) as i32
+            // 0 means never, and less is for blocks that are compiled.
+            Some(Some(compiler)) if hot != 0 => {
+                if hash(memory, cpu, block).is_some_and(|hash| self.jit.known.has(hash)) {
+                    hot.div_ceil(Hot::KNOWN) as i32
+                } else {
+                    // Perhaps it is from other machines.
+                    compiler.countdown(&|| fingerprint(memory, cpu, block), hot).clamp(1, hot) as i32
+                }
             }
-            _ => usual as i32,
+            _ => hot as i32,
         }
+    }
+
+    /// Notes what is about to be compiled: a block, or all those of a region.
+    fn hash_blocks(&mut self, cpu: u32, block: u32, region: u32) {
+        const BLOCKS: u32 = 674_064;
+        const BLOCK_SIZE: u32 = 56;
+        const MAX_MEMBERS: u32 = 16;
+        let mut hashes = std::mem::take(&mut self.jit.hashes);
+        hashes.clear();
+        hashes.extend(hash(self.memory, cpu, block));
+        if region != 0 {
+            let read = |offset: u32| self.memory.read_u32(region.wrapping_add(offset) as usize).ok();
+            for i in 0..read(8).unwrap_or(0).min(MAX_MEMBERS) {
+                let member = read(24 + 4 * i).filter(|i| *i < 1 << 15);
+                hashes.extend(
+                    member.and_then(|i| hash(self.memory, cpu, cpu.wrapping_add(BLOCKS + i * BLOCK_SIZE))),
+                );
+            }
+        }
+        self.jit.hashes = hashes;
     }
 
     #[inline(always)]
@@ -369,7 +483,7 @@ impl Host {
     /// Says how hot blocks have to be from now on, if kwemu has just started, or a
     /// snapshot did.
     fn set_hot(&mut self, cpu: i64) {
-        // There is no other way to change it.
+        // There is no other way to change them.
         const EXITS: usize = 9_292_140;
         let at = |offset| cpu as u32 as usize + offset;
         if self.memory.read_u32(at(INSTRUCTIONS)) == Ok(Hot::KWEMU) {

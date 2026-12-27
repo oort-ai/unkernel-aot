@@ -196,6 +196,19 @@ mod tests {
         assert!(add(1).is_some());
     }
 
+    /// The host may only provide memory as it is needed.
+    #[test]
+    fn all_of_it_can_be_used() {
+        let size = 5 * SIZE;
+        let arena = Arena::new(size).unwrap();
+        let regions = [0, 1, 2].map(|i| arena.add(&vec![i; size / 3 / ALIGN * ALIGN]).unwrap().unwrap());
+        for (i, region) in regions.iter().enumerate() {
+            // SAFETY: it is as long as the code.
+            let code = unsafe { std::slice::from_raw_parts(region.start(), region.size()) };
+            assert!(code.iter().all(|b| usize::from(*b) == i));
+        }
+    }
+
     #[test]
     fn code_is_what_was_written() {
         let arena = Arena::new(SIZE).unwrap();

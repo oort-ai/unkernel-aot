@@ -360,6 +360,8 @@ fn layers_keep_changes() {
 #[test]
 fn layers_hold_large_files() {
     let (sh, layer) = layered("layer-large");
+    // If all is interpreted, this takes more than a minute, or two on a slow host.
+    let sh = |script: &str| sh(script).timeout(3 * LIMIT);
     let write = "i=0; while [ $i -lt 4 ]; do busybox seq 1$i 2000000 > /data/$i; i=$((i+1)); done; busybox sha256sum /data/[0-3]";
     let hashes = text(&sh(write).memory_mib(64).layer(&layer));
     assert_eq!(hashes.lines().count(), 4);
