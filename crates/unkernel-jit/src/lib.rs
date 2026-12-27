@@ -27,7 +27,7 @@ mod arch;
 mod arch;
 mod arena;
 mod compile;
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 pub mod direct;
 mod module;
 mod ops;
@@ -177,12 +177,12 @@ pub struct Compiler {
     arena: Arc<Arena>,
     reader: module::Reader,
     compiler: compile::Compiler,
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     direct: Option<Direct>,
 }
 
 /// What code of `direct` needs, and what makes it.
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 struct Direct {
     asm: arch::Asm,
     shared: arch::direct::Shared,
@@ -200,7 +200,7 @@ impl Compiler {
             arena,
             reader: module::Reader::default(),
             compiler,
-            #[cfg(all(feature = "direct", not(windows)))]
+            #[cfg(feature = "direct")]
             direct: None,
         })
     }
@@ -219,7 +219,7 @@ impl Compiler {
 
     /// Compiles the guest's code itself: see `direct`. Also returns where to enter the
     /// result from other code of this kind, and how many instructions it has.
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub fn compile_direct(
         &mut self,
         memory: direct::Read,

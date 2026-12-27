@@ -4,13 +4,13 @@
 //! them. All others can have the same register as source and destination. `x18` is
 //! never used, as some systems have it for themselves.
 
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 #[path = "a64/direct.rs"]
 pub mod direct;
 #[path = "a64/vector.rs"]
 mod vector;
 
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 use crate::direct::decode::{
     Inst,
     vector::{Crypto, Vector},
@@ -126,7 +126,7 @@ impl Features {
     }
 
     /// Whether the code of `direct` can have this instruction.
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub fn has(self, inst: &Inst) -> bool {
         use Crypto::*;
         use std::arch::is_aarch64_feature_detected as has;
@@ -145,7 +145,7 @@ impl Features {
     }
 
     /// Whether it has all that `direct` uses.
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub fn direct(self) -> bool {
         true
     }
@@ -167,7 +167,7 @@ enum Jump {
     /// `ldr`, which counts words.
     Address,
     /// `tbz`
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     Bit,
 }
 
@@ -280,7 +280,7 @@ impl Asm {
             let (bits, shift) = match jump {
                 Jump::Always => (26, 0),
                 Jump::If | Jump::Address => (19, 5),
-                #[cfg(all(feature = "direct", not(windows)))]
+                #[cfg(feature = "direct")]
                 Jump::Bit => (14, 5),
             };
             // 1 MiB for most. kwemu's functions have 40 KiB of code.

@@ -37,7 +37,9 @@ jobs:
           - os: macos-latest
             features: smp jit-direct
           - os: windows-latest
-            features: smp jit
+            features: jit-direct
+          - os: windows-latest
+            features: smp jit-direct
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -51,7 +53,7 @@ jobs:
           key: ${{ matrix.os }}${{ matrix.features && '-' }}${{ matrix.features }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
       - run: cargo xtask fetch
       - if: contains(matrix.features, 'jit')
-        run: cargo test --locked -p unkernel-jit
+        run: cargo test --locked -p unkernel-jit ${{ contains(matrix.features, 'jit-direct') && '--features direct' || '' }}
       - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-run
       - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-fail-fast -- --test-threads=2
       # Where a test was that ended with a signal.

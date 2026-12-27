@@ -182,3 +182,108 @@ fn registers_in_turns_are_known() {
     let inst = Vector::OneLane { store: true, size: B1, count: 3, lane: 9, rt: 2, address: at };
     assert_eq!(get(0x4d00_2422), Inst::Vectors(inst));
 }
+
+/// A block that uses all registers, and has the interpreter do an instruction, leaves those
+/// of its caller alone.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn callers_keep_their_registers() {
+    use std::arch::asm;
+
+    const REGS: i64 = SIZE as i64 - 0x1000;
+    /// `mrs x1, fpsr`
+    const OTHER: u32 = 0xd53b_4421;
+
+    unsafe extern "C" fn call(context: *mut u32, index: u32, regs: i64, cpu: i64, raw: i64, pc: i64) -> i64 {
+        // SAFETY: the context is the one below.
+        unsafe { *context.add(4) += 1 };
+        assert_eq!((index, regs, cpu, raw), (1, REGS, i64::from(CPU), i64::from(OTHER)));
+        assert_eq!(pc % 4, 0);
+        // What a function may change.
+        // SAFETY: this only uses registers.
+        unsafe { asm!("pcmpeqd xmm5, xmm5", "mov r11, 1", out("xmm5") _, out("r11") _) };
+        0
+    }
+
+    // Vectors and integers, `add`, and the other one in the middle.
+    let position = std::cell::Cell::new(0);
+    let mut memory = guest(&mut Random(3), 1, 41, |random| {
+        let (rd, rn, rm) = (random.next() as u32 % 31, random.next() as u32 % 31, random.next() as u32 % 31);
+        position.set(position.get() + 1);
+        match position.get() {
+            21 => OTHER,
+            i if i % 2 == 0 => 0x4ea0_8400 | rm << 16 | rn << 5 | rd,
+            _ => 0x8b00_0000 | rm << 16 | rn << 5 | rd,
+        }
+    });
+    let mut random = Random(4);
+    for i in 0..96 {
+        put(&mut memory, REGS as u32 + 8 * i, &random.next().to_le_bytes());
+    }
+    // Not the flags, and what comes with them.
+    put(&mut memory, REGS as u32 + 256, &[0; 16]);
+    let links = Links { code: 0x1000, first: 0, count: 1024 };
+    let (at, size) = (memory.as_mut_ptr() as usize, memory.len() as u64);
+    let env = Env { memory: at, size, threads: false, call, links };
+    let first = read32(&reader(&memory), REGION + layout::region::MEMBERS).unwrap();
+    let block = CPU + layout::cpu::BLOCKS + first * layout::block::SIZE;
+    let request = Request { cpu: CPU, block, region: 0, interpret: 1, regs: REGS as u32 };
+    let mut compiler = Compiler::new(env).unwrap();
+    let code = match compiler.compile_direct(&reader(&memory), &request) {
+        Ok((code, ..)) => code,
+        Err(Refusal::Host) => return,
+        Err(e) => panic!("{e:?}"),
+    };
+    let entry = code.entry();
+    let mut context = [0u64; 4];
+    let before: [u128; 10] = std::array::from_fn(|i| 0x0123_4567_89ab_cdef * (i as u128 + 1));
+    let mut after = before;
+    let integers = [11u64, 12, 13, 14, 15, 16];
+    let mut kept = integers;
+    let result: i64;
+    // SAFETY: this calls an `Entry` with the five arguments that it takes. All that it can
+    // change is an operand, or saved.
+    unsafe {
+        let [a, b, c, d, e, f, g, h, i, j] = &mut after;
+        let load = |v: &mut u128| std::arch::x86_64::_mm_loadu_si128((&raw const *v).cast());
+        let mut x = [a, b, c, d, e, f, g, h, i, j].map(load);
+        asm!(
+            "sub rsp, 64",
+            "mov [rsp + 32], r10",
+            "mov [rsp + 48], rbx",
+            "mov rbx, 77",
+            "call rax",
+            "cmp rbx, 77",
+            "mov rbx, [rsp + 48]",
+            "lea rsp, [rsp + 64]",
+            "je 2f",
+            "ud2",
+            "2:",
+            inout("rax") entry => result,
+            // For Windows, and for the others.
+            inout("rcx") if cfg!(windows) { context.as_mut_ptr() as i64 } else { 0x800 } => _,
+            inout("rdx") if cfg!(windows) { REGS } else { i64::from(CPU) } => _,
+            inout("r8") if cfg!(windows) { i64::from(CPU) } else { 1000 } => _,
+            inout("r9") 0x800i64 => _,
+            inout("r10") 1000i64 => _,
+            inout("rdi") if cfg!(windows) { kept[4] } else { context.as_mut_ptr() as u64 } => kept[4],
+            inout("rsi") if cfg!(windows) { kept[5] } else { REGS as u64 } => kept[5],
+            inout("r12") kept[0], inout("r13") kept[1], inout("r14") kept[2], inout("r15") kept[3],
+            inout("xmm6") x[0], inout("xmm7") x[1], inout("xmm8") x[2], inout("xmm9") x[3],
+            inout("xmm10") x[4], inout("xmm11") x[5], inout("xmm12") x[6], inout("xmm13") x[7],
+            inout("xmm14") x[8], inout("xmm15") x[9],
+            clobber_abi("C"),
+        );
+        for (x, to) in x.into_iter().zip(&mut after) {
+            std::arch::x86_64::_mm_storeu_si128((&raw mut *to).cast(), x);
+        }
+    }
+    assert_eq!(result >> 8, 1000, "it has no budget to use up, as nothing counts at the start");
+    assert_eq!(context[0], 0);
+    assert_eq!(context[2], 1, "the interpreter was called");
+    assert_eq!(kept[..4], integers[..4]);
+    if cfg!(windows) {
+        assert_eq!(kept, integers);
+        assert_eq!(after, before);
+    }
+}

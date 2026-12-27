@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use unkernel_jit::Code;
 use unkernel_kernel::MAX_CPUS;
-#[cfg(all(feature = "jit-direct", not(windows)))]
+#[cfg(feature = "jit-direct")]
 use unkernel_kernel::Memory;
 use unkernel_kernel::jit::{self, Compiler, Env};
 
@@ -25,7 +25,7 @@ pub struct Counts {
     pub compiled: AtomicUsize,
     pub failed: AtomicUsize,
     /// Of those compiled, the ones without a module.
-    #[cfg(all(feature = "jit-direct", not(windows)))]
+    #[cfg(feature = "jit-direct")]
     pub direct: AtomicUsize,
     /// Of the code in use.
     pub bytes: AtomicUsize,
@@ -76,7 +76,7 @@ impl Compiler for Jit {
         Some(unsafe { jit::Code::new(entry, Box::new(code)) })
     }
 
-    #[cfg(all(feature = "jit-direct", not(windows)))]
+    #[cfg(feature = "jit-direct")]
     fn compile_directly(&mut self, memory: Memory<'_>, blocks: jit::Blocks) -> Option<(jit::Code, usize)> {
         let jit::Blocks { cpu, block, region, interpret, regs } = blocks;
         let request = unkernel_jit::direct::Request { cpu, block, region, interpret, regs };
@@ -96,7 +96,7 @@ impl Compiler for Jit {
     fn features(&self) -> jit::Features {
         let unkernel_jit::Features { vectors, multiply_add } = self.compiler.features();
         // Hosts with those have all that it needs.
-        let direct = multiply_add && cfg!(all(feature = "jit-direct", not(windows)));
+        let direct = multiply_add && cfg!(feature = "jit-direct");
         jit::Features { vectors, multiply_add, direct }
     }
 }
@@ -223,5 +223,5 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "jit-direct", not(windows)))]
+#[cfg(all(test, feature = "jit-direct"))]
 mod direct;

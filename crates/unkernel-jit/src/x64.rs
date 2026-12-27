@@ -3,7 +3,7 @@
 //! `rax`, `rcx`, `rdx`, `xmm0` and `xmm1` are for the assembler: any method may
 //! change them. All others can have the same register as source and destination.
 
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 #[path = "x64/direct.rs"]
 pub mod direct;
 #[path = "x64/vector.rs"]
@@ -11,7 +11,7 @@ mod vector;
 
 use std::arch::is_x86_feature_detected;
 
-#[cfg(all(feature = "direct", not(windows)))]
+#[cfg(feature = "direct")]
 use crate::direct::decode::{
     Inst,
     vector::{Crypto, Vector},
@@ -114,13 +114,13 @@ pub struct Features {
     pub sse41: bool,
     pub avx2: bool,
     pub fma: bool,
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub sse42: bool,
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub aes: bool,
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub pclmul: bool,
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub sha: bool,
 }
 
@@ -134,19 +134,19 @@ impl Features {
             sse41: is_x86_feature_detected!("sse4.1"),
             avx2: is_x86_feature_detected!("avx2"),
             fma: is_x86_feature_detected!("fma"),
-            #[cfg(all(feature = "direct", not(windows)))]
+            #[cfg(feature = "direct")]
             sse42: is_x86_feature_detected!("sse4.2"),
-            #[cfg(all(feature = "direct", not(windows)))]
+            #[cfg(feature = "direct")]
             aes: is_x86_feature_detected!("aes"),
-            #[cfg(all(feature = "direct", not(windows)))]
+            #[cfg(feature = "direct")]
             pclmul: is_x86_feature_detected!("pclmulqdq"),
-            #[cfg(all(feature = "direct", not(windows)))]
+            #[cfg(feature = "direct")]
             sha: is_x86_feature_detected!("sha"),
         }
     }
 
     /// Whether the code of `direct` can have this instruction.
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub fn has(self, inst: &Inst) -> bool {
         use Crypto::*;
         match inst {
@@ -163,7 +163,7 @@ impl Features {
     }
 
     /// Whether it has all that `direct` uses.
-    #[cfg(all(feature = "direct", not(windows)))]
+    #[cfg(feature = "direct")]
     pub fn direct(self) -> bool {
         self.bmi1 && self.bmi2 && self.lzcnt
     }

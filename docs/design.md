@@ -191,7 +191,7 @@ With still less, short programs got slower, and the others no faster.
 ### Without the modules
 
 The feature `jit-direct` is an experiment. `unkernel-jit` then compiles the guest's AArch64
-instructions themselves (`src/direct.rs`). On Windows, it has the same effect as `jit`.
+instructions themselves (`src/direct.rs`).
 
 kwemu still finds what runs often, chooses the blocks that belong together, and notices when
 their code changes. `build.rs` puts a call to the host at the start of its `emitModule`. If the
@@ -234,6 +234,9 @@ is not there: the host uses its code instead. The kernel itself is the same.
 - **On AArch64, most instructions stay what they are**, with other numbers for the registers.
   Accesses to memory, jumps, and what depends on `pc` become others. What comes with these does
   not touch the flags, so that the guest's can stay in the host's all the time.
+- **Windows** has other rules for calls, which only matter where the code is entered and left,
+  and where it calls the interpreter: other registers for the arguments, a fifth one on the
+  stack, and more registers that belong to the caller.
 - **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
   bounds check after kwemu's own lookup of the address.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
@@ -262,6 +265,15 @@ The others are from x86-64:
 | `seq 20000 \| sort -r \| gzip` | 494 ms | 229 ms | −54% |
 | `seq`, `grep`, `sed` | 785 ms | 337 ms | −57% |
 | 200 times `/bin/true` | 121 ms | 114 ms | −5% |
+
+The code is the same on Windows. From one run of `bench` in Wine, which is not Windows itself:
+
+| With a boot (medians) | Interpreted | `jit` | `jit-direct` | From `jit` |
+| --- | --- | --- | --- | --- |
+| `sha256sum` of 8 MiB | 1970 ms | 394 ms | 238 ms | −40% |
+| Shell loop, 20,000 turns | 2270 ms | 952 ms | 379 ms | −60% |
+| `awk`, 20,000 turns | 675 ms | 398 ms | 172 ms | −57% |
+| `seq 20000 \| sort -r \| gzip` | 1104 ms | 577 ms | 246 ms | −57% |
 
 A program in Go is full of atomic instructions (medians of four to six runs, x86-64):
 
@@ -327,7 +339,9 @@ support Windows on AArch64**, so neither do we.
 machine is one thread. A task gives up the thread by yielding what it wants to its
 scheduler, which resumes `next`, or starts it on a new stack.
 
-Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB.
+Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB. On macOS, it is
+16 MiB: a trap unwinds the kernel, and the unwinder there takes 5 MiB for its largest function. Only
+pages that are used take memory.
 
 All fibers hold the same `&mut Instance` on their stacks, though only one runs at
 a time. Rust's aliasing model does not bless that. It holds in practice because a
@@ -419,6 +433,11 @@ the guest respect; what exceeds it resets the connection. So a guest cannot make
 the host allocate by writing. `Command::output` has a limit of its own.
 
 Piping 200 MB through `cat` in the guest, in and out, takes about 0.5 s.
+
+With [`Command::terminal`](../crates/unkernel-aot/src/terminal.rs), the console is what is wanted
+after all: `hvc0` becomes the terminal of a session of the program's own, and knows its size. Only the
+exit code has a connection then. If the caller does not read, the machine waits as soon as there is
+1 MiB.
 
 ## Snapshots
 

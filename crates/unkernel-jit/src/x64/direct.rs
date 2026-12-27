@@ -14,7 +14,7 @@ mod vectors;
 
 use super::{
     Asm, FloatReg, NONE, Place, R8, R9, R10, R11, R12, R13, R14, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, Reg,
-    cc,
+    WINDOWS, cc,
 };
 use crate::direct::decode::{
     self, Access, Address, Atomic, Barrier, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
@@ -27,7 +27,11 @@ const REGS: Reg = RBX;
 const CPU: Reg = R13;
 const R15: Reg = Reg(15);
 const GUEST: [Reg; 10] = [RSI, RDI, RBP, R8, R9, R10, R11, R12, R14, R15];
-const SAVED: [Reg; 6] = [RBX, RBP, R12, R13, R14, R15];
+/// Those that belong to the caller. On Windows, `xmm6` to `xmm15` do as well.
+const SAVED: &[Reg] =
+    if WINDOWS { &[RBX, RBP, R12, R13, R14, R15, RSI, RDI] } else { &[RBX, RBP, R12, R13, R14, R15] };
+/// The first one, and how many.
+const SAVED_VECTORS: (u32, i32) = (6, if WINDOWS { 10 } else { 0 });
 
 /// In the frame, from `rsp`.
 mod frame {
@@ -43,8 +47,17 @@ mod frame {
     /// What `mxcsr` usually is, and a place for it.
     pub const MXCSR: i32 = 32;
     pub const TEMP: i32 = 36;
-    pub const SIZE: i32 = 40;
+    pub const VECTORS: i32 = 40;
+    pub const SIZE: i32 = VECTORS + 16 * super::SAVED_VECTORS.1;
 }
+
+/// On Windows, the fifth argument, after everything that is saved. Before that are the return
+/// address, and room for the others.
+const FIFTH: i32 = frame::SIZE + 8 * SAVED.len() as i32 + 40;
+
+/// What a function that is called on Windows finds on the stack: room for four arguments,
+/// and two more.
+const CALL_ROOM: i32 = if WINDOWS { 48 } else { 0 };
 
 /// What the host's carry flag is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -249,17 +262,26 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
 
     // `Entry`, with the address of the code in `rax`.
     let bail = asm.label();
-    for (param, value) in [(RDX, cpu_at), (RCX, irq)] {
+    let (regs_param, cpu_param, irq_param) = if WINDOWS { (RDX, R8, R9) } else { (RSI, RDX, RCX) };
+    for (param, value) in [(cpu_param, cpu_at), (irq_param, irq)] {
         asm.with_imm(true, CMP, Place::Reg(param), value as i32);
         asm.jump_on(cc::NE, bail);
     }
     asm.constant(R11, env.size - u64::from(regs::END));
-    asm.arith(true, CMP, RSI, Place::Reg(R11));
+    asm.arith(true, CMP, regs_param, Place::Reg(R11));
     asm.jump_on(cc::A, bail);
     for reg in SAVED {
-        asm.push_pop(0x50, reg);
+        asm.push_pop(0x50, *reg);
     }
     asm.with_imm(true, SUB, Place::Reg(RSP), frame::SIZE);
+    if WINDOWS {
+        // From here on, they are where they are elsewhere.
+        saved_vectors(asm, true);
+        asm.copy(true, RDI, Place::Reg(RCX));
+        asm.copy(true, RSI, Place::Reg(RDX));
+        asm.copy(true, RDX, Place::Reg(R8));
+        asm.load64(R8, mem(RSP, FIFTH));
+    }
     asm.store64(mem(RSP, frame::CONTEXT), RDI);
     asm.store64(mem(RSP, frame::BUDGET), R8);
     asm.store_imm(false, mem(RSP, frame::MXCSR), 0x1f80);
@@ -292,7 +314,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.store64(mem(RSP, frame::LEAVE), R11);
     asm.call_or_jump(4, Place::Reg(RAX));
     asm.bind(bail);
-    asm.copy(true, RAX, Place::Reg(R8));
+    asm.copy(true, RAX, if WINDOWS { mem(RSP, 40) } else { Place::Reg(R8) });
     asm.shift_imm(true, 4, RAX, 8);
     asm.code.push(0xc3);
 
@@ -396,11 +418,15 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.bind(module);
     save_flags(asm);
     asm.constant(RCX, env.memory as u64);
-    asm.lea(true, RSI, mem(REGS, -128));
-    asm.arith(true, SUB, RSI, Place::Reg(RCX));
-    asm.constant(RDX, cpu_at.into());
-    asm.constant(RCX, irq.into());
+    asm.lea(true, regs_param, mem(REGS, -128));
+    asm.arith(true, SUB, regs_param, Place::Reg(RCX));
     asm.load64(R8, mem(RSP, frame::BUDGET));
+    if WINDOWS {
+        asm.store64(mem(RSP, FIFTH), R8);
+        asm.copy(true, RCX, Place::Reg(RDI));
+    }
+    asm.constant(cpu_param, cpu_at.into());
+    asm.constant(irq_param, irq.into());
     restore(asm);
     asm.call_or_jump(4, mem(R11, 0));
     asm.bind(finish);
@@ -432,7 +458,18 @@ fn save_flags(asm: &mut Asm) {
     asm.store32(guest_reg(layout::regs::FLAGS), R8);
 }
 
+/// Between the frame and the vector registers that belong to the caller. Not with
+/// instructions of AVX, which the host may not have.
+fn saved_vectors(asm: &mut Asm, store: bool) {
+    let (first, count) = SAVED_VECTORS;
+    for i in 0..count {
+        let there = mem(RSP, frame::VECTORS + 16 * i);
+        asm.op(NONE, false, if store { 0x0f11 } else { 0x0f10 }, first as u8 + i as u8, there, false); // movups
+    }
+}
+
 fn restore(asm: &mut Asm) {
+    saved_vectors(asm, false);
     asm.with_imm(true, ADD, Place::Reg(RSP), frame::SIZE);
     for reg in SAVED.iter().rev() {
         asm.push_pop(0x58, *reg);
@@ -639,14 +676,23 @@ impl<'a> Direct<'a> {
     /// Calls it with the instruction in `r8`, and where that is in `r9`. All of the
     /// guest's registers are where it looks for them, and then loaded again.
     fn call_interpreter(&mut self, function: Interpret) {
-        self.asm.lea(true, RDX, mem(REGS, -128));
+        let (context, index, regs, cpu) = if WINDOWS { (RCX, RDX, R8, R9) } else { (RDI, RSI, RDX, RCX) };
+        if WINDOWS {
+            self.asm.with_imm(true, SUB, Place::Reg(RSP), CALL_ROOM);
+            self.asm.store64(mem(RSP, 32), R8);
+            self.asm.store64(mem(RSP, 40), R9);
+        }
+        self.asm.lea(true, regs, mem(REGS, -128));
         self.asm.constant(RAX, self.env.memory as u64);
-        self.asm.arith(true, SUB, RDX, Place::Reg(RAX));
-        self.asm.constant(RCX, self.shared.cpu.into());
-        self.asm.constant(RSI, function.into());
-        self.asm.load64(RDI, mem(RSP, frame::CONTEXT + self.deeper));
+        self.asm.arith(true, SUB, regs, Place::Reg(RAX));
+        self.asm.constant(cpu, self.shared.cpu.into());
+        self.asm.constant(index, function.into());
+        self.asm.load64(context, mem(RSP, frame::CONTEXT + self.deeper + CALL_ROOM));
         self.asm.constant(RAX, self.env.call as usize as u64);
         self.asm.call_or_jump(2, Place::Reg(RAX));
+        if WINDOWS {
+            self.asm.with_imm(true, ADD, Place::Reg(RSP), CALL_ROOM);
+        }
         // A trap ends it all.
         self.asm.load64(RCX, mem(RSP, frame::CONTEXT + self.deeper));
         self.asm.with_imm(false, CMP, mem(RCX, 0), 0);
