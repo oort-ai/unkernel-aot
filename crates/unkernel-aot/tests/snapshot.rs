@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -187,6 +187,37 @@ fn network() {
     second.write_all(b"new").unwrap();
     second.shutdown(Shutdown::Write).unwrap();
     assert_eq!(child.wait_with_output().unwrap().stdout, b"new");
+}
+
+/// A server that is ready, saved with a client, and restored twice.
+#[test]
+fn published_port() {
+    let publish = || Network::new().publish(0, 80);
+    let connect = |child: &Child| {
+        let stream = TcpStream::connect(child.published(80).unwrap()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream
+    };
+    let ask = |mut stream: TcpStream| {
+        stream.write_all(b"hello")?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).map(|_| answer)
+    };
+    let child = sh("nc -lk -p 80 -e cat").network(publish()).spawn().unwrap();
+    while ask(connect(&child)).is_err() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut old = connect(&child);
+    old.write_all(b"x").unwrap();
+    old.read_exact(&mut [0]).unwrap();
+    let snapshot = child.snapshot().unwrap();
+    let copies = [(); 2].map(|()| restore(&snapshot).network(publish()).spawn().unwrap());
+    for child in copies.iter().chain([&child]) {
+        assert_eq!(ask(connect(child)).unwrap(), "hello");
+    }
+    // The one that was saved goes on.
+    assert_eq!(ask(old).unwrap(), "hello");
 }
 
 #[test]

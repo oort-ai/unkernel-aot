@@ -2,21 +2,25 @@
 //!
 //! lightstack ends the guest's TCP connections, whatever their destination is, and
 //! hands out its datagrams. The guest gets its SYN answered when the host has
-//! connected, so that it sees the failures as well. ARP and DHCP are done here.
+//! connected, so that it sees the failures as well. For published ports, it is the other
+//! way round, but the host's system has answered the client before we know of it. ARP and
+//! DHCP are done here.
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lightstack::wire::IpPacket;
 use lightstack::{Accept, Config, Datagram, Endpoint, Event, Reject, TcpHandle, TcpState};
-use mio::net::{TcpStream, UdpSocket};
+use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use super::dns::{MAX_ANSWERS, Query};
+use super::incoming::{Published, reset_on_drop, seen_as};
 use super::policy::{Name, Policy};
 use super::{DNS, Flow, GATEWAY, GATEWAY_MAC, GUEST, GUEST_MAC, Link, MAX_QUEUED, NETMASK};
 use crate::host::{IRQ_NET, Shared};
@@ -32,34 +36,52 @@ const BUFFER: usize = 128 << 10;
 /// They take the host's memory, and file descriptors, of which a process may have
 /// as few as 256.
 const MAX_TCP: usize = 128;
+/// How many of these others may start. The guest needs some for itself.
+const MAX_INCOMING: usize = if cfg!(test) { 4 } else { 96 };
 const MAX_UDP: usize = 32;
 const MAX_LOOKUPS: usize = 16;
 
 /// UDP has no connections, so this is when one ends.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 
+/// How long clients wait for a guest that has not sent anything. It would drop what it
+/// gets before its network is up, and hear of them again after a second only. But it
+/// does not have to say when that is.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// When to accept again, if that is not possible now.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(200);
+
 const WAKE: Token = Token(0);
 
 type Resolved = (String, Vec<Ipv4Addr>);
 
 /// Starts the network, for the machine that `shared` makes of the link. The guest may
-/// believe that it has the connections `old`, and learns that it does not.
+/// believe that it has the connections `old`, and learns that it does not; if this is
+/// `None`, it has not booted yet. The thread ends after the machine, and lets go of the
+/// host's ports.
 pub fn start(
     policy: Policy,
-    old: &[Flow],
+    published: Vec<Published>,
+    old: Option<&[Flow]>,
     shared: impl FnOnce(Link) -> Arc<Shared>,
-) -> std::io::Result<Arc<Shared>> {
-    let mut stack = new_stack(policy, shared)?;
-    stack.frames = old.iter().flat_map(probes).collect();
+) -> std::io::Result<(Arc<Shared>, JoinHandle<()>)> {
+    let mut stack = new_stack(policy, published, shared)?;
+    stack.quiet = old.is_none();
+    stack.frames = old.into_iter().flatten().flat_map(probes).collect();
     // The rest does not matter: these connections end when they send something.
     stack.frames.truncate(MAX_QUEUED);
     stack.flush();
     let shared = stack.shared.clone();
-    std::thread::Builder::new().name("unkernel-net".into()).spawn(move || stack.run())?;
-    Ok(shared)
+    let thread = std::thread::Builder::new().name("unkernel-net".into()).spawn(move || stack.run())?;
+    Ok((shared, thread))
 }
 
-fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::io::Result<Stack> {
+fn new_stack(
+    policy: Policy,
+    published: Vec<Published>,
+    shared: impl FnOnce(Link) -> Arc<Shared>,
+) -> std::io::Result<Stack> {
     let poll = Poll::new()?;
     let shared = shared(Link::new(Waker::new(poll.registry(), WAKE)?));
     let config = Config {
@@ -86,6 +108,12 @@ fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
     let mut ip = lightstack::Stack::new(config, Instant::now()).map_err(Error::other)?;
     ip.listen(Endpoint::Any, Accept::Deferred).map_err(Error::other)?;
     let (lookup_done, lookups_done) = mpsc::channel();
+    let mut listeners = Vec::new();
+    for (i, Published { mut socket, guest_port, .. }) in published.into_iter().enumerate() {
+        let token = Token(1 + i);
+        poll.registry().register(&mut socket, token, Interest::READABLE)?;
+        listeners.push(Listener { token, socket, guest_port, readable: false });
+    }
     Ok(Stack {
         shared,
         policy,
@@ -93,7 +121,10 @@ fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
         ip,
         frames: Vec::new(),
         room: MAX_QUEUED,
-        next_token: 1,
+        next_token: 1 + listeners.len(),
+        listeners,
+        quiet: true,
+        first_client: None,
         tcp: HashMap::new(),
         tokens: HashMap::new(),
         active: Vec::new(),
@@ -104,10 +135,22 @@ fn new_stack(policy: Policy, shared: impl FnOnce(Link) -> Arc<Shared>) -> std::i
     })
 }
 
+/// A port of the host that leads to the guest.
+struct Listener {
+    token: Token,
+    socket: TcpListener,
+    guest_port: u16,
+    /// Whether there may be connections to accept.
+    readable: bool,
+}
+
 struct Tcp {
     stream: TcpStream,
     handle: TcpHandle,
     flow: Flow,
+    /// Whether it was started from outside, and not by the guest.
+    incoming: bool,
+    /// Whether both ends are.
     connected: bool,
     /// Whether to try, until the host's socket would block.
     readable: bool,
@@ -133,6 +176,10 @@ struct Stack {
     frames: Vec<Vec<u8>>,
     room: usize,
     next_token: usize,
+    listeners: Vec<Listener>,
+    /// Whether the guest has not sent anything yet, and since when a client waits.
+    quiet: bool,
+    first_client: Option<Instant>,
     tcp: HashMap<Token, Tcp>,
     tokens: HashMap<TcpHandle, Token>,
     /// The connections that something has happened to.
@@ -149,7 +196,9 @@ impl Stack {
         let mut events = Events::with_capacity(256);
         loop {
             let udp = (!self.udp.is_empty()).then_some(UDP_IDLE / 4);
-            let timeout = self.ip.poll_delay(Instant::now()).into_iter().chain(udp).min();
+            let waiting = self.has_room() && self.listeners.iter().any(|l| l.readable);
+            let again = waiting.then_some(ACCEPT_AGAIN);
+            let timeout = self.ip.poll_delay(Instant::now()).into_iter().chain(udp).chain(again).min();
             match self.poll.poll(&mut events, timeout) {
                 Err(e) if e.kind() != ErrorKind::Interrupted => return,
                 // The events are those of the last time.
@@ -157,7 +206,10 @@ impl Stack {
                 Ok(()) => {}
             }
             self.mark(&events);
-            let Some(frames) = self.link().take() else { return };
+            let (frames, down) = self.link().take();
+            if down {
+                self.listeners.clear();
+            }
             let now = Instant::now();
             for frame in &frames {
                 self.frame(frame, now);
@@ -166,6 +218,10 @@ impl Stack {
                 self.finish_lookup(&name, &addresses, now);
             }
             self.relay(now);
+            if down {
+                // The guest's last words were among the frames.
+                return self.tcp.values().for_each(Tcp::reset_if_cut_off);
+            }
         }
     }
 
@@ -184,6 +240,8 @@ impl Stack {
                 self.active.push(event.token());
             } else if let Some(c) = self.udp.values_mut().find(|c| c.token == event.token()) {
                 c.readable |= readable;
+            } else if let Some(l) = self.listeners.iter_mut().find(|l| l.token == event.token()) {
+                l.readable = true;
             }
         }
     }
@@ -194,6 +252,7 @@ impl Stack {
         self.flush();
         // What is relayed can lead to more events, and what is sent makes room.
         loop {
+            self.accept(now);
             self.handle_events(now);
             self.relay_udp(now);
             if !self.transmit(now) && self.active.is_empty() {
@@ -260,6 +319,7 @@ impl Stack {
 
     /// A frame from the guest. What is not understood is dropped.
     fn frame(&mut self, frame: &[u8], now: Instant) {
+        self.quiet = false;
         let Some((header, packet)) = frame.split_at_checked(ETHERNET) else { return };
         match header[12..] {
             [8, 6] => self.frames.extend(arp_reply(packet)),
@@ -298,20 +358,69 @@ impl Stack {
             Ok(stream) => {
                 self.tokens.insert(handle, token);
                 self.link().lock().connections.insert((from.port(), to));
-                let connection = Tcp {
-                    stream,
-                    handle,
-                    flow: (from.port(), to),
-                    connected: false,
-                    readable: false,
-                    writable: false,
-                    read_all: false,
-                    wrote_all: false,
-                };
-                self.tcp.insert(token, connection);
+                self.tcp.insert(token, Tcp::new(stream, handle, (from.port(), to), false));
             }
             Err(e) => drop(tcp.reject(refusal(&e))),
         }
+    }
+
+    fn has_room(&self) -> bool {
+        self.tcp.len() < MAX_TCP && self.tcp.values().filter(|c| c.incoming).count() < MAX_INCOMING
+    }
+
+    /// Takes connections to published ports. Those beyond the limits wait in the host's
+    /// system, which has a limit as well.
+    fn accept(&mut self, now: Instant) {
+        if self.quiet && self.listeners.iter().any(|l| l.readable) {
+            let since = *self.first_client.get_or_insert(now);
+            if now.saturating_duration_since(since) < QUIET {
+                return;
+            }
+        }
+        for i in 0..self.listeners.len() {
+            while self.listeners[i].readable && self.has_room() {
+                let Listener { socket, guest_port, readable, .. } = &mut self.listeners[i];
+                match socket.accept() {
+                    Ok((stream, client)) => {
+                        let port = *guest_port;
+                        self.connect_to_guest(stream, client, port, now);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => *readable = false,
+                    // The client has gone away.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) => {}
+                    // Such as too many files. `run` tries again later.
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// The client is connected already, and hears of a failure by a reset.
+    fn connect_to_guest(&mut self, mut stream: TcpStream, client: SocketAddr, port: u16, now: Instant) {
+        let token = self.token();
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        let registered = self.poll.registry().register(&mut stream, token, interest);
+        let _ = stream.set_nodelay(true);
+        let (from, to) = (seen_as(client), SocketAddr::V4(SocketAddrV4::new(GUEST, port)));
+        let any_port = SocketAddrV4::new(*from.ip(), 0);
+        // The same client can have come by two ports of the host.
+        let handle = (self.ip.connect(now, Some(from.into()), to))
+            .or_else(|_| self.ip.connect(now, Some(any_port.into()), to));
+        let Ok(handle) = handle else { return reset_on_drop(&stream) };
+        let Ok(tcp) = self.ip.tcp(now, handle) else { unreachable!("it was just made") };
+        let (Ok(()), Some(from)) = (registered, v4(tcp.local_addr())) else {
+            tcp.abort();
+            return reset_on_drop(&stream);
+        };
+        self.tokens.insert(handle, token);
+        self.link().lock().connections.insert((port, from));
+        self.tcp.insert(token, Tcp::new(stream, handle, (port, from), true));
     }
 
     /// Moves what can be moved, and ends the connection if it is over.
@@ -330,7 +439,10 @@ impl Stack {
         match result {
             Ok(_) => tcp.close(),
             Err(e) if tcp.state() == TcpState::Pending => drop(tcp.reject(refusal(&e))),
-            Err(_) => tcp.abort(),
+            Err(_) => {
+                tcp.abort();
+                c.reset_if_cut_off();
+            }
         }
     }
 
@@ -446,14 +558,36 @@ impl Stack {
 }
 
 impl Link {
-    /// The frames from the guest, or `None` if the machine has ended.
-    fn take(&self) -> Option<Vec<Vec<u8>>> {
+    /// The frames from the guest, and whether the machine has ended.
+    fn take(&self) -> (Vec<Vec<u8>>, bool) {
         let mut queues = self.lock();
-        (!queues.down).then(|| std::mem::take(&mut queues.to_host))
+        (std::mem::take(&mut queues.to_host), queues.down)
     }
 }
 
 impl Tcp {
+    fn new(stream: TcpStream, handle: TcpHandle, flow: Flow, incoming: bool) -> Self {
+        Self {
+            stream,
+            handle,
+            flow,
+            incoming,
+            connected: false,
+            readable: false,
+            writable: false,
+            read_all: false,
+            wrote_all: false,
+        }
+    }
+
+    /// Unless the guest has sent all it wanted to, the host's side must not take what it
+    /// got for everything.
+    fn reset_if_cut_off(&self) {
+        if !self.wrote_all {
+            reset_on_drop(&self.stream);
+        }
+    }
+
     /// Moves what can be moved. Returns whether the connection goes on, or why it
     /// broke.
     fn relay(&mut self, mut tcp: lightstack::Tcp) -> std::io::Result<bool> {
@@ -462,11 +596,17 @@ impl Tcp {
             if let Some(e) = tcp.error() {
                 return Err(e.into());
             }
-            if !self.is_connected()? {
-                return Ok(true);
+            if self.incoming {
+                if matches!(tcp.state(), TcpState::SynSent | TcpState::SynReceived) {
+                    return Ok(true);
+                }
+            } else {
+                if !self.is_connected()? {
+                    return Ok(true);
+                }
+                let _ = self.stream.set_nodelay(true);
+                tcp.confirm()?;
             }
-            let _ = self.stream.set_nodelay(true);
-            tcp.confirm()?;
             (self.connected, self.readable, self.writable) = (true, true, true);
         }
         while self.writable && !self.wrote_all {
@@ -649,7 +789,8 @@ mod tests {
 
     fn stack(network: &Network) -> Stack {
         let policy = Policy::new(network).unwrap().unwrap();
-        new_stack(policy, |link| Arc::new(Shared::new(None, Some(link)))).unwrap()
+        new_stack(policy, Published::listen(network).unwrap(), |link| Arc::new(Shared::new(None, Some(link))))
+            .unwrap()
     }
 
     /// What the guest gets for a frame.
@@ -767,6 +908,58 @@ mod tests {
         stack.relay(now);
         let sizes: Vec<_> = std::iter::from_fn(|| stack.link().receive()).map(|f| f.len()).collect();
         assert!(sizes.len() == 3 && sizes.iter().all(|n| *n <= ETHERNET + MTU), "{sizes:?}");
+    }
+
+    /// The answer that nothing listens on a port, for the frame with a SYN to it.
+    fn refuse(syn: &[u8]) -> Vec<u8> {
+        assert_eq!((syn[23], syn[47]), (6, 2), "a SYN");
+        let field = |at: usize| u16::from_be_bytes([syn[at], syn[at + 1]]);
+        let client = Ipv4Addr::from_bits(u32::from_be_bytes(syn[26..30].try_into().unwrap()));
+        let next = u32::from_be_bytes(syn[38..42].try_into().unwrap()).wrapping_add(1);
+        let mut frame = from_guest(SocketAddrV4::new(client, field(34)), field(36), &[0; 12]);
+        frame[23] = 6;
+        frame[38..42].fill(0);
+        frame[42..46].copy_from_slice(&next.to_be_bytes());
+        // RST and ACK.
+        frame[46..54].copy_from_slice(&[0x50, 0x14, 0, 0, 0, 0, 0, 0]);
+        fill_checksum(&mut frame);
+        frame
+    }
+
+    /// Clients beyond the limit wait until there is room.
+    #[test]
+    fn clients_take_turns() {
+        let mut stack = stack(&Network::new().publish(0, 80));
+        let address = stack.listeners[0].socket.local_addr().unwrap();
+        let mut clients: Vec<_> =
+            (0..MAX_INCOMING + 2).map(|_| std::net::TcpStream::connect(address).unwrap()).collect();
+        let mut events = Events::with_capacity(8);
+        let mut wait_for = |stack: &mut Stack, count| {
+            let mut syns = Vec::new();
+            while syns.len() < count {
+                stack.poll.poll(&mut events, Some(Duration::from_secs(10))).unwrap();
+                assert!(!events.is_empty(), "there were only {} connections", syns.len());
+                stack.mark(&events);
+                stack.relay(Instant::now());
+                syns.extend(std::iter::from_fn(|| stack.link().receive()));
+            }
+            assert_eq!((syns.len(), stack.tcp.len()), (count, count));
+            syns
+        };
+        // The guest is up.
+        assert!(answers(&mut stack, &arp(GUEST)).is_empty());
+        let first = wait_for(&mut stack, MAX_INCOMING);
+        // As each of them is refused, the next one comes.
+        let next =
+            [answers(&mut stack, &refuse(&first[0])), answers(&mut stack, &refuse(&first[1]))].concat();
+        assert_eq!((next.len(), stack.tcp.len()), (2, MAX_INCOMING));
+        for syn in first[2..].iter().chain(&next) {
+            assert!(answers(&mut stack, &refuse(syn)).is_empty());
+        }
+        assert!(stack.tcp.is_empty() && stack.link().connections().is_empty());
+        for client in &mut clients {
+            assert_eq!(client.read(&mut [0]).unwrap_err().kind(), ErrorKind::ConnectionReset);
+        }
     }
 
     /// The guest can send anything.

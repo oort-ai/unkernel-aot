@@ -274,6 +274,17 @@ and is the same on all three systems.
   destination. The guest's SYN is answered once the host has connected, so that
   the guest sees a refused connection as one. Each side has 128 KiB of buffer; if
   that is full, the sender waits.
+- **Published ports** are the other way round: the host listens, and the stack connects
+  to the guest. The client is connected before we know of it, so if nothing listens in
+  the guest, it gets a reset, as with Docker's proxy. The guest sees the client's own
+  address, unless its answer to that would not come back to us: then it is the
+  gateway's.
+- **Clients that come while the guest boots** wait until it says that its network is up,
+  by an ARP packet, or for a second. It drops what it gets before, and would hear of
+  them again after a second.
+- **A connection that breaks is reset** on the other side as well, also when the machine
+  is stopped, so that nobody takes half an answer for a whole one. What the guest sends
+  just before it powers off is still delivered.
 - **UDP** gets a host socket for each pair of guest port and destination, until it
   has been idle for a minute. Large datagrams are taken apart and put together.
 - **Pings** are answered by the gateway and the DNS server. Others get no answer,
@@ -281,10 +292,11 @@ and is the same on all three systems.
 - **DNS** goes to the host's own resolver (`getaddrinfo`), with its configuration.
   It answers queries for IPv4 addresses; to others, it says that there is no such
   record.
-- A machine has at most 128 TCP connections, 32 UDP sockets and 16 lookups at a
-  time, because they are file descriptors and memory of the host's process.
+- A machine has at most 128 TCP connections, of which 96 can be to published ports, 32
+  UDP sockets and 16 lookups at a time, because they are file descriptors and memory of
+  the host's process.
 
-What is allowed is decided in
+What the guest may connect to is decided in
 [`policy.rs`](../crates/unkernel-aot/src/net/policy.rs), when the guest connects:
 
 - **By address, not by what is said.** Allowing a name allows the addresses that we

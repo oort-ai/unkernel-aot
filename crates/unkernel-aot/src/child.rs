@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -40,6 +41,13 @@ impl Child {
             Some(exit) => self.finish(exit).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Where the host listens for a port of the guest that was
+    /// [published](crate::Network::publish). If there are several addresses, this is the
+    /// first.
+    pub fn published(&self, guest_port: u16) -> Option<SocketAddr> {
+        self.machine.published(guest_port)
     }
 
     /// Saves the machine as it is now, with the program, and lets it go on.

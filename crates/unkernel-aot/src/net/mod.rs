@@ -3,6 +3,7 @@
 //! privileges, and works the same on all systems.
 
 mod dns;
+mod incoming;
 mod policy;
 mod stack;
 
@@ -10,6 +11,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub use incoming::Published;
 pub use policy::{Network, Policy};
 pub use stack::start;
 
@@ -31,7 +33,7 @@ fn is_own_net(address: Ipv4Addr) -> bool {
     address & NETMASK == GATEWAY & NETMASK
 }
 
-/// The guest's port, and where it wants to go.
+/// The guest's port, and the other end, as the guest sees it.
 pub type Flow = (u16, SocketAddrV4);
 
 /// Frames that may wait, in each direction.

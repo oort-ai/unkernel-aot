@@ -47,7 +47,8 @@
 //! Nothing it was not given. It has its own memory, clocks, random numbers, a
 //! console, and the [`BlockDevice`]s you attach. It has no access to host files,
 //! except for directories that you [share](Command::share), and no network device,
-//! unless you allow destinations with [`Network`].
+//! unless you allow destinations, or [publish](Network::publish) a port, with
+//! [`Network`].
 //!
 //! # Licence
 //!
@@ -85,7 +86,8 @@ pub use unkernel_oci;
 pub enum Error {
     /// The configuration cannot work.
     Config(String),
-    /// The host refused a resource (a thread), or a file could not be read.
+    /// The host refused a resource (a thread, or a port that is taken), or a file could
+    /// not be read.
     Io(std::io::Error),
     /// An image could not be pulled, converted or opened.
     Image(unkernel_oci::Error),

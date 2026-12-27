@@ -206,7 +206,8 @@ impl Command {
         self
     }
 
-    /// What the program can connect to (default: nothing).
+    /// What the program can connect to, and which of its ports the host can (default:
+    /// nothing).
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self

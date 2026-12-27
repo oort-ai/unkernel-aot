@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use unkernel_kernel::{Kernel, PAGE_SIZE};
 
 use crate::host::{ConsoleSink, HostState, Shared};
-use crate::net::{self, Policy};
+use crate::net::{self, Policy, Published};
 use crate::snapshot::{Disk, Snapshot};
 use crate::{BlockDevice, Error, Network, fiber};
 
@@ -93,8 +94,8 @@ impl MachineBuilder {
     }
 
     /// Attaches a network device, `eth0`, with which the guest can reach what
-    /// `network` allows. If that is nothing, there is no device. The guest can get
-    /// its address by DHCP, as the bundled initramfs does.
+    /// `network` allows, and be reached where that says so. If that is nothing, there is
+    /// no device. The guest can get its address by DHCP, as the bundled initramfs does.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
@@ -147,10 +148,17 @@ impl MachineBuilder {
         }
 
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
-        let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref()).unwrap_or_default();
-        let shared = match Policy::new(&self.network)? {
-            Some(policy) => net::start(policy, old, |link| Arc::new(Shared::new(deadline, Some(link))))?,
-            None => Arc::new(Shared::new(deadline, None)),
+        let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref());
+        let mut published = Vec::new();
+        let (shared, network) = match Policy::new(&self.network)? {
+            Some(policy) => {
+                let ports = Published::listen(&self.network)?;
+                published.extend(ports.iter().map(|p| (p.guest_port, p.address)));
+                let shared = |link| Arc::new(Shared::new(deadline, Some(link)));
+                let (shared, thread) = net::start(policy, ports, old, shared)?;
+                (shared, Some(thread))
+            }
+            None => (Arc::new(Shared::new(deadline, None)), None),
         };
         // From here on, also if the thread cannot be started, or panics.
         let down = ShutDown(shared.clone());
@@ -185,7 +193,16 @@ impl MachineBuilder {
             // The receiver is gone if the machine was dropped.
             let _ = tx.send(fiber::run(kernel, &current, first));
         })?;
-        Ok((Machine { shared, exit, ended: None, thread: Some(thread), servers: Vec::new() }, extra))
+        let machine = Machine {
+            shared,
+            exit,
+            ended: None,
+            thread: Some(thread),
+            network,
+            published,
+            servers: Vec::new(),
+        };
+        Ok((machine, extra))
     }
 }
 
@@ -233,6 +250,9 @@ pub struct Machine {
     exit: mpsc::Receiver<Exit>,
     ended: Option<Exit>,
     thread: Option<JoinHandle<()>>,
+    network: Option<JoinHandle<()>>,
+    /// Ports of the guest, and where the host listens for them.
+    published: Vec<(u16, SocketAddr)>,
     /// Threads that serve the machine, and end after it.
     pub(crate) servers: Vec<JoinHandle<()>>,
 }
@@ -303,6 +323,12 @@ impl Machine {
         Ok(snapshot)
     }
 
+    /// Where the host listens for a port of the guest that was
+    /// [published](Network::publish). If there are several addresses, this is the first.
+    pub fn published(&self, guest_port: u16) -> Option<SocketAddr> {
+        self.published.iter().find(|(port, _)| *port == guest_port).map(|(_, address)| *address)
+    }
+
     /// Types on the console.
     pub fn write(&self, bytes: impl AsRef<[u8]>) {
         self.shared.send(bytes.as_ref());
@@ -340,7 +366,8 @@ impl Machine {
     }
 
     fn join(&mut self) {
-        for thread in self.thread.take().into_iter().chain(self.servers.drain(..)) {
+        let threads = self.thread.take().into_iter().chain(self.network.take());
+        for thread in threads.chain(self.servers.drain(..)) {
             let _ = thread.join();
         }
     }

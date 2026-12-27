@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use super::{GATEWAY, HOST_NAME, is_own_net};
 use crate::Error;
 
-/// What a guest may connect to, over TCP and UDP.
+/// What a guest may connect to, over TCP and UDP, and which of its ports can be
+/// reached from outside.
 ///
 /// By default a guest has no network at all. Name what it needs:
 ///
@@ -17,12 +18,14 @@ use crate::Error;
 /// or give it everything, with [`all`](Self::all).
 ///
 /// The host makes the guest's connections, with its own addresses, so they are
-/// subject to the host's routes and firewall. The guest has only IPv4, and nobody
-/// can connect to it.
+/// subject to the host's routes and firewall. The guest has only IPv4. Nobody can
+/// connect to it, except to ports that you [`publish`](Self::publish).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Network {
     all: bool,
     rules: Vec<String>,
+    /// Where the host listens, and the port of the guest.
+    pub(super) published: Vec<(SocketAddr, u16)>,
 }
 
 impl Network {
@@ -38,7 +41,7 @@ impl Network {
     /// - services on the host's own loopback interface;
     /// - link-local addresses (169.254.0.0/16), where clouds hand out credentials.
     pub fn all() -> Self {
-        Self { all: true, rules: Vec::new() }
+        Self { all: true, ..Self::default() }
     }
 
     /// Allows one destination, on all ports or, with `:PORT` at the end, on one:
@@ -56,6 +59,41 @@ impl Network {
     /// If this cannot be parsed, starting the machine fails.
     pub fn allow(mut self, destination: impl Into<String>) -> Self {
         self.rules.push(destination.into());
+        self
+    }
+
+    /// Lets programs on this host connect to a TCP port of the guest, at `host` on
+    /// 127.0.0.1. This does not allow the guest to connect to anything.
+    ///
+    /// With 0 for `host`, the system chooses a free port, which
+    /// [`Child::published`](crate::Child::published) tells:
+    ///
+    /// ```no_run
+    /// # use unkernel_aot::{Image, Network};
+    /// let nginx = Image::open("nginx.img")?;
+    /// let server = nginx.command()?.network(Network::new().publish(0, 80)).spawn()?;
+    /// println!("http://{}", server.published(80).unwrap());
+    /// # Ok::<(), unkernel_aot::Error>(())
+    /// ```
+    ///
+    /// The host listens from the start to the end of the machine. While nothing listens
+    /// in the guest, connections are reset, so a client has to wait until the server is
+    /// ready, or to try again. The server has to listen on all addresses of the guest,
+    /// not on its 127.0.0.1.
+    ///
+    /// If the host's port is taken, starting the machine fails.
+    pub fn publish(self, host: u16, guest: u16) -> Self {
+        self.publish_on((Ipv4Addr::LOCALHOST, host), guest)
+    }
+
+    /// Like [`publish`](Self::publish), on another address of the host. **Who can reach
+    /// that address can connect to the guest.** `([0, 0, 0, 0], 8080)` is port 8080 on
+    /// all networks that the host has.
+    ///
+    /// The guest sees the client's address, or 10.0.2.2 if the client is on this host or
+    /// has only IPv6.
+    pub fn publish_on(mut self, host: impl Into<SocketAddr>, guest: u16) -> Self {
+        self.published.push((host.into(), guest));
         self
     }
 }
@@ -166,14 +204,14 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// `None` if nothing is allowed.
+    /// `None` if nothing is allowed, and no port is published.
     pub fn new(network: &Network) -> Result<Option<Self>, Error> {
         let rules = network.rules.iter().map(|text| {
             Rule::parse(text)
                 .map_err(|why| Error::Config(format!("bad destination for the network, {text:?}: {why}")))
         });
         let rules = rules.collect::<Result<Vec<_>, _>>()?;
-        let some = network.all || !rules.is_empty();
+        let some = network.all || !rules.is_empty() || !network.published.is_empty();
         Ok(some.then(|| Self { all: network.all, rules, resolved: BTreeMap::new() }))
     }
 

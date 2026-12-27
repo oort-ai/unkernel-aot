@@ -46,8 +46,11 @@ mount -t devpts -o nosuid,noexec,mode=620,ptmxmode=666 devpts dev/pts
 mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs dev/shm
 ip link set lo up
 [ "$network" ] && {
-	ip link set eth0 mtu 15000 up
+	# Says that it is up as soon as it is, with its address. Clients of published ports
+	# wait for that.
+	echo 1 > /proc/sys/net/ipv4/conf/eth0/arp_notify
 	ip addr add 10.0.2.15/24 dev eth0
+	ip link set eth0 mtu 15000 up
 	ip route add default via 10.0.2.2
 }
 

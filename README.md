@@ -64,6 +64,10 @@ cargo run --release --example oci -- --net all alpine:3.22 wget -qO- https://exa
 cargo run --release --example oci -- -v .:/src alpine:3.22 ls -l /src
 ```
 
+```bash
+cargo run --release --example oci -- -p 8080:80 nginx:alpine
+```
+
 The first build takes minutes and about 6 GB of memory, nearly all of it for one
 crate, `unkernel-kernel`. Later builds reuse it.
 
@@ -99,8 +103,22 @@ command.network(Network::all())
 command.network(Network::new().allow("host.internal:8080"))
 ```
 
-It needs no privileges. It carries TCP and UDP over IPv4, and connections that the
-guest makes, not ones to the guest.
+Others can connect to the TCP ports that you publish, as with `docker run -p`:
+
+```rust
+// Port 8080 of this host's 127.0.0.1 leads to port 80 of the guest.
+command.network(Network::new().publish(8080, 80))
+// A free port, which `child.published(80)` tells.
+command.network(Network::new().publish(0, 80))
+// For everybody who can reach this host.
+command.network(Network::new().publish_on(([0, 0, 0, 0], 8080), 80))
+```
+
+The host listens from the start of the machine. Until the server in the guest does, too,
+connections are reset, so wait for it or try again. Publishing a port does not allow the
+guest to connect to anything.
+
+The network needs no privileges. It carries TCP and UDP over IPv4.
 
 `Command::share` gives the guest a directory of the host, at a path of its own:
 
@@ -195,7 +213,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
-- **Networking** beyond that: IPv6, connections to the guest, `ping`.
+- **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
 - **Supplementary groups** of the user that an image names, the credentials in
   Docker's configuration, and cleaning up the image cache.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a

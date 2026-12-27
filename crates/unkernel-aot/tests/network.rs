@@ -3,12 +3,12 @@
 mod common;
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::MaybeJit;
-use unkernel_aot::{Command, Error, Machine, Network, Output};
+use unkernel_aot::{Child, Command, Error, Machine, Network, Output};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -161,23 +161,144 @@ fn bad_configuration() {
     assert!(matches!(&error, Error::Config(why) if why.contains("http://example.com")), "{error}");
 }
 
+fn publish() -> Network {
+    Network::new().publish(0, 80)
+}
+
+/// Sends something to a published port and reads the answer to its end.
+fn try_ask(address: SocketAddr, question: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(LIMIT))?;
+    stream.write_all(question)?;
+    // Fails if there was a reset already. Reading tells that better.
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer)?;
+    Ok(answer)
+}
+
+/// Until something listens in the guest.
+fn ask(child: &Child, question: &[u8]) -> Vec<u8> {
+    let address = child.published(80).unwrap();
+    let start = Instant::now();
+    loop {
+        match try_ask(address, question) {
+            Ok(answer) => return answer,
+            Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn published_port() {
+    let child = sh("nc -lk -p 80 -e cat & nc -l -p 81 & wait", publish()).spawn().unwrap();
+    let address = child.published(80).unwrap();
+    assert!(address.ip().is_loopback() && child.published(81).is_none());
+    assert_eq!(ask(&child, b"hello"), b"hello");
+
+    // Much, both ways, and several at a time.
+    let data: Vec<u8> = (0..4 << 20).map(|i| (i / 1000 % 251) as u8).collect();
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut stream = TcpStream::connect(address).unwrap();
+                let mut sender = stream.try_clone().unwrap();
+                let sending = s.spawn(|| {
+                    sender.write_all(&data).unwrap();
+                    sender.shutdown(Shutdown::Write).unwrap();
+                    drop(sender);
+                });
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).unwrap();
+                sending.join().unwrap();
+                assert!(answer == data, "{} bytes", answer.len());
+            });
+        }
+    });
+
+    // The port is somebody else's, until the machine has ended.
+    let taken = sh("true", Network::new().publish(address.port(), 80)).spawn().err().unwrap();
+    assert!(taken.to_string().contains(&address.to_string()), "{taken}");
+    drop(child);
+    let next = Network::new().publish(address.port(), 80);
+    assert_eq!(sh("true", next).output().unwrap().code, 0);
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
+fn published_port_of_nobody() {
+    let child = sh("echo ready; read x", publish()).stdin_piped().spawn();
+    let mut child = child.unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+    // It is told, and does not have to wait.
+    let start = Instant::now();
+    let error = try_ask(child.published(80).unwrap(), b"").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Publishing a port allows nothing else.
+#[test]
+fn published_port_is_all() {
+    let other = serve(|_| panic!("a connection"));
+    let script = format!("nc 10.0.2.2 {other}; echo $?; nslookup example.com. > /dev/null; echo $?");
+    let out = sh(&script, publish()).output().unwrap();
+    assert_eq!(out.stdout, b"1\n1\n");
+}
+
+/// What the guest sends just before it powers off gets through.
+#[test]
+fn answers_and_exits() {
+    for _ in 0..5 {
+        let child = sh("nc -l -p 80 -e head -c 100000 /dev/zero", publish()).spawn().unwrap();
+        assert_eq!(ask(&child, b"").len(), 100_000);
+        assert_eq!(child.wait_with_output().unwrap().code, 0);
+    }
+}
+
+/// A client can tell an answer that was cut off from a whole one.
+#[test]
+fn killed_while_it_answers() {
+    let child = sh("nc -lk -p 80 -e cat /dev/zero", publish()).spawn().unwrap();
+    let start = Instant::now();
+    let mut stream = loop {
+        let mut stream = TcpStream::connect(child.published(80).unwrap()).unwrap();
+        match stream.read_exact(&mut [0; 1000]) {
+            Ok(()) => break stream,
+            Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(child);
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let error = std::io::copy(&mut stream, &mut std::io::sink()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+}
+
 /// The bundled initramfs on its own, which uses DHCP.
 #[test]
 fn stock_machine() {
     let port = serve(|mut s| s.write_all(b"it works").unwrap());
     let (tx, console) = mpsc::channel();
     let machine = Machine::builder()
-        .network(host(port))
+        .network(host(port).publish(0, 80))
         .timeout(LIMIT)
         .console(move |bytes| drop(tx.send(bytes.to_vec())))
         .spawn()
         .unwrap();
-    machine.write(format!("/usr/lib/kw/net wait; nc host.internal {port}\n"));
+    machine.write(format!("/usr/lib/kw/net wait; nc host.internal {port} < /dev/null\n"));
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("it works") {
         match console.recv_timeout(LIMIT) {
             Ok(bytes) => seen.extend(bytes),
             Err(_) => panic!("{}", String::from_utf8_lossy(&seen)),
         }
+    }
+    machine.write("nc -lk -p 80 -e echo hello\n");
+    let start = Instant::now();
+    while try_ask(machine.published(80).unwrap(), b"").ok().as_deref() != Some(b"hello\n") {
+        assert!(start.elapsed() < LIMIT);
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
