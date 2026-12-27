@@ -150,11 +150,26 @@ fn run_in(context: &mut Context, code: &Code, args: [i64; 4]) -> Outcome {
 }
 
 fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
+    interpret_for(module, memory, args, None).unwrap()
+}
+
+/// Only for as long as there is `fuel`, and only if wasmi knows all of the module.
+fn interpret_for(
+    module: &[u8],
+    memory: &mut [u8],
+    args: [i64; 4],
+    fuel: Option<u64>,
+) -> Result<Outcome, wasmi::Error> {
     type Calls = Vec<(u32, [i64; 4])>;
-    let engine = wasmi::Engine::default();
+    let mut config = wasmi::Config::default();
+    config.consume_fuel(fuel.is_some());
+    let engine = wasmi::Engine::new(&config);
     let linked = linked(module);
-    let module = wasmi::Module::new(&engine, module).unwrap();
+    let module = wasmi::Module::new(&engine, module)?;
     let mut store = wasmi::Store::new(&engine, Calls::new());
+    if let Some(fuel) = fuel {
+        store.set_fuel(fuel)?;
+    }
     let pages = (memory.len() / PAGE) as u32;
     let wasm_memory = wasmi::Memory::new(&mut store, wasmi::MemoryType::new(pages, Some(pages))).unwrap();
     wasm_memory.data_mut(&mut store).copy_from_slice(memory);
@@ -178,7 +193,13 @@ fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
     }
     let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
     let f = instance.get_typed_func::<(i64, i64, i64, i64), i64>(&store, "f").unwrap();
-    let result = f.call(&mut store, args.into()).map_err(|e| match e.as_trap_code() {
+    let result = f.call(&mut store, args.into());
+    if let Err(e) = &result
+        && e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel)
+    {
+        return Err(result.unwrap_err());
+    }
+    let result = result.map_err(|e| match e.as_trap_code() {
         Some(wasmi::TrapCode::UnreachableCodeReached) => Trap::Unreachable as u32,
         Some(wasmi::TrapCode::MemoryOutOfBounds) => Trap::OutOfBounds as u32,
         Some(wasmi::TrapCode::IntegerDivisionByZero) => Trap::DivideByZero as u32,
@@ -190,7 +211,7 @@ fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
         other => panic!("{other:?}"),
     });
     memory.copy_from_slice(wasm_memory.data(&store));
-    Outcome { result, calls: store.into_data() }
+    Ok(Outcome { result, calls: store.into_data() })
 }
 
 fn module(body: &str) -> Vec<u8> {
@@ -986,21 +1007,26 @@ impl Random {
     }
 }
 
+/// The `i`th random function.
+fn random_body(random: &mut Random, i: i64) -> String {
+    // Every fourth assigns to the bases, too.
+    let assignable = if i % 4 == 0 { 0 } else { 4 };
+    let (locals, uses) = if i % 2 == 0 { crowd(9) } else { Default::default() };
+    format!(
+        "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local{locals})
+         (local $v0 v128) (local $v1 v128) (local $v2 v128) (local.set $n (i32.const 40))
+         {uses} {} {}",
+        random.statements(3, assignable),
+        random.int(3)
+    )
+}
+
 #[test]
 fn random_programs() {
     let mut random = Random(1);
     let mut results = [0; 2];
     for i in 0..1500 {
-        // Every fourth assigns to the bases, too.
-        let assignable = if i % 4 == 0 { 0 } else { 4 };
-        let (locals, uses) = if i % 2 == 0 { crowd(9) } else { Default::default() };
-        let body = format!(
-            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local{locals})
-             (local $v0 v128) (local $v1 v128) (local $v2 v128) (local.set $n (i32.const 40))
-             {uses} {} {}",
-            random.statements(3, assignable),
-            random.int(3)
-        );
+        let body = random_body(&mut random, i);
         let base = |random: &mut Random| random.below(PAGE as u64 - 5000) as i64;
         let args = [base(&mut random), base(&mut random), INTS[random.below(14) as usize], i];
         let outcome = check(&body, args);
@@ -1008,6 +1034,82 @@ fn random_programs() {
     }
     // Both happen, or this does not test much.
     assert!(results[0] > 50 && results[1] > 500, "{results:?}");
+}
+
+/// What a hostile guest could send is not what a compiler of WebAssembly makes. This starts
+/// with that, and changes some bytes. Most of the results are not valid any more, which has to
+/// be an error and nothing else. The others compute nonsense, with what is in their memory,
+/// and nothing around it.
+#[test]
+fn broken_modules() {
+    const AROUND: usize = 4096;
+    const NOTHING: [u8; AROUND] = [0x5a; AROUND];
+    let mut random = Random(3);
+    let (mut refused, mut ran, mut left, mut other) = (0, 0, 0, 0);
+    let before: Vec<u8> = (0..PAGE as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let mut all = vec![0x5a; AROUND + PAGE + AROUND];
+    let mut expected_memory = before.clone();
+    for i in 0..200 {
+        let good = module(&random_body(&mut random, i));
+        for _ in 0..25 {
+            let mut bad = good.clone();
+            for _ in 0..1 + random.below(3) {
+                // What comes before the body has 70 bytes, which are all needed.
+                let start = if random.below(20) == 0 { 0 } else { 70 };
+                let at = start + random.below((bad.len() - start) as u64) as usize;
+                match random.below(12) {
+                    0 => bad[at] = random.below(256) as u8,
+                    1 => bad[at] ^= 1 << random.below(8),
+                    // Another opcode of the same kind, or an index or offset nearby.
+                    2..=9 => bad[at] = bad[at].wrapping_add(random.below(9) as u8).wrapping_sub(4),
+                    10 => drop(bad.remove(at)),
+                    _ => bad.insert(at, random.below(256) as u8),
+                }
+            }
+            let codes = match compile_twice(&bad, &mut all[AROUND..][..PAGE]) {
+                Ok(codes) => codes,
+                Err(Error::Module(_) | Error::Unsupported(_)) => {
+                    refused += 1;
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            for turn in 0..4 {
+                // For most accesses, at the end of the memory: offsets are below 600.
+                let base = |random: &mut Random| match (turn, random.below(4)) {
+                    (0, _) => random.below(PAGE as u64) as i64,
+                    (_, 0) => INTS[random.below(14) as usize],
+                    _ => PAGE as i64 - random.below(620) as i64,
+                };
+                let args = [base(&mut random), base(&mut random), INTS[random.below(14) as usize], i];
+                expected_memory.copy_from_slice(&before);
+                // It could have an endless loop now, or be one of the few that wasmi does not know.
+                let Ok(expected) = interpret_for(&bad, &mut expected_memory, args, Some(20_000)) else {
+                    break;
+                };
+                for code in &codes {
+                    all[AROUND..][..PAGE].copy_from_slice(&before);
+                    let outcome = run(&code.code, args);
+                    ran += 1;
+                    let memory = &all[AROUND..][..PAGE];
+                    // It may leave it to kwemu, before it does anything. Which of all NaNs it
+                    // makes is not defined, so that a few can have other results.
+                    let leaves = Outcome { result: Ok(args[3] << 8), calls: Vec::new() };
+                    if outcome == leaves && memory == before {
+                        left += 1;
+                    } else if outcome != expected || memory != expected_memory {
+                        other += 1;
+                    }
+                    assert!(outcome.calls.iter().all(|(index, _)| *index < FUNCTIONS));
+                    let around = all[..AROUND] == NOTHING && all[AROUND + PAGE..] == NOTHING;
+                    assert!(around, "{args:?} {bad:02x?}");
+                }
+            }
+        }
+    }
+    // All of that happens, or this does not test much.
+    let results = (refused, ran, left, other);
+    assert!(refused > 2000 && ran > 2000 && left < ran * 3 / 4 && other < ran / 100, "{results:?}");
 }
 
 /// What a hostile guest could send to use up the host's time or memory.

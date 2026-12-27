@@ -51,6 +51,9 @@ pub struct Env {
     pub links: Links,
 }
 
+/// The largest module that a [`Compiler`] is asked for. kwemu's have up to 32 KiB.
+pub const MAX_MODULE: usize = 64 << 10;
+
 pub trait Compiler {
     /// Takes a module that kwemu emitted. It comes from the guest's memory: do not
     /// trust it. `None` refuses it, and kwemu then goes on without, for a while.
@@ -254,6 +257,9 @@ impl Host {
             }
             let compiler = self.jit.compiler.as_mut()?.as_mut()?;
             let (at, len) = (usize::try_from(module).ok()?, usize::try_from(len).ok()?);
+            if len > MAX_MODULE {
+                return None;
+            }
             let module = self.memory.read_vec(at, len).ok()?;
             Some((slot_index(slot)?, compiler.compile(&module)?))
         };

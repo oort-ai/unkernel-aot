@@ -30,10 +30,11 @@ const SHUT_RECEIVE: u32 = 1;
 const SHUT_SEND: u32 = 2;
 
 /// What one stream holds in each direction. The guest is told, and waits.
-const BUFFER: u32 = 256 << 10;
+pub const BUFFER: u32 = 256 << 10;
 
-/// Packets that may wait for the guest before it has to stop sending. Data has
-/// its own limit, so these are answers to a guest that does not listen to them.
+/// Packets that may wait for the guest before it has to stop sending, and before it gets no
+/// more data. The guest decides how large they are, and how many it has room for: without
+/// this limit, each byte for it could become a packet at once.
 const MAX_QUEUED: usize = 1024;
 
 #[derive(Default)]
@@ -50,6 +51,8 @@ pub struct State {
     max_payload: u32,
     /// The guest was told to wait, and wants an interrupt when it can go on.
     throttled: bool,
+    /// There may be data for which there was no room in `to_guest`.
+    waiting: bool,
     /// The machine has ended.
     down: bool,
 }
@@ -164,13 +167,19 @@ impl Vsock {
         self.lock().to_guest.front().map_or(0, Vec::len)
     }
 
-    /// The next packet for the guest. Sets `raise` if the guest can send again.
+    /// The next packet for the guest. Sets `raise` if the guest can send again, or if there
+    /// are new packets.
     pub fn receive(&self, raise: &mut bool) -> Option<Vec<u8>> {
         let mut state = self.lock();
         let packet = state.to_guest.pop_front();
         if state.throttled && state.to_guest.len() < MAX_QUEUED / 2 {
             state.throttled = false;
             *raise = true;
+        }
+        if state.waiting && state.to_guest.len() < MAX_QUEUED / 2 {
+            *raise |= state.advance_all();
+            // That made room for those who write.
+            self.changed.notify_all();
         }
         packet
     }
@@ -199,6 +208,17 @@ impl Vsock {
 }
 
 impl State {
+    /// Sends what there was no room for. Returns whether there was any.
+    fn advance_all(&mut self) -> bool {
+        let Self { ports, to_guest, max_payload, waiting, .. } = self;
+        let before = to_guest.len();
+        *waiting = false;
+        for ((number, _), port) in ports {
+            *waiting |= port.advance(*number, *max_payload, to_guest);
+        }
+        to_guest.len() > before
+    }
+
     /// Whether there is any port.
     pub fn is_used(&self) -> bool {
         !self.ports.is_empty()
@@ -240,14 +260,15 @@ impl State {
         let ports = (0..r.count(1 << 16)?)
             .map(|_| Ok(((r.u32()?, r.u32()?), Port::decode(r)?)))
             .collect::<Result<_, Error>>()?;
-        Ok(Self { ports, to_guest, max_payload, throttled, down: false })
+        // It is not saved, but does no harm if it is wrong.
+        Ok(Self { ports, to_guest, max_payload, throttled, waiting: true, down: false })
     }
 
     fn handle(&mut self, h: &Header, data: &[u8]) {
         if h.dst.0 != HOST_CID || h.len as usize != data.len() {
             return;
         }
-        let Self { ports, to_guest, .. } = self;
+        let Self { ports, to_guest, waiting, .. } = self;
         let slots = (h.dst.1, 0)..=(h.dst.1, u32::MAX);
         let find = |peer| ports.range(slots.clone()).find(|(_, p)| !p.closed && p.peer == peer);
         let abandoned = || ports.range(slots.clone()).find(|(_, p)| p.is_open() && !p.confirmed);
@@ -297,7 +318,7 @@ impl State {
             OP_CREDIT_UPDATE => {}
             _ => port.reset(number, to_guest),
         }
-        port.advance(number, self.max_payload, to_guest);
+        *waiting |= port.advance(number, self.max_payload, to_guest);
     }
 }
 
@@ -397,12 +418,15 @@ impl Port {
         self.closed = true;
     }
 
-    /// Sends what can be sent now.
-    fn advance(&mut self, number: u32, max_payload: u32, out: &mut VecDeque<Vec<u8>>) {
+    /// Sends what can be sent now. Returns whether there is more, for which `out` has no room.
+    fn advance(&mut self, number: u32, max_payload: u32, out: &mut VecDeque<Vec<u8>>) -> bool {
         if !self.is_open() {
-            return;
+            return false;
         }
         while !self.to_send.is_empty() && !self.broken {
+            if out.len() >= MAX_QUEUED {
+                return true;
+            }
             let credit = self.peer_buffer.saturating_sub(self.sent.wrapping_sub(self.peer_taken));
             let n = credit.min(max_payload).min(self.to_send.len() as u32);
             if n == 0 {
@@ -429,6 +453,7 @@ impl Port {
             self.shut |= shut;
             self.packet(number, OP_SHUTDOWN, self.shut, &[], out);
         }
+        false
     }
 }
 
@@ -482,11 +507,11 @@ impl Stream {
 
     /// Changes the port, and lets the guest know of what follows from that.
     fn with<T>(&self, state: &mut State, f: impl FnOnce(&mut Port, &mut VecDeque<Vec<u8>>) -> T) -> T {
-        let State { ports, to_guest, max_payload, .. } = state;
+        let State { ports, to_guest, max_payload, waiting, .. } = state;
         let port = ports.get_mut(&self.port).expect("ports are not removed");
         let before = to_guest.len();
         let result = f(port, to_guest);
-        port.advance(self.port.0, *max_payload, to_guest);
+        *waiting |= port.advance(self.port.0, *max_payload, to_guest);
         if to_guest.len() > before {
             // Takes another lock, which nobody holds while waiting for ours.
             self.shared.raise(IRQ_VSOCK);
@@ -758,6 +783,70 @@ mod tests {
         while !raise {
             shared.vsock.receive(&mut raise).unwrap();
         }
+    }
+
+    /// The guest can say that it takes packets of any size, and as many as there are.
+    #[test]
+    fn limits_what_waits_for_the_guest() {
+        let shared = started();
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        Stream::writer(&shared, 1, Some(data.clone()));
+        shared.vsock.lock().max_payload = 1;
+        let mut got = Vec::new();
+        for turn in 0u32.. {
+            // One that starts over does not get more than others.
+            if turn < 5 {
+                got.clear();
+                let mut request = packet(OP_REQUEST, 0, 0, (u32::MAX, 0));
+                request[16] = turn as u8;
+                // The guest does not have to look at the packets for the last one.
+                shared.vsock.lock().to_guest.clear();
+                assert!(shared.vsock.send(&request, &[], &mut false));
+            }
+            assert!(shared.vsock.lock().to_guest.len() <= MAX_QUEUED + 1);
+            let mut raise = false;
+            let Some(packet) = shared.vsock.receive(&mut raise) else { break };
+            let header = Header::parse(packet[..HEADER].try_into().unwrap());
+            if header.op == OP_RW {
+                got.extend_from_slice(&packet[HEADER..]);
+            } else if header.op == OP_SHUTDOWN {
+                assert_eq!(shared.vsock.next_len(), 0);
+                break;
+            }
+        }
+        assert!(got == data, "{}", got.len());
+    }
+
+    /// The guest only takes packets, and says nothing. That makes room as well.
+    #[test]
+    fn writers_go_on_when_the_guest_receives() {
+        let shared = started();
+        let stream = Stream::writer(&shared, 1, None);
+        shared.vsock.lock().max_payload = 16;
+        assert!(shared.vsock.send(&packet(OP_REQUEST, 0, 0, (u32::MAX, 0)), &[], &mut false));
+        const ALL: usize = 2 * BUFFER as usize;
+        let mut got = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut left = ALL;
+                while left > 0 {
+                    left -= stream.write(&vec![7; left]).unwrap();
+                }
+            });
+            let started = std::time::Instant::now();
+            while got < ALL {
+                match shared.vsock.receive(&mut false) {
+                    Some(packet) => got += packet.len() - HEADER,
+                    None => std::thread::yield_now(),
+                }
+                if started.elapsed().as_secs() > 20 {
+                    // Lets the other thread end.
+                    shared.vsock.shut_down();
+                    break;
+                }
+            }
+        });
+        assert_eq!(got, ALL);
     }
 
     #[test]

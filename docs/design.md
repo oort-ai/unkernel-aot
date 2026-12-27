@@ -117,7 +117,8 @@ which knows nothing of the kernel, and uses `wasmparser` for validation only.
   left, kwemu goes on interpreting.
 - **The modules are not trusted.** They come out of the guest's memory. Each one is
   validated. The time and memory to compile one grow with its size, which is at most
-  64 KiB, and a frame has at most 64 KiB.
+  64 KiB, and a frame has at most 64 KiB. Tests change random bytes of modules, and see that
+  what is still valid stays within the memory, right up to its end.
 - **Bounds checks stay.** Most accesses are at a bounded distance from two arguments,
   the addresses of the guest's registers and of kwemu's state. These are checked
   once, at the start. If an argument is too close to the end of the memory, the code
@@ -238,7 +239,8 @@ is not there: the host uses its code instead. The kernel itself is the same.
   and where it calls the interpreter: other registers for the arguments, a fifth one on the
   stack, and more registers that belong to the caller.
 - **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
-  bounds check after kwemu's own lookup of the address.
+  bounds check after kwemu's own lookup of the address. A test fills kwemu's tables with
+  addresses around the end of the memory.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
   Some of the programs are all about infinities, NaNs and what is close to a limit.
 
@@ -325,6 +327,33 @@ the machine's own state.
 Drivers of devices that we do not have answer `-ENODEV` to `init`. If the kernel
 calls one of their other functions all the same, the machine ends with a trap.
 
+### What a hostile guest can do
+
+A program in the guest may find a way into its kernel. So what the kernel passes to host
+calls can be anything, and the host may not do more for it than for a kernel that is as it
+should be. Every address is checked. What takes memory of the host has a limit:
+
+| | |
+|---|---|
+| Native stacks | Half of each is for the kernel, and then it traps: see [Tasks](#tasks). 16384 for each processor. |
+| One read or write of files | 1024 buffers, 16 MiB to the console. Copied by at most 1 MiB, like all of a disk's requests. |
+| Random bytes, what to wait for, open files | 1 MiB and 64 in one call, 16 files. |
+| Frames of the network | 64 KiB each. 1024 may wait for the network, or 16 MiB. |
+| Vsock | 256 KiB for each connection and direction. 1024 packets may wait for the guest, which decides how small they are: with more, a single write could become 256 thousand. |
+| Shared directories | Files and messages have limits. A path has 4096 bytes, also if directories move below each other. |
+| Shared memory | 4096 files, which have the guest's pages twice at most, all together. |
+| Snapshots | One map with a bit for each page. |
+| Compiled code | Modules of 64 KiB, and 32 MiB of code. |
+
+These are for each machine. The stacks are the most by far: with all of them used, they take
+16 GiB, though Linux itself stops much earlier, because each task takes some of the guest's
+memory.
+
+**A loop is not interrupted.** Interrupts are the kernel's to look for, so one that does not,
+and makes no host calls, runs for ever, and the machine's thread with it. wasm2rs can count
+turns, but that would cost all guests some time. Those who need this can have a process for
+each machine, and kill it.
+
 ## Tasks
 
 A WebAssembly module cannot switch its call stack, so the kernel calls
@@ -342,6 +371,17 @@ scheduler, which resumes `next`, or starts it on a new stack.
 Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB. On macOS, it is
 16 MiB: a trap unwinds the kernel, and the unwinder there takes 5 MiB for its largest function. Only
 pages that are used take memory.
+
+**The end of the stack is a trap.** Linux bounds its own recursion, but a guest that has found a
+hole in it need not. The guard page turns that into a signal, which ends the host's process.
+So `build.rs` has each function that calls others compare the stack pointer with the limit of
+the task first, and so does the way into [compiled code](#compiling-guest-code), which can call
+itself as well. The limit is at half of the stack. The other half is for what does not check:
+the functions that call none (the largest of all has a frame of 2 KiB), host calls, compiled
+code, whose frames have up to 64 KiB, and the unwinder. wasm2rs has a limit for the depth of
+calls, but it counts for each thread, on which we have many stacks, and a task that ends never
+returns from its calls. In `cargo run --release --example bench`, the checks cost less
+than what changes from one build to the next, which is up to 17% for a loop in awk.
 
 All fibers hold the same `&mut Instance` on their stacks, though only one runs at
 a time. Rust's aliasing model does not bless that. It holds in practice because a

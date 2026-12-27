@@ -16,6 +16,7 @@ mod kernel {
 pub mod jit;
 mod memory;
 mod parking;
+mod stack;
 
 pub use kernel::Wasm2RsTrap as Trap;
 pub use memory::{Fault, Memory, SharedMemory};
@@ -170,6 +171,8 @@ pub trait HostCalls {
 struct Host {
     /// Of `owner`.
     memory: Memory<'static>,
+    /// The task that runs may not use its stack below this address.
+    stack_limit: usize,
     owner: SharedMemory,
     calls: Box<dyn HostCalls>,
     #[cfg(feature = "jit")]
@@ -190,10 +193,30 @@ impl Host {
             // SAFETY: nothing keeps a copy of this for longer than the host is there.
             memory: unsafe { std::mem::transmute::<Memory<'_>, Memory<'static>>(owner.view()) },
             owner,
+            stack_limit: 0,
             calls,
             #[cfg(feature = "jit")]
             jit: jit::Jit::default(),
         }
+    }
+
+    /// Traps if the task has used all of the stack that it may. What is below that is for
+    /// this trap, for host calls, and for one function that does not check.
+    #[inline(always)]
+    fn check_stack(&self) {
+        if stack::pointer() < self.stack_limit {
+            stack::exhausted();
+        }
+    }
+
+    fn switch_to(&mut self, mem: Memory<'_>, prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64 {
+        let limit = self.stack_limit;
+        let from = self.calls.switch_to(mem, prev, next, is_new, prev_dead);
+        // Others ran on their stacks, and have set theirs. For the compiler, nobody could
+        // have done that while we have `self`, so it would leave out a plain store.
+        // SAFETY: it is a field of ours.
+        unsafe { std::ptr::write_volatile(&mut self.stack_limit, limit) };
+        from
     }
 
     /// The kernel looks whether another processor has done something, in a loop. It may
@@ -276,6 +299,15 @@ impl Kernel {
         const INITIALIZED: u64 = 2;
         let is_initialized = memory.view().atomic_load(kernel::INIT_FLAG as u64, 4) == INITIALIZED;
         is_initialized.then(|| Self::new(memory, calls))
+    }
+
+    /// Has the kernel trap instead of using the stack below this address. This is for the
+    /// stack that it runs on next, by [`start`](Self::start) or another method that does
+    /// not return. Until there is a limit, it can overflow, which ends the process.
+    ///
+    /// Host calls and the trap itself go below, by what the caller has to know.
+    pub fn set_stack_limit(&mut self, limit: usize) {
+        self.instance.imports.stack_limit = limit;
     }
 
     /// What another processor does. Does not return.

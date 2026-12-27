@@ -33,7 +33,7 @@ const OF_GUEST: u32 = 2;
 /// The driver has no more.
 const MAX_EXPORTS: u32 = 4096;
 
-const PAGE: u64 = 4096;
+pub const PAGE: u64 = 4096;
 
 /// How long the guest may take for an answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -498,10 +498,19 @@ impl Device {
         let (pages, _) = pages.as_chunks::<4>();
         let export = Export::new(flags, size, pages.iter().map(|b| u32::from_le_bytes(*b)));
         let mut table = self.table();
-        match export {
-            Some(export) if table.exports.len() < MAX_EXPORTS as usize => table.exports.insert(id, export),
-            _ => table.exports.remove(&id),
-        };
+        table.exports.remove(&id);
+        // The driver only gives half of the memory away, but the same file can be open more
+        // than once. This is for one that is not as it should be: a run takes more memory here
+        // than the addresses did there.
+        let all = table.memory.as_ref().map_or(0, |memory| memory.view().len() / PAGE as usize);
+        let runs = |export: &Export| export.pages.len();
+        let known: usize = table.exports.values().map(runs).sum();
+        if let Some(export) = export
+            && table.exports.len() < MAX_EXPORTS as usize
+            && known + runs(&export) <= 2 * all
+        {
+            table.exports.insert(id, export);
+        }
     }
 
     /// The driver takes a file's pages back when this returns.
@@ -756,6 +765,27 @@ mod tests {
         let bytes = w.finish();
         assert_eq!(decode(&mut Decoder::new(&bytes[..]), 4).unwrap(), saved);
         assert!(decode(&mut Decoder::new(&bytes[..]), 3).is_err());
+    }
+
+    /// A guest can name the same pages in any number of files.
+    #[test]
+    fn files_are_limited() {
+        let device = Device::default();
+        // 16 pages.
+        device.start(SharedMemory::new(1), Saved::new());
+        // Every other one, so that none are next to each other.
+        let pages: Vec<u8> = (0..8u32).flat_map(|i| (i * 0x2000).to_le_bytes()).collect();
+        let count = |device: &Device| device.table().exports.len();
+        (1..100).for_each(|id| device.attach(id, 0, 0, &pages));
+        assert_eq!(count(&device), 4);
+        // Others can take their place, also those of the same file.
+        device.attach(4, 0, 5, &pages);
+        assert_eq!(device.export(4, |e| e.size).unwrap(), 5);
+        device.detach(1);
+        device.attach(7, 0, 0, &pages);
+        assert_eq!(count(&device), 4);
+        (100..2 * MAX_EXPORTS).for_each(|id| device.attach(id, 0, 0, &[]));
+        assert_eq!(count(&device), MAX_EXPORTS as usize);
     }
 
     #[test]
