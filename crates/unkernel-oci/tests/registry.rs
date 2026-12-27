@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
-use unkernel_oci::{Error, Image, Registry, read_trailer};
+use unkernel_oci::{Error, Image, Registry, cached, read_trailer};
 
 fn digest(data: &[u8]) -> String {
     let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
@@ -179,10 +179,50 @@ fn pulls() {
     let damaged = registry.image(&name("damaged")).unwrap();
     let error = damaged.cached_in(&dir).unwrap_err().to_string();
     assert!(error.contains("digest"), "{error}");
-    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let is_image = |path: &PathBuf| !path.extension().is_some_and(|e| e == "name");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(is_image).collect();
     assert_eq!(left, [file]);
     let error = registry.image(&name("none")).err().unwrap().to_string();
     assert!(error.contains("404") && error.contains("unknown"), "{error}");
+}
+
+/// By tag and by digest, but only what was there, and without the registry.
+#[test]
+fn finds_pulled_images() {
+    let server = serve();
+    let registry = Registry::new().credentials("me", "secret");
+    let repository = format!("127.0.0.1:{}/some/image", server.port);
+    let (tag, dir) = (format!("{repository}:ok"), temp("finds"));
+    assert_eq!(cached(&tag, &dir).unwrap(), None);
+    assert_eq!(cached(&tag, dir.join("none")).unwrap(), None);
+    let image = registry.image(&tag).unwrap();
+    let file = image.cached_in(&dir).unwrap();
+    let by_digest = format!("{repository}@{}", image.digest());
+    assert_eq!(cached(&by_digest, &dir).unwrap(), None);
+    registry.image(&by_digest).unwrap().cached_in(&dir).unwrap();
+
+    server.log.lock().unwrap().clear();
+    for name in [&tag, &by_digest] {
+        assert_eq!(cached(name, &dir).unwrap().as_ref(), Some(&file));
+    }
+    for other in [&format!("{repository}:amd64"), &repository, "some/image:ok"] {
+        assert_eq!(cached(other, &dir).unwrap(), None);
+    }
+    assert!(cached("Not a name", &dir).is_err());
+    assert!(server.log.lock().unwrap().is_empty());
+
+    // What the files say is not trusted.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "name") {
+            std::fs::write(path, "../../x").unwrap();
+        }
+    }
+    assert_eq!(cached(&tag, &dir).unwrap(), None);
+    registry.image(&tag).unwrap().cached_in(&dir).unwrap();
+    assert_eq!(cached(&tag, &dir).unwrap().as_ref(), Some(&file));
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(cached(&tag, &dir).unwrap(), None);
 }
 
 #[test]

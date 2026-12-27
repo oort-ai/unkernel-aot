@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cache;
 use crate::erofs::Writer;
-use crate::file::{Config, null_is_default, read_trailer, write_trailer};
+use crate::file::{Config, null_is_default, write_trailer};
 use crate::layer::{self, Verified};
 use crate::tree::Tree;
 use crate::{Error, local};
@@ -98,6 +97,9 @@ pub struct Image {
     config: Config,
     /// With their diff ids.
     layers: Vec<(Descriptor, String)>,
+    /// What it was asked for by, with its registry.
+    #[cfg(feature = "registry")]
+    pub(crate) name: Option<String>,
 }
 
 impl Image {
@@ -153,17 +155,21 @@ impl Image {
             return Err(Error::Image(format!("a layer has the unsupported type {}", layer.media_type)));
         }
         let layers = layers.into_iter().zip(file.rootfs.diff_ids).collect();
-        Ok(Self { blobs, digest, config: file.config, layers })
+        Ok(Self {
+            blobs,
+            digest,
+            config: file.config,
+            layers,
+            #[cfg(feature = "registry")]
+            name: None,
+        })
     }
 
     /// Converts the image to a file. `path` is replaced once that has succeeded.
     pub fn write_to(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         let path = path.as_ref();
         // In the same directory, for the rename.
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let unique = COUNT.fetch_add(1, Ordering::Relaxed);
-        let mut partial = path.as_os_str().to_owned();
-        partial.push(format!(".{}-{unique}.partial", std::process::id()));
+        let partial = cache::partial(path);
         let result = File::create(&partial).map_err(Error::from).and_then(|file| {
             self.write(file)?;
             Ok(std::fs::rename(&partial, path)?)
@@ -178,13 +184,21 @@ impl Image {
     /// digest, unless it is there already. Returns the file's path. [`prune`](crate::prune)
     /// deletes old ones.
     pub fn cached_in(&self, dir: impl AsRef<Path>) -> Result<PathBuf, Error> {
-        let path = dir.as_ref().join(cache::file_name(&self.digest));
-        if File::open(&path).is_ok_and(|mut f| read_trailer(&mut f).is_ok()) {
-            cache::touch(&path);
-            return Ok(path);
+        let dir = dir.as_ref();
+        let path = match cache::find(dir, &self.digest) {
+            Some(path) => path,
+            None => {
+                std::fs::create_dir_all(dir)?;
+                let path = dir.join(cache::file_name(&self.digest));
+                self.write_to(&path)?;
+                path
+            }
+        };
+        #[cfg(feature = "registry")]
+        if let Some(name) = &self.name {
+            // Only `cached` misses it, for example if the directory is somebody else's.
+            let _ = cache::set_name(dir, name, &self.digest);
         }
-        std::fs::create_dir_all(dir)?;
-        self.write_to(&path)?;
         Ok(path)
     }
 

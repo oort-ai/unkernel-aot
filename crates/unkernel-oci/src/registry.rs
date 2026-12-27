@@ -1,7 +1,7 @@
 //! Pulls from registries, over the OCI distribution API.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body};
 
 use crate::Error;
+use crate::cache;
 use crate::docker::{self, Login};
 use crate::manifest::{Blobs, Descriptor, Image, check_digest, is_digest};
 
@@ -96,6 +97,7 @@ impl Registry {
     /// The connection is HTTPS, except to a registry on `localhost`.
     pub fn image(&self, reference: &str) -> Result<Image, Error> {
         let reference = Reference::parse(reference)?;
+        let name = reference.full();
         let digest = reference.version;
         let connection =
             Connection { registry: self.clone(), base: reference.base, repository: reference.repository };
@@ -107,15 +109,25 @@ impl Registry {
             platform: None,
             annotations: Default::default(),
         };
-        if !is_digest(&from.digest) {
+        let mut image = if is_digest(&from.digest) {
+            Image::resolve(Box::new(blobs), from)?
+        } else {
             // Hash the tag's manifest here, so that it has a digest from now on.
             let mut bytes = Vec::new();
             blobs.open_manifest(&from)?.take(4 << 20).read_to_end(&mut bytes)?;
             from.digest = crate::layer::sha256(sha2::Digest::new_with_prefix(&bytes));
-            return Image::resolve(Box::new(Tagged { blobs, digest: from.digest.clone(), bytes }), from);
-        }
-        Image::resolve(Box::new(blobs), from)
+            Image::resolve(Box::new(Tagged { blobs, digest: from.digest.clone(), bytes }), from)?
+        };
+        image.name = Some(name);
+        Ok(image)
     }
+}
+
+/// The file of the image that `reference` stood for when it was last pulled, and put in the
+/// directory `dir` by [`Image::cached_in`], if it is still there. This does not ask the
+/// registry, where the name may stand for a newer one by now.
+pub fn cached(reference: &str, dir: impl AsRef<Path>) -> Result<Option<PathBuf>, Error> {
+    Ok(cache::named(dir.as_ref(), &Reference::parse(reference)?.full()))
 }
 
 /// A parsed image name.
@@ -129,6 +141,11 @@ struct Reference {
 }
 
 impl Reference {
+    /// The same for all ways to write it.
+    fn full(&self) -> String {
+        format!("{}/{}@{}", self.base, self.repository, self.version)
+    }
+
     fn parse(text: &str) -> Result<Self, Error> {
         let bad = || Error::Image(format!("not an image name: {text:?}"));
         let (name, digest) = match text.split_once('@') {

@@ -16,7 +16,7 @@
 //!
 //! ```no_run
 //! # #[cfg(feature = "pull")] {
-//! let python = unkernel_aot::Image::pull("python:3.13-slim")?;
+//! let python = unkernel_aot::Image::pull_missing("python:3.13-slim")?;
 //! let out = python.command_with(["python", "-c", "print(6 * 7)"])?.output()?;
 //! assert_eq!(out.stdout, b"42\n");
 //! # }

@@ -73,7 +73,26 @@ impl Image {
         Self::open(registry.image(reference)?.cached_in(cache_dir()?)?)
     }
 
-    /// Deletes the images in the cache that were not pulled for at least `unused_for`, by
+    /// Like [`pull`](Self::pull), but if the name was pulled before, by any program of this
+    /// user, this takes what it stood for then. That needs no network, and saves the time to
+    /// ask, which is often longer than what the program takes. If the name has moved on in
+    /// the registry, only `pull` notices.
+    #[cfg(feature = "pull")]
+    pub fn pull_missing(reference: &str) -> Result<Self, Error> {
+        Self::pull_missing_with(&unkernel_oci::Registry::new(), reference)
+    }
+
+    /// Like [`pull_missing`](Self::pull_missing), with a login. That is not needed, or
+    /// checked, for an image that is there.
+    #[cfg(feature = "pull")]
+    pub fn pull_missing_with(registry: &unkernel_oci::Registry, reference: &str) -> Result<Self, Error> {
+        match unkernel_oci::cached(reference, cache_dir()?)? {
+            Some(path) => Self::open(path),
+            None => Self::pull_with(registry, reference),
+        }
+    }
+
+    /// Deletes the images in the cache that were not used for at least `unused_for`, by
     /// any program of this user, or all of them with [`Duration::ZERO`]. Returns how many
     /// bytes that were. Machines that use such an image go on.
     #[cfg(feature = "pull")]

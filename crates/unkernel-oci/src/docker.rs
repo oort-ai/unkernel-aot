@@ -230,6 +230,9 @@ mod tests {
             esac"#;
         std::fs::write(&helper, script).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // What another test starts has the file open, too, until it runs.
+        let busy = |e: std::io::Error| e.kind() == std::io::ErrorKind::ExecutableFileBusy;
+        while Command::new(&helper).stdin(Stdio::null()).output().is_err_and(busy) {}
         let ask = |server| ask(helper.as_ref(), server);
         assert_eq!(ask("a.example").unwrap(), password("me", "s"));
         assert_eq!(ask("b.example").unwrap(), Some(Login::IdentityToken("T".into())));

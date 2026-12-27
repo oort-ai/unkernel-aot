@@ -34,7 +34,7 @@ pub use cache::prune;
 pub use file::{Config, read_trailer};
 pub use manifest::Image;
 #[cfg(feature = "registry")]
-pub use registry::Registry;
+pub use registry::{Registry, cached};
 
 /// Why an image could not be read, or converted.
 #[derive(Debug)]

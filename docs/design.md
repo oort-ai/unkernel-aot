@@ -637,6 +637,9 @@ read-only, with an overlayfs on top whose upper layer is in the guest's memory.
 - **The cache is not cleaned by itself.** We cannot know which images will be booted
   without a network. `Image::prune` goes by the time of the last pull, which is the
   file's modification time, and only touches files with names of ours.
+- **It also knows names.** To ask a registry what a tag stands for takes 0.3 to 0.8 s, and a
+  boot 0.04 s. So the cache notes it at each pull, and `Image::pull_missing` goes by that, like
+  `docker run`. `Image::pull` always asks, like `docker pull`.
 
 In the guest, the image is the root of a mount namespace, not a chroot, so that
 the program sees only its own mounts, and can use user namespaces. busybox's

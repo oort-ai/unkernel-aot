@@ -1,7 +1,9 @@
-//! A directory with converted images, named after their digests.
+//! A directory with converted images, named after their digests. Next to them are files that
+//! say which one a name stood for when it was last pulled.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::Error;
@@ -14,8 +16,58 @@ pub fn file_name(digest: &str) -> String {
     format!("{}.img", digest.replace(':', "-"))
 }
 
+/// The name for a file next to `path`, until it is complete.
+pub fn partial(path: &Path) -> PathBuf {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".{}-{unique}.partial", std::process::id()));
+    partial.into()
+}
+
+/// The file that says what `name`, with its registry, stands for.
+#[cfg(feature = "registry")]
+fn name_file(dir: &Path, name: &str) -> PathBuf {
+    use sha2::Digest;
+    let digest = crate::layer::sha256(sha2::Sha256::new_with_prefix(name));
+    dir.join(format!("{}.name", digest.replace(':', "-")))
+}
+
+/// Notes that `name` stands for the image `digest`.
+#[cfg(feature = "registry")]
+pub fn set_name(dir: &Path, name: &str, digest: &str) -> std::io::Result<()> {
+    let path = name_file(dir, name);
+    let partial = partial(&path);
+    let result = std::fs::write(&partial, digest).and_then(|()| std::fs::rename(&partial, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+/// The image that `name` last stood for, if it is still there.
+#[cfg(feature = "registry")]
+pub fn named(dir: &Path, name: &str) -> Option<PathBuf> {
+    use std::io::Read;
+    let path = name_file(dir, name);
+    let mut digest = String::new();
+    File::open(&path).ok()?.take(100).read_to_string(&mut digest).ok()?;
+    // It becomes a part of a path.
+    let image = is_digest(&digest).then(|| find(dir, &digest)).flatten()?;
+    touch(&path);
+    Some(image)
+}
+
+/// The image with this digest, if it is there. It counts as used.
+pub fn find(dir: &Path, digest: &str) -> Option<PathBuf> {
+    let path = dir.join(file_name(digest));
+    crate::read_trailer(&mut File::open(&path).ok()?).ok()?;
+    touch(&path);
+    Some(path)
+}
+
 /// Notes that an image is used now, for [`prune`].
-pub fn touch(path: &Path) {
+fn touch(path: &Path) {
     // It may be somebody else's. Then it is not for us to delete either.
     let _ = File::options().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
 }
@@ -56,7 +108,7 @@ pub fn prune(dir: impl AsRef<Path>, unused_for: Duration) -> Result<u64, Error> 
 
 /// How old a file has to be, if it is one of ours.
 fn limit(name: &str, unused_for: Duration) -> Option<Duration> {
-    let (image, rest) = name.split_once(".img")?;
+    let (image, rest) = name.split_once(".img").or_else(|| name.split_once(".name"))?;
     if !is_digest(&image.replacen('-', ":", 1)) {
         return None;
     }
@@ -90,6 +142,7 @@ mod tests {
         let new = add(&image("c"), day);
         let abandoned = add(&format!("{}.1-0.partial", image("d")), 2 * ABANDONED);
         let partial = add(&format!("{}.2-0.partial", image("d")), Duration::ZERO);
+        let name = add(&image("a").replace(".img", ".name"), 10 * day);
         let others = ["mine.img", "sha256-ab.img", "notes", &format!("{}.bak", image("e"))]
             .map(|name| add(name, 100 * day));
         std::fs::create_dir_all(dir.join(image("f"))).unwrap();
@@ -97,8 +150,8 @@ mod tests {
         touch(&used);
         // As a machine has it.
         let mut open = File::open(&old).unwrap();
-        assert_eq!(prune(&dir, 5 * day).unwrap(), 10);
-        assert!(!old.exists() && !abandoned.exists());
+        assert_eq!(prune(&dir, 5 * day).unwrap(), 15);
+        assert!(!old.exists() && !abandoned.exists() && !name.exists());
         let mut contents = String::new();
         open.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "12345");
