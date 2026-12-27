@@ -90,9 +90,9 @@ impl Asm {
 
     /// The offset is counted in 16 bytes.
     fn vector_slot(&mut self, opcode: u32, reg: FloatReg, slot: u32) {
-        // No frame has more slots.
-        debug_assert!(slot.is_multiple_of(2) && slot < 8192);
-        self.rr(opcode | (slot / 2) << 10, Reg(reg.0), SP);
+        debug_assert!(slot.is_multiple_of(2));
+        // A function with a slot beyond these is refused, but only at its end.
+        self.rr(opcode | (slot / 2 % 4096) << 10, Reg(reg.0), SP);
     }
 
     pub fn vector_load_slot(&mut self, to: FloatReg, slot: u32) {
