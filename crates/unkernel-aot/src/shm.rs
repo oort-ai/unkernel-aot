@@ -553,9 +553,12 @@ mod gate {
     #[derive(Default)]
     pub struct Gate;
 
+    /// The guest goes on.
+    pub struct Entered;
+
     impl Gate {
-        pub fn enter(&self) -> Option<()> {
-            Some(())
+        pub fn enter(&self) -> Option<Entered> {
+            Some(Entered)
         }
         pub fn pass(&self) {}
         pub fn sleep(&self) {}

@@ -113,7 +113,8 @@ which knows nothing of the kernel, and uses `wasmparser` for validation only.
 - **Code goes to an arena** of 32 MiB, that is mapped twice: writable at one address,
   executable at another. A new block needs no system call, and no address is ever both.
   Where the second mapping is refused, there is one, whose protection changes for each
-  block. The arena takes back the place of a block that is dropped. If there is none
+  block. The host only provides the memory that is used. The arena takes back the place of a
+  block that is dropped. If there is none
   left, kwemu goes on interpreting.
 - **The modules are not trusted.** They come out of the guest's memory. Each one is
   validated. The time and memory to compile one grow with its size, which is at most
@@ -187,6 +188,43 @@ less, so when kwemu compiles its first block, we write other numbers to its
 state: 65,536, or 16,384 [without the modules](#without-the-modules). The tables above are
 from before that. It takes 10% off the shell loops with modules, and up to 37% without.
 With still less, short programs got slower, and the others no faster.
+
+### Code that is known
+
+kwemu counts for each block how many instructions ran in it, and starts again when it decodes
+the same code anew: on another processor, or in a program that has it at another address, as
+all have with address randomisation. Until a block is compiled, it runs 16,384 instructions in
+the interpreter, which takes several times as long as to compile it.
+
+So a machine keeps hashes of the instructions of the blocks that it compiled, without their
+addresses. The build adds a call to the place where kwemu has just decoded a block. If the hash
+is there, the block only has to run an eighth of the instructions. All processors share the
+hashes, and snapshots have them. They are a hint and nothing more: if one is wrong, a block is
+compiled too early.
+
+| With a boot and `jit-direct` (medians of 15) | 4 processors | | 1 processor | |
+| --- | --- | --- | --- | --- |
+| Shell loop, 20,000 turns | 654 → 455 ms | −30% | 395 → 389 ms | −2% |
+| Four shell loops at once, 10,000 turns each | 538 → 433 ms | −20% | 620 → 616 ms | −1% |
+| `seq 20000 \| sort -r \| gzip` | 293 → 271 ms | −8% | 250 → 247 ms | −1% |
+| Four times that at once, with 9,000 numbers | 281 → 248 ms | −12% | 416 → 410 ms | −1% |
+| Eight times `awk`, 4,000 turns | 395 → 344 ms | −13% | 306 → 295 ms | −4% |
+| 30 times `seq`, `grep`, `sed`, `sort`, `md5sum` | 489 → 433 ms | −11% | 426 → 397 ms | −7% |
+| 200 times `/bin/true` | 246 → 248 ms | +1% | 136 → 138 ms | +1% |
+| `sha256sum` of 8 MiB | 255 → 255 ms | 0% | 239 → 245 ms | +3% |
+
+Differences of 3% and less are noise here. In Python that was restored from a snapshot, 250 ms
+of work with JSON and regular expressions take 12% less, and 60 ms the same. If known blocks
+were compiled at once, programs that end soon would lose: `/bin/true` took 60 to 80% longer.
+
+**The compiled code itself is not shared.** We measured what that could save. In these
+workloads, all four processors together compile for 20 to 33 ms, which is 1 to 2% of their time.
+At most half of that is for code that another one had compiled, and next to nothing if the
+address has to be the same as well. For that, the code could not have in it what is different
+for each processor and program: the addresses, the numbers of kwemu's operations, and where its
+state is. All of this would have to be loaded instead, each time that a block runs. It would not
+save much memory either. The arena of 32 MiB is only a range of addresses, and the host
+provides what is used: about 3 MiB for all four together.
 
 ### Without the modules
 
@@ -374,8 +412,8 @@ workers.
   is the mechanism of [snapshots](#snapshots).
 - **They start late** in a stock machine: once it is idle, or after a second. A `Command` asks
   for them during the boot (`kw.smp=boot`), so that its program finds all of them.
-- **Each processor compiles** for itself, and nothing is shared. The modules have atomic
-  instructions then. Without modules, `dmb` and `stlr` of the guest become what the host has for
+- **Each processor compiles** for itself. They only share [which code is worth
+  it](#code-that-is-known). The modules have atomic instructions then. Without modules, `dmb` and `stlr` of the guest become what the host has for
   them. A test that needs them to keep loads behind stores fails in 1 of 10 turns without, and in
   none of 800,000 with them.
 - **A snapshot has all processors**, so the restored machine needs as many. To stop them takes the
@@ -393,6 +431,8 @@ and with `jit-direct`:
 | `seq 20000 \| sort -r \| gzip` | 232 ms | 239 ms | 223 ms | 242 ms |
 | 200 times `/bin/true` | 122 ms | 136 ms | 181 ms | 207 ms |
 | Boot, `true`, power off | 48 ms | 54 ms | 65 ms | 79 ms |
+
+The table is from before processors shared [what is worth compiling](#code-that-is-known).
 
 More than two do not help here, and that is the host: four separate machines with one of these
 loops each take as long as one machine with four, and twice as long as two.
@@ -466,8 +506,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
-- **Compiled code** is thrown away. The kernel asks again whether there is a
-  compiler, so builds with and without the feature `jit` can read each other's. With and
+- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known).
+  The kernel asks again whether there is a compiler, so builds with and without the feature `jit` can read each other's. With and
   without `smp`, they cannot: that is another kernel.
 
 The kernel takes fresh random numbers when it is restored: a test compares what two
