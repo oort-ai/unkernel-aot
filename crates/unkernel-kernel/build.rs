@@ -186,11 +186,12 @@ fn main() {
                 // Lets the host compile the guest's code before kwemu emits a module for it.
                 let emit = "if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }";
                 hooks += usize::from(hook(&mut source, module.emit, emit));
+                hooks += usize::from(hook_decoded(&mut source));
             }
             fs::write(&path, source).unwrap();
         }
     }
-    assert_eq!(hooks, usize::from(jit && is_known), "the kernel has another JIT");
+    assert_eq!(hooks, 2 * usize::from(jit && is_known), "the kernel has another JIT");
     // Most of them call others. If wasm2rs writes that in another way, none would.
     assert!(checked > 10_000, "only {checked} functions check the stack");
     let with_cached = generated.replacen(
@@ -263,6 +264,7 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
          fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n    \
+         fn decoded(&mut self, cpu: i64, block: i64) -> i32;\n    \
          fn entered(&mut self, regs: i64);\n",
         1,
     )
@@ -273,6 +275,34 @@ fn hook(source: &mut String, function: u32, first: &str) -> bool {
     let Some(start) = source.find(&format!("pub fn func{function}<")) else { return false };
     let body = start + source[start..].find("{\n").unwrap() + 2;
     source.insert_str(body, &format!("    {first}\n"));
+    true
+}
+
+/// Lets the host say when a block is to be compiled that kwemu has just decoded: it writes
+/// a number from its state there, which is how many instructions have to run in it before.
+/// This is the only place that does so right after it reset another field. Returns whether
+/// it is in this file.
+fn hook_decoded(source: &mut String) -> bool {
+    const RESET: &str = " as i32, 52, 0i32);\n";
+    const READ: &str = ", __mem.r32(";
+    const HOT: &str = " as i32, 9292116));\n";
+    let mut found = None;
+    for (at, _) in source.match_indices(RESET) {
+        let next = at + RESET.len();
+        let line = &source[next..next + source[next..].find('\n').unwrap() + 1];
+        let block = &source[source[..at].rfind('(').unwrap() + 1..at];
+        let Some(rest) = line.trim_start().strip_prefix(&format!("__mem.w32({block} as i32, 48{READ}"))
+        else {
+            continue;
+        };
+        if let Some(cpu) = rest.strip_suffix(HOT) {
+            assert!(found.is_none(), "kwemu decodes blocks in several places");
+            let hooked = format!("__mem.w32({block} as i32, 48, __inst.imports.decoded({cpu}, {block}));\n");
+            found = Some((next..next + line.len(), hooked));
+        }
+    }
+    let Some((line, hooked)) = found else { return false };
+    source.replace_range(line, &hooked);
     true
 }
 
@@ -535,6 +565,9 @@ fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
     if jit == JIT_ON {
         out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
         out.push_str("    fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool { self.jit_direct(result, cpu, block, region, limit) }\n");
+        out.push_str(
+            "    fn decoded(&mut self, cpu: i64, block: i64) -> i32 { self.jit_decoded(cpu, block) }\n",
+        );
         out.push_str(
             "    #[inline(always)]\n    fn entered(&mut self, regs: i64) { self.jit_entered(regs) }\n",
         );
