@@ -27,7 +27,7 @@ mod arch;
 mod arch;
 mod arena;
 mod compile;
-#[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+#[cfg(all(feature = "direct", not(windows)))]
 pub mod direct;
 mod module;
 mod ops;
@@ -174,12 +174,12 @@ pub struct Compiler {
     arena: Arc<Arena>,
     reader: module::Reader,
     compiler: compile::Compiler,
-    #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+    #[cfg(all(feature = "direct", not(windows)))]
     direct: Option<Direct>,
 }
 
 /// What code of `direct` needs, and what makes it.
-#[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+#[cfg(all(feature = "direct", not(windows)))]
 struct Direct {
     asm: arch::Asm,
     shared: arch::direct::Shared,
@@ -197,7 +197,7 @@ impl Compiler {
             arena,
             reader: module::Reader::default(),
             compiler,
-            #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+            #[cfg(all(feature = "direct", not(windows)))]
             direct: None,
         })
     }
@@ -216,7 +216,7 @@ impl Compiler {
 
     /// Compiles the guest's code itself: see `direct`. Also returns where to enter the
     /// result from other code of this kind, and how many instructions it has.
-    #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+    #[cfg(all(feature = "direct", not(windows)))]
     pub fn compile_direct(
         &mut self,
         memory: &[u8],
@@ -231,14 +231,17 @@ impl Compiler {
         if uses(|inst| inst.is_vector()) && !(vectors.vectors && vectors.multiply_add) {
             return Err(Refusal::Host);
         }
-        if uses(|inst| inst.is_float()) && direct::is_unusual(memory, request.regs) {
+        if !arch::direct::ANY_FLOAT_MODE
+            && uses(|inst| inst.is_float())
+            && direct::is_unusual(memory, request.regs)
+        {
             return Err(Refusal::Request);
         }
         let direct = match &mut self.direct {
             Some(direct) => direct,
             None => {
                 let features = arch::Features::detect();
-                if !(features.bmi1 && features.bmi2 && features.lzcnt) {
+                if !features.direct() {
                     return Err(Refusal::Host);
                 }
                 let end = request.cpu.checked_add(layout::cpu::END).ok_or(Refusal::Request)?;
@@ -246,11 +249,10 @@ impl Compiler {
                     return Err(Refusal::Request);
                 }
                 let mut asm = arch::Asm::new(features);
-                let tables = arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
+                let shared = arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
                 let code = asm.finish().map_err(|_| Refusal::Host)?;
                 let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;
-                let enter = region.start() as usize;
-                let shared = arch::direct::Shared { enter, tables: enter + tables, cpu: request.cpu, irq };
+                let shared = shared.at(region.start() as usize);
                 self.direct.insert(Direct { asm, shared, _code: region })
             }
         };

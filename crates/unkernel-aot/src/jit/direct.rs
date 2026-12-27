@@ -276,13 +276,7 @@ impl Program {
     }
 
     fn memory(&mut self) {
-        // `add x21, x19, #...`, a multiple of 16 for those that must be aligned, and
-        // `ubfx x22, ..., #0, #7`. Sometimes there is a page's end.
-        let offset = self.random.below(16) * 16 + [0, 0x700, 0xf00][self.random.below(3) as usize];
-        self.code.push(0x9100_0000 | offset << 10 | 19 << 5 | 21);
-        let from = self.random.below(18);
-        self.code.push(0xd340_1800 | from << 5 | 22);
-        let raw = loop {
+        let (raw, aligned) = loop {
             let (mask, value) = MEMORY[self.random.below(MEMORY.len() as u32) as usize];
             let mut raw = self.random.next() & !mask | value;
             raw = raw & !(31 << 5) | 21 << 5;
@@ -303,9 +297,26 @@ impl Program {
             let known = !matches!(decode(raw, 0), Inst::Other | Inst::Unknown);
             // Both parts of a pair in the same register: nothing says what that does.
             if (known || atomic) && !(is_pair && rt == rt2) {
-                break raw;
+                break (raw, atomic || value == 0x089f_fc00);
             }
         };
+        // `add x21, x19, #...`. Sometimes there is a page's end.
+        let mut offset = self.random.below(16) * 16 + [0, 0x700, 0xf00][self.random.below(3) as usize];
+        if !aligned && self.random.below(2) == 0 {
+            offset += self.random.below(16);
+        }
+        self.code.push(0x9100_0000 | offset << 10 | 19 << 5 | 21);
+        // `ubfx x22, ..., #0, #7`
+        let from = self.random.below(18);
+        self.code.push(0xd340_1800 | from << 5 | 22);
+        if raw & 0x3b20_0c00 == 0x3820_0800 {
+            match raw >> 13 & 7 {
+                2 => self.code.push(0xb260_7ed6), // uxtw: orr x22, x22, #0xffff_ffff_0000_0000
+                6 => self.code.push(0x4b16_03f6), // sxtw: neg w22, w22
+                7 => self.code.push(0xcb16_03f6), // sxtx: neg x22, x22
+                _ => {}
+            }
+        }
         self.code.push(raw);
         // What it did with the base: `sub x23, x21, x19; eor x0, x0, x23`
         self.code.extend([0xcb13_02b7, 0xca17_0000]);
@@ -340,6 +351,10 @@ impl Program {
             self.code.push(0x9400_0002);
             self.code.push(0);
             self.some();
+            if self.random.below(2) == 0 {
+                // The top byte does not count: orr x30, x30, #0xff00_0000_0000_0000
+                self.code.push(0xb248_1fde);
+            }
             self.code.push(0xd65f_03c0);
             let distance = (self.code.len() - at - 1) as u32;
             self.code[at + 1] = 0x1400_0000 | distance;
@@ -446,7 +461,8 @@ impl Program {
                         let raw = self.vector();
                         self.code.push(raw);
                     }
-                    self.code.push(fpcr);
+                    // `cbz xzr, ...`, to the next one, which starts another block.
+                    self.code.extend([0xb400_003f, fpcr]);
                 }
             }
         }

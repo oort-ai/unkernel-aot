@@ -190,9 +190,8 @@ With still less, short programs got slower, and the others no faster.
 
 ### Without the modules
 
-The feature `jit-direct` is an experiment. On x86-64, but not on Windows, `unkernel-jit` then
-compiles the guest's AArch64 instructions themselves (`src/direct.rs`). It has the same effect as
-`jit` elsewhere.
+The feature `jit-direct` is an experiment. `unkernel-jit` then compiles the guest's AArch64
+instructions themselves (`src/direct.rs`). On Windows, it has the same effect as `jit`.
 
 kwemu still finds what runs often, chooses the blocks that belong together, and notices when
 their code changes. `build.rs` puts another call to the host at the start of its `emitModule`. If the
@@ -207,20 +206,26 @@ is not there: the host uses its code instead. The kernel itself is the same.
   module, as before. Both kinds of code go on in each other. These are the cryptographic ones,
   those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For atomics and
   system registers, the code calls kwemu's interpreter.
-- **Floats are exact**, down to the bits of a NaN and the flags of exceptions. x86 has most of
-  that, but not all. After an operation, the code compares: if the result is not a number, or is
+- **Floats are exact**, down to the bits of a NaN and the flags of exceptions. x86-64 has most of
+  that, but not all. There, after an operation, the code compares: if the result is not a number, or is
   the smallest normal one (where Arm and x86 do not agree on what underflow is), kwemu does it
   again. The flags are in `mxcsr` meanwhile. If the guest rounds in another way, or wants 0 for
-  tiny numbers, the code does not run.
+  tiny numbers, the code does not run. AArch64 has all of it: the code sets `fpcr` to what the
+  guest has there, and puts it back at its end.
 - **Flags stay in the host's** until something changes these. They are only saved if they can
   still matter.
-- **Ten of the guest's registers have registers**, and eleven of its vector registers: those with
-  the most uses in the blocks.
-  The others are used in memory.
+- **Ten of the guest's registers have registers** on x86-64, and eleven of its vector registers:
+  those with the most uses in the blocks. The others are used in memory. On AArch64, it is 20, and
+  all of the vector registers.
+- **On AArch64, most instructions stay what they are**, with other numbers for the registers.
+  Accesses to memory, jumps, and what depends on `pc` become others. What comes with these does
+  not touch the flags, so that the guest's can stay in the host's all the time.
 - **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
   bounds check after kwemu's own lookup of the address.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
   Some of the programs are all about infinities, NaNs and what is close to a limit.
+
+These are from x86-64. We have not measured AArch64: we only had an emulator of one, and CI.
 
 | With a boot (medians of 22 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |

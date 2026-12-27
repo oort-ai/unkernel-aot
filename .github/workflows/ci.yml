@@ -27,6 +27,9 @@ jobs:
         include:
           - os: ubuntu-latest
             jit: jit-direct
+          # AArch64
+          - os: macos-latest
+            jit: jit-direct
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

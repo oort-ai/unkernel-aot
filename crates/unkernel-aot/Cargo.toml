@@ -14,8 +14,8 @@ default = ["pull"]
 pull = ["unkernel-oci/registry"]
 # `Command::jit`: compiles guest code that runs often.
 jit = ["dep:unkernel-jit", "unkernel-kernel/jit"]
-# An experiment: `jit`, but it compiles most of the guest's integer code itself, instead
-# of what kwemu makes of it. Only on x86-64, and not on Windows; elsewhere, it is `jit`.
+# An experiment: `jit`, but it compiles most of the guest's code itself, instead of what
+# kwemu makes of it. On Windows, it is `jit`.
 jit-direct = ["jit", "unkernel-jit/direct"]
 
 [dependencies]

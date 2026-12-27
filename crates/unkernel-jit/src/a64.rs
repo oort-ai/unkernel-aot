@@ -4,6 +4,9 @@
 //! them. All others can have the same register as source and destination. `x18` is
 //! never used, as some systems have it for themselves.
 
+#[cfg(all(feature = "direct", not(windows)))]
+#[path = "a64/direct.rs"]
+pub mod direct;
 #[path = "a64/vector.rs"]
 mod vector;
 
@@ -117,6 +120,12 @@ impl Features {
         Self
     }
 
+    /// Whether it has all that `direct` uses.
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub fn direct(self) -> bool {
+        true
+    }
+
     #[cfg(test)]
     pub fn least() -> Self {
         Self
@@ -133,6 +142,9 @@ enum Jump {
     /// `adr`. It counts bytes, the lowest two bits of which are elsewhere, and 0. Also
     /// `ldr`, which counts words.
     Address,
+    /// `tbz`
+    #[cfg(all(feature = "direct", not(windows)))]
+    Bit,
 }
 
 const UNBOUND: u32 = u32::MAX;
@@ -244,6 +256,8 @@ impl Asm {
             let (bits, shift) = match jump {
                 Jump::Always => (26, 0),
                 Jump::If | Jump::Address => (19, 5),
+                #[cfg(all(feature = "direct", not(windows)))]
+                Jump::Bit => (14, 5),
             };
             // 1 MiB for most. kwemu's functions have 40 KiB of code.
             if distance >= 1 << (bits - 1) || distance < -1 << (bits - 1) {

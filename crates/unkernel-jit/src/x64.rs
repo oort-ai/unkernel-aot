@@ -124,6 +124,12 @@ impl Features {
         }
     }
 
+    /// Whether it has all that `direct` uses.
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub fn direct(self) -> bool {
+        self.bmi1 && self.bmi2 && self.lzcnt
+    }
+
     #[cfg(test)]
     pub fn least() -> Self {
         Self { bmi1: false, bmi2: false, lzcnt: false, popcnt: false, sse41: false, avx2: false, fma: false }

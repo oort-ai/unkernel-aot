@@ -59,12 +59,22 @@ enum Carry {
 #[derive(Clone, Copy)]
 pub struct Shared {
     /// The only one that code cannot get from its frame.
-    pub enter: usize,
+    enter: usize,
     /// What the flags are after comparing floats.
-    pub tables: usize,
+    tables: usize,
     pub cpu: u32,
     pub irq: u32,
 }
+
+impl Shared {
+    /// After its code went to this address.
+    pub fn at(self, start: usize) -> Self {
+        Self { enter: start + self.enter, tables: start + self.tables, ..self }
+    }
+}
+
+/// Code is only right for the usual mode.
+pub const ANY_FLOAT_MODE: bool = false;
 
 /// What is emitted after the code that is likely to run.
 struct Stub {
@@ -229,8 +239,8 @@ impl Asm {
 }
 
 /// The code that all others share: how to enter them, and how to go on from one to the
-/// next. Returns where the tables are.
-pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> usize {
+/// next.
+pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     use layout::{block, cpu as c, regs};
     let slot = |offset: u32| mem(RDI, (c::BLOCKS + offset) as i32);
     asm.clear();
@@ -401,7 +411,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> usize {
     asm.code.resize(asm.len().next_multiple_of(16), 0xcc);
     let tables = asm.len();
     asm.code.extend(vectors::flag_tables());
-    tables
+    Shared { enter: 0, tables, cpu: cpu_at, irq }
 }
 
 /// From the frame to the guest's registers. Only changes `r8`, `r9` and `r10`.
