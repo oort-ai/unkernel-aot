@@ -150,12 +150,15 @@ const MEMORY: &[(u32, u32)] = &[
     (0x3f3c_0000, 0x3d00_0000),
     (0x3f20_0c00, 0x3c20_0800),
     (0x3b80_0000, 0x2d00_0000),
-    (0xbfff_0000, 0x0c40_0000), // ld1
-    (0xbfff_0000, 0x0c00_0000), // st1
+    (0xbfff_0000, 0x0c40_0000), // ld1 to ld4
+    (0xbfff_0000, 0x0c00_0000), // st1 to st4
     (0xbfa0_0000, 0x0c80_0000), // and then the base goes on
-    (0xbfbf_0000, 0x0d00_0000), // of a lane
-    (0xbfa0_0000, 0x0d80_0000),
+    (0xbf9f_0000, 0x0d00_0000), // of a lane, or the same to all
+    (0xbf80_0000, 0x0d80_0000),
 ];
+
+/// The last ones of these, which `Kind::Lanes` is about.
+const LANES: usize = 5;
 
 struct Program {
     random: Random,
@@ -166,6 +169,8 @@ struct Program {
     alone: bool,
     /// Whether it has ciphers and hashes, too.
     crypto: bool,
+    /// Whether it accesses memory with several registers, or lanes, most of the time.
+    lanes: bool,
     /// Whether each loop has a part at the start of a page.
     pages: bool,
     /// How many tests kwemu does without us.
@@ -293,7 +298,8 @@ impl Program {
 
     fn memory(&mut self) {
         let (raw, aligned) = loop {
-            let (mask, value) = MEMORY[self.random.below(MEMORY.len() as u32) as usize];
+            let table = if self.lanes { &MEMORY[MEMORY.len() - LANES..] } else { MEMORY };
+            let (mask, value) = table[self.random.below(table.len() as u32) as usize];
             let mut raw = self.random.next() & !mask | value;
             raw = raw & !(31 << 5) | 21 << 5;
             if mask >> 21 & 1 != 0 && value & 1 << 21 != 0 {
@@ -452,7 +458,7 @@ impl Program {
             let raw = self.vector(VECTORS);
             return self.code.push(raw);
         }
-        match self.random.below(16) {
+        match self.random.below(if self.lanes { 6 } else { 16 }) {
             0..=3 => self.memory(),
             4 => self.atomics(),
             _ => {
@@ -667,6 +673,8 @@ enum Kind {
     Vectors,
     /// See `Program::alone`.
     Alone,
+    /// See `Program::lanes`.
+    Lanes,
     /// See `Program::pages`.
     Pages,
     /// See `Program::crypto`.
@@ -690,8 +698,9 @@ fn compare(seed: u64, tests: usize, length: usize, kind: Kind) {
     let mut program = Program {
         random: Random(seed),
         code: Vec::new(),
-        vectors: matches!(kind, Kind::Vectors | Kind::Alone | Kind::Crypto),
+        vectors: matches!(kind, Kind::Vectors | Kind::Alone | Kind::Lanes | Kind::Crypto),
         crypto: kind == Kind::Crypto,
+        lanes: kind == Kind::Lanes,
         alone: kind == Kind::Alone,
         pages: kind == Kind::Pages,
         unusual: 0,
@@ -804,4 +813,9 @@ fn short_blocks_of_crypto() {
 #[test]
 fn long_blocks_of_crypto() {
     compare(9, 80, 60, Kind::Crypto);
+}
+
+#[test]
+fn registers_in_turns() {
+    compare(10, 60, 40, Kind::Lanes);
 }

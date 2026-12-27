@@ -158,3 +158,27 @@ fn atomics_are_known() {
     // kwemu does pairs: ldxp x1, x2, [x3]; casp x2, x3, x4, x5, [x6]
     assert_eq!([0xc87f_0861, 0x4822_7cc4].map(get), [Inst::Other; 2]);
 }
+
+#[test]
+fn registers_in_turns_are_known() {
+    use super::decode::Address;
+    use super::decode::vector::Vector;
+    use crate::ops::Size::{B1, B2, B4};
+    let get = |raw| decode(raw, 0);
+    let at = Address::Offset(1, 0);
+    // ld3 {v31.16b, v0.16b, v1.16b}, [x1], #48
+    let (store, full, address) = (false, true, Address::After(1, 48));
+    let inst = Vector::Many { turns: Some(B1), store, full, count: 3, rt: 31, address };
+    assert_eq!(get(0x4cdf_403f), Inst::Vectors(inst));
+    // st4 {v2.4h-v5.4h}, [x1]
+    let inst = Vector::Many { turns: Some(B2), store: true, full: false, count: 4, rt: 2, address: at };
+    assert_eq!(get(0x0c00_0422), Inst::Vectors(inst));
+    // ld2 of two lanes of 8 bytes, but only one in each
+    assert_eq!(get(0x0c40_8c22), Inst::Unknown);
+    // ld4r {v2.4s-v5.4s}, [x1]
+    let inst = Vector::LoadRepeat { size: B4, full: true, count: 4, rt: 2, address: at };
+    assert_eq!(get(0x4d60_e822), Inst::Vectors(inst));
+    // st3 {v2.b-v4.b}[9], [x1]
+    let inst = Vector::OneLane { store: true, size: B1, count: 3, lane: 9, rt: 2, address: at };
+    assert_eq!(get(0x4d00_2422), Inst::Vectors(inst));
+}

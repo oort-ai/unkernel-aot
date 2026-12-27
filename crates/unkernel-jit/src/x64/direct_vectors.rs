@@ -157,6 +157,12 @@ fn float_bits(double: bool, value: f64) -> u64 {
     if double { value.to_bits() } else { (value as f32).to_bits().into() }
 }
 
+/// What is `bytes` after it.
+fn after(place: Place, bytes: i32) -> Place {
+    let Place::Mem { base, index, scale, offset } = place else { unreachable!() };
+    Place::Mem { base, index, scale, offset: offset + bytes }
+}
+
 impl Direct<'_> {
     // Registers.
 
@@ -1913,30 +1919,41 @@ impl Direct<'_> {
                 }
                 self.write(rd, to);
             }
-            Vector::Many { store, full, count, rt, address } => {
+            Vector::Many { turns, store, full, count, rt, address } => {
                 let bytes = if full { 16 } else { 8 };
                 let place = self.translate(address, i32::from(bytes * count), store, false);
-                self.transfer(bytes, store, (0..count).map(|i| (rt + i) % 32), place);
+                match turns {
+                    None => self.transfer(bytes, store, (0..count).map(|i| (rt + i) % 32), place),
+                    Some(size) => self.take_turns(size, store, bytes, count, rt, place),
+                }
                 self.write_back(address);
             }
-            Vector::LoadRepeat { size, full, rt, address } => {
-                let place = self.translate(address, size.bytes() as i32, false, false);
-                let to = self.vector_to(rt);
-                self.asm.broadcast(size, to, Source::Place(place));
-                self.write_lanes(rt, to, full);
+            Vector::LoadRepeat { size, full, count, rt, address } => {
+                let bytes = size.bytes() as i32;
+                let place = self.translate(address, bytes * i32::from(count), false, false);
+                for i in 0..count {
+                    let reg = (rt + i) % 32;
+                    let to = self.vector_to(reg);
+                    self.asm.broadcast(size, to, Source::Place(after(place, bytes * i32::from(i))));
+                    self.write_lanes(reg, to, full);
+                }
                 self.write_back(address);
             }
-            Vector::OneLane { store, size, lane, rt, address } => {
-                let place = self.translate(address, size.bytes() as i32, store, false);
-                if store {
-                    let from = self.vector(rt, XMM2);
-                    self.asm.extract_to(size, lane, from, place);
-                } else {
-                    let old = self.vector_place(rt);
-                    let to = self.vector_to(rt);
-                    self.move_vector(to, old);
-                    self.asm.insert(size, lane, to, place);
-                    self.write_vector(rt, to, 16, true);
+            Vector::OneLane { store, size, count, lane, rt, address } => {
+                let bytes = size.bytes() as i32;
+                let place = self.translate(address, bytes * i32::from(count), store, false);
+                for i in 0..count {
+                    let (reg, place) = ((rt + i) % 32, after(place, bytes * i32::from(i)));
+                    if store {
+                        let from = self.vector(reg, XMM2);
+                        self.asm.extract_to(size, lane, from, place);
+                    } else {
+                        let old = self.vector_place(reg);
+                        let to = self.vector_to(reg);
+                        self.move_vector(to, old);
+                        self.asm.insert(size, lane, to, place);
+                        self.write_vector(reg, to, 16, true);
+                    }
                 }
                 self.write_back(address);
             }
@@ -1989,9 +2006,8 @@ impl Direct<'_> {
 
     /// Between registers and what is at `place`, one after the other.
     pub(super) fn transfer(&mut self, bytes: u8, store: bool, regs: impl Iterator<Item = V>, place: Place) {
-        let Place::Mem { base, index, scale, offset } = place else { unreachable!() };
         for (i, reg) in regs.enumerate() {
-            let there = Place::Mem { base, index, scale, offset: offset + i as i32 * i32::from(bytes) };
+            let there = after(place, i as i32 * i32::from(bytes));
             if store {
                 let from = self.vector(reg, XMM2);
                 match bytes {
@@ -2014,6 +2030,55 @@ impl Direct<'_> {
                 }
             }
             self.write_vector(reg, to, bytes.max(4), true);
+        }
+    }
+
+    /// The same if the first lane of all registers comes first, then the second, and so on.
+    fn take_turns(&mut self, size: Size, store: bool, bytes: u8, count: u8, rt: V, place: Place) {
+        let (size, bytes, count) = (size.bytes() as usize, usize::from(bytes), usize::from(count));
+        let registers = |i: usize| (rt + i as u8) % 32;
+        // The memory is `parts` of 16 bytes, and the last may be 8.
+        let parts = (bytes * count).div_ceil(16);
+        let whole = |part: usize| 16 * (part + 1) <= bytes * count;
+        let there = |part: usize| Source::Place(after(place, 16 * part as i32));
+        // Where a byte of a register is in memory.
+        let find = |register: usize, byte: usize| (byte / size * count + register) * size + byte % size;
+        // Each part of the result has bytes of several others. A shuffle puts 0 where they
+        // are not from that one.
+        const NONE: u8 = 0x80;
+        for result in 0..if store { parts } else { count } {
+            let mut first = true;
+            for from in 0..if store { count } else { parts } {
+                let mut places = [NONE; 16];
+                let (register, part) = if store { (from, result) } else { (result, from) };
+                for byte in 0..bytes {
+                    let at = find(register, byte);
+                    if at / 16 == part {
+                        let (to, value) = if store { (at % 16, byte) } else { (byte, at % 16) };
+                        places[to] = value as u8;
+                    }
+                }
+                if places == [NONE; 16] {
+                    continue;
+                }
+                let x = if store {
+                    self.vector(registers(register), XMM4)
+                } else {
+                    self.asm.vv(if whole(part) { LOAD } else { LOW }, XMM4, there(part));
+                    XMM4
+                };
+                let to = if first { XMM3 } else { XMM4 };
+                self.asm.vvv(SHUFFLE, to, x, Const(places));
+                if !first {
+                    self.asm.vvv(OR, XMM3, XMM3, Xmm(XMM4));
+                }
+                first = false;
+            }
+            if store {
+                self.asm.vv(if whole(result) { STORE } else { a(0xd6) }, XMM3, there(result));
+            } else {
+                self.write_vector(registers(result), XMM3, bytes as u8, true);
+            }
         }
     }
 }

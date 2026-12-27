@@ -1003,8 +1003,8 @@ impl<'a> Direct<'a> {
     fn structure(&mut self, raw: u32, vector: Vector) {
         let (bytes, store) = match vector {
             Vector::Many { store, full, count, .. } => (u32::from(count) * if full { 16 } else { 8 }, store),
-            Vector::LoadRepeat { size, .. } => (size.bytes() as u32, false),
-            Vector::OneLane { store, size, .. } => (size.bytes() as u32, store),
+            Vector::LoadRepeat { size, count, .. } => (u32::from(count) * size.bytes() as u32, false),
+            Vector::OneLane { store, size, count, .. } => (u32::from(count) * size.bytes() as u32, store),
             _ => unreachable!(),
         };
         let address = vector.address().unwrap();

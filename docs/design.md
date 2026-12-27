@@ -205,7 +205,7 @@ is not there: the host uses its code instead. The kernel itself is the same.
   translator itself is written from Arm's manual.
 - **Not all instructions.** If one of the blocks has one that is not known, all of them become a
   module, as before. Both kinds of code go on in each other. These are
-  those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For most
+  those that saturate, most that halve or round, and estimates. For most
   system registers, and exclusive accesses to pairs, the code calls kwemu's interpreter.
 - **Atomic instructions** stay what they are on AArch64, if the host has them (`lse`), and else
   the blocks get a module. On x86-64, they become `lock xadd`, `xchg`, or `lock cmpxchg`, which
@@ -217,6 +217,9 @@ is not there: the host uses its code instead. The kernel itself is the same.
   divides them in another way, so that some pairs become one instruction: `aese` and
   `aesmc`, or `sha256h` and `sha256h2`. SHA-512 and SHA-3 are made of usual vector
   instructions there. A host without one of these gets a module instead.
+- **`ld2` to `ld4` and `st2` to `st4`**, where the registers take turns in memory, are shuffles on
+  x86-64: each register is put together from all the 16 bytes that have some of it. Swapping the
+  channels of pictures (`ld3`, `st4`) takes 3.5 ms for 6.5 million pixels, and took 7.0 ms as a module.
 - **Floats are exact**, down to the bits of a NaN and the flags of exceptions. x86-64 has most of
   that, but not all. There, after an operation, the code compares: if the result is not a number, or is
   the smallest normal one (where Arm and x86 do not agree on what underflow is), kwemu does it

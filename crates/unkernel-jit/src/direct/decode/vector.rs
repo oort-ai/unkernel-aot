@@ -502,23 +502,29 @@ pub enum Vector {
         rn: V,
         lane: u8,
     },
-    /// Of `count` registers from `rt` on.
+    /// Of `count` registers from `rt` on: one after the other, or if there is a size, the
+    /// first lane of all, then the second, and so on.
     Many {
+        turns: Option<Size>,
         store: bool,
         full: bool,
         count: u8,
         rt: V,
         address: Address,
     },
+    /// One value for each of `count` registers, to all their lanes.
     LoadRepeat {
         size: Size,
         full: bool,
+        count: u8,
         rt: V,
         address: Address,
     },
+    /// The same lane of `count` registers.
     OneLane {
         store: bool,
         size: Size,
+        count: u8,
         lane: u8,
         rt: V,
         address: Address,
@@ -1172,23 +1178,25 @@ pub fn lanes(raw: u32) -> Option<Vector> {
     };
     let number = bits(raw, 10, 2);
     if !bit(24) {
-        let count = match bits(raw, 12, 4) {
-            0b0111 => 1,
-            0b1010 => 2,
-            0b0110 => 3,
-            0b0010 => 4,
+        let size = SIZES[number as usize];
+        let (count, turns) = match bits(raw, 12, 4) {
+            0b0111 => (1, None),
+            0b1010 => (2, None),
+            0b0110 => (3, None),
+            0b0010 => (4, None),
+            0b1000 => (2, Some(size)),
+            0b0100 => (3, Some(size)),
+            0b0000 => (4, Some(size)),
             _ => return None,
         };
-        if bit(21) {
+        // One lane each has no turns.
+        if bit(21) || (turns == Some(B8) && !full) {
             return None;
         }
         let bytes = count * if full { 16 } else { 8 };
-        return Some(Vector::Many { store, full, count, rt, address: address(bytes)? });
+        return Some(Vector::Many { turns, store, full, count, rt, address: address(bytes)? });
     }
-    // Not of several registers.
-    if bit(21) || bit(13) {
-        return None;
-    }
+    let count = 1 + (bits(raw, 13, 1) << 1 | bits(raw, 21, 1)) as u8;
     let place = u32::from(full) << 3 | bits(raw, 12, 1) << 2 | number;
     let (size, lane) = match bits(raw, 14, 2) {
         0 => (B1, place),
@@ -1197,13 +1205,13 @@ pub fn lanes(raw: u32) -> Option<Vector> {
         2 if number == 1 && !bit(12) => (B8, place >> 3),
         3 if !store && !bit(12) => {
             let size = SIZES[number as usize];
-            let address = address(size.bytes() as u8)?;
-            return Some(Vector::LoadRepeat { size, full, rt, address });
+            let address = address(size.bytes() as u8 * count)?;
+            return Some(Vector::LoadRepeat { size, full, count, rt, address });
         }
         _ => return None,
     };
-    let address = address(size.bytes() as u8)?;
-    Some(Vector::OneLane { store, size, lane: lane as u8, rt, address })
+    let address = address(size.bytes() as u8 * count)?;
+    Some(Vector::OneLane { store, size, count, lane: lane as u8, rt, address })
 }
 
 impl Float {
@@ -1383,11 +1391,17 @@ impl Vector {
                     f((rt + i) % 32, !store);
                 }
             }
-            Vector::LoadRepeat { rt, .. } => f(rt, true),
-            Vector::OneLane { store, rt, .. } => {
-                f(rt, false);
-                if !store {
-                    f(rt, true);
+            Vector::LoadRepeat { count, rt, .. } => {
+                for i in 0..count {
+                    f((rt + i) % 32, true);
+                }
+            }
+            Vector::OneLane { store, count, rt, .. } => {
+                for reg in (0..count).map(|i| (rt + i) % 32) {
+                    f(reg, false);
+                    if !store {
+                        f(reg, true);
+                    }
                 }
             }
         }
