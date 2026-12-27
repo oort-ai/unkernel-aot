@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use unkernel_kernel::MAX_CPUS;
 use unkernel_kernel::{Kernel, PAGE_SIZE, SharedMemory};
 
+use crate::disk::Attached;
 use crate::host::{Common, ConsoleSink, HostState, Shared};
+use crate::layer::LayerDisk;
 use crate::net::{self, Policy, Published};
-use crate::snapshot::{Disk, Snapshot};
+use crate::snapshot::Snapshot;
 use crate::{BlockDevice, Error, Network, Shm, fiber, shm};
 
 /// Room that the kernel needs besides its image and the initramfs.
@@ -54,7 +56,7 @@ pub struct MachineBuilder {
     cmdline: String,
     initrd: Vec<u8>,
     console: ConsoleSink,
-    disks: Vec<Box<dyn BlockDevice>>,
+    disks: Vec<Attached>,
     network: Network,
     shm: bool,
     timeout: Option<Duration>,
@@ -104,7 +106,12 @@ impl MachineBuilder {
 
     /// Attaches a disk: the first is `/dev/wda`, then `/dev/wdb`, up to 16.
     pub fn disk(mut self, disk: impl BlockDevice + 'static) -> Self {
-        self.disks.push(Box::new(disk));
+        self.disks.push(Attached::Other(Box::new(disk)));
+        self
+    }
+
+    pub(crate) fn layer(mut self, layer: LayerDisk) -> Self {
+        self.disks.push(Attached::Layer(layer));
         self
     }
 
@@ -294,8 +301,11 @@ impl MachineBuilder {
             return config(&format!("it needs {} disks, not {}", expected.len(), self.disks.len()));
         }
         for (i, (disk, expected)) in self.disks.iter_mut().zip(expected).enumerate() {
-            if Disk::new(disk.as_mut())? != *expected {
-                return config(&format!("disk {i} is not as it was"));
+            if disk.describe()? != *expected {
+                return match disk {
+                    Attached::Layer(_) => config("the layer has changed since, or is another one"),
+                    Attached::Other(_) => config(&format!("disk {i} is not as it was")),
+                };
             }
         }
         Ok(())
