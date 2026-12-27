@@ -21,7 +21,12 @@ use crate::Exit;
 
 /// Native stack of a task. Only touched pages take memory, and a guard page
 /// ends the stack.
-const STACK_SIZE: usize = 1 << 20;
+///
+/// The kernel needs less than 1 MiB. But a trap unwinds it, and Apple's unwinder takes
+/// 4.6 kB for every `remember_state` that it finds on the way through a function's
+/// unwind information, until it is done with that function. The largest of the kernel has more
+/// than 1100.
+const STACK_SIZE: usize = if cfg!(target_vendor = "apple") { 16 << 20 } else { 1 << 20 };
 
 /// Stacks kept for the next task.
 const MAX_FREE_STACKS: usize = 32;
