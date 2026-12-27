@@ -144,7 +144,7 @@ const MEMORY: &[(u32, u32)] = &[
     (0x3b80_0000, 0x2880_0000), // pairs, before or after
     (0x3b80_0000, 0x2900_0000), // pairs
     (0x3fbf_fc00, 0x089f_fc00), // stlr, ldar
-    (0xffe0_fc00, 0xb820_0000), // ldadd: this one kwemu does
+    (0xffe0_fc00, 0x4820_7c00), // casp: this one kwemu does
     // Vectors.
     (0x3f20_0c00, 0x3c00_0000),
     (0x3f3c_0000, 0x3d00_0000),
@@ -309,7 +309,11 @@ impl Program {
             if is_pair {
                 raw = raw & !(31 << 10) | rt2 << 10;
             }
-            let atomic = value == 0xb820_0000;
+            let atomic = value == 0x4820_7c00;
+            if atomic {
+                // Pairs start with an even one.
+                raw = raw & !(31 << 16 | 31) | self.random.below(8) << 17 | self.random.below(8) << 1;
+            }
             let known = !matches!(decode(raw, 0), Inst::Other | Inst::Unknown);
             // Both parts of a pair in the same register: nothing says what that does.
             if (known || atomic) && !(is_pair && rt == rt2) {
@@ -336,6 +340,70 @@ impl Program {
         self.code.push(raw);
         // What it did with the base: `sub x23, x21, x19; eor x0, x0, x23`
         self.code.extend([0xcb13_02b7, 0xca17_0000]);
+    }
+
+    /// Instructions that read and write memory at once, or do so together.
+    fn atomics(&mut self) {
+        let size = self.random.below(4);
+        let offset = (self.random.below(8) * 16 + self.random.below(16) + self.random.below(2) * 0xf80) & !7;
+        self.code.push(0x9100_0000 | offset << 10 | 19 << 5 | 21); // add x21, x19, #...
+        let [rs, rt] = std::array::from_fn(|_| self.register());
+        let (size, base) = (size << 30, 21 << 5);
+        let order = self.random.next();
+        match self.random.below(5) {
+            0 | 1 => {
+                // `ldadd` to `ldumin`, and `swp`
+                let op = self.random.below(9);
+                self.code.push(0x3820_0000 | size | order & 3 << 22 | rs << 16 | op << 12 | base | rt);
+            }
+            2 => {
+                if rs != 31 && self.random.below(3) != 0 {
+                    // So that it is the same: `ldr..., [x21]`, and perhaps more bits.
+                    self.code.push(0x3940_0000 | size | base | rs);
+                    if size < 3 << 30 && self.random.below(2) == 0 {
+                        self.code.push(0xb260_7c00 | rs << 5 | rs); // orr ..., #0xffff_ffff_0000_0000
+                    }
+                }
+                self.code.push(0x08a0_7c00 | size | order & (1 << 22 | 1 << 15) | rs << 16 | base | rt);
+            }
+            3 => {
+                // The address is not that of a line, and does not have to be.
+                self.code.push(0xd50b_7420 | 21); // dc zva
+                self.code.push(0xd53b_00e0 | rt); // mrs ..., dczid_el0
+            }
+            _ => {
+                // `ldxr` to `x23`, `add x26, x23, ...`, `stxr` with the result in `x23`
+                let start = self.code.len();
+                self.code.push(0x085f_7c00 | size | order & 1 << 15 | base | 23);
+                self.code.push(0x8b00_02fa | self.random.below(18) << 16);
+                let store = 0x0800_7c00 | size | order >> 1 & 1 << 15 | 23 << 16 | base | 26;
+                // One that fails, or that does not always, as an interrupt can come in
+                // between. After that, it does.
+                let last = match self.random.below(6) {
+                    0 => {
+                        self.code.push(0xd503_3f5f); // clrex
+                        store
+                    }
+                    1 => store ^ 1 << 30, // as large as another
+                    2 => {
+                        self.code.push(0x9100_42b5); // add x21, x21, #16
+                        store
+                    }
+                    _ => {
+                        // `cbnz w23, start`
+                        self.code.push(store);
+                        let back = (start as i32 - self.code.len() as i32) as u32 & 0x7ffff;
+                        self.code.push(0x3500_0000 | back << 5 | 23);
+                        store
+                    }
+                };
+                self.code.push(last);
+                if rt != 31 {
+                    self.code.push(0x8b1a_0000 | rt << 5 | rt); // add rt, rt, x26
+                }
+                self.code.push(0xcb17_0000 | 5 << 5 | 5); // sub x5, x5, x23
+            }
+        }
     }
 
     /// What programs have in a row, and hosts may do together. With a chance, something is
@@ -384,8 +452,9 @@ impl Program {
             let raw = self.vector(VECTORS);
             return self.code.push(raw);
         }
-        match self.random.below(4) {
-            0 => self.memory(),
+        match self.random.below(16) {
+            0..=3 => self.memory(),
+            4 => self.atomics(),
             _ => {
                 let raw = self.instruction(PLAIN);
                 self.code.push(raw);

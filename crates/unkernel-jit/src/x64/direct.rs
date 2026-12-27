@@ -17,7 +17,7 @@ use super::{
     cc,
 };
 use crate::direct::decode::{
-    self, Access, Address, Barrier, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
+    self, Access, Address, Atomic, Barrier, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
 };
 use crate::direct::{At, Block, code, layout};
 use crate::ops::Label;
@@ -1530,6 +1530,10 @@ impl<'a> Direct<'a> {
             }
             Address::AfterBy(base, _) => self.read_to(true, RAX, base),
             Address::At(pc) => self.asm.constant(RAX, pc),
+            Address::Line(base) => {
+                self.read_to(true, RAX, base);
+                self.asm.with_imm(true, AND, Place::Reg(RAX), -64);
+            }
         }
     }
 
@@ -1636,6 +1640,150 @@ impl<'a> Direct<'a> {
             }
         }
         self.write_back(address);
+    }
+
+    /// An instruction that both reads and writes memory, with a register. `lock` says that it
+    /// takes a prefix for others not to come in between.
+    fn exchange(&mut self, lock: bool, opcode: u32, bytes: u8, reg: Reg, place: Place) {
+        if lock && self.env.threads {
+            self.asm.code.push(0xf0);
+        }
+        // Those of bytes come before the others.
+        let opcode = opcode - u32::from(bytes == 1);
+        let prefix = if bytes == 2 { 0x66 } else { NONE };
+        self.asm.op(prefix, bytes == 8, opcode, reg.0, place, bytes == 1);
+    }
+
+    /// The lowest `bytes` of a register to another.
+    fn zero_extend(&mut self, bytes: u8, to: Reg, from: Reg) {
+        self.load(bytes, Access::Load, to, Place::Reg(from));
+    }
+
+    fn atomic(&mut self, op: Atomic, bytes: u8, [rs, rt, base]: [decode::Reg; 3]) {
+        const XADD: u32 = 0x0fc1;
+        const XCHG: u32 = 0x87;
+        const CMPXCHG: u32 = 0x0fb1;
+        let place = self.translate(Address::Offset(base, 0), bytes.into(), true, true);
+        let wide = bytes == 8;
+        // Arithmetic without a result.
+        let simple = match op {
+            Atomic::Add => Some(ADD),
+            Atomic::Xor => Some(XOR),
+            Atomic::Set => Some(OR),
+            _ => None,
+        };
+        match (op, simple) {
+            (_, Some(number)) if rt == ZR => {
+                let from = self.read(rs, RCX);
+                self.asm.op(NONE, true, 0x8b, RCX.0, Place::Reg(from), false);
+                return self.exchange(true, number << 3 | 1, bytes, RCX, place);
+            }
+            (Atomic::Add, _) => {
+                self.read_to(wide, RCX, rs);
+                self.exchange(true, XADD, bytes, RCX, place);
+                self.zero_extend(bytes, RCX, RCX);
+                return self.write(rt, RCX);
+            }
+            (Atomic::Swap, _) => {
+                self.read_to(wide, RCX, rs);
+                if self.env.threads {
+                    self.exchange(false, XCHG, bytes, RCX, place);
+                    self.zero_extend(bytes, RCX, RCX);
+                    return self.write(rt, RCX);
+                }
+                self.load(bytes, Access::Load, RDX, place);
+                self.exchange(false, 0x89, bytes, RCX, place);
+                return self.write(rt, RDX);
+            }
+            _ => {}
+        }
+        // `cmpxchg` has what was there in `rax`.
+        self.asm.lea(true, RCX, place);
+        let place = mem(RCX, 0);
+        if op == Atomic::CompareSwap {
+            self.read_to(wide, RDX, rt);
+            self.read_to(wide, RAX, rs);
+            self.exchange(true, CMPXCHG, bytes, RDX, place);
+            self.zero_extend(bytes, RAX, RAX);
+            return self.write(rs, RAX);
+        }
+        self.load(bytes, Access::Load, RAX, place);
+        let again = self.asm.label();
+        self.asm.bind(again);
+        match op {
+            Atomic::Max { signed } | Atomic::Min { signed } => {
+                let access = if signed { Access::LoadSigned(wide) } else { Access::Load };
+                self.read_to(wide, RDX, rs);
+                if bytes < 4 {
+                    self.load(bytes, access, RDX, Place::Reg(RDX));
+                    self.load(bytes, access, RAX, Place::Reg(RAX));
+                }
+                self.asm.arith(wide, CMP, RDX, Place::Reg(RAX));
+                let old_is_it = match (op, signed) {
+                    (Atomic::Max { .. }, true) => cc::L,
+                    (Atomic::Max { .. }, false) => cc::B,
+                    (_, true) => cc::G,
+                    (_, false) => cc::A,
+                };
+                // `cmov`
+                self.asm.op(NONE, wide, 0x0f40 | u32::from(old_is_it), RDX.0, Place::Reg(RAX), false);
+            }
+            Atomic::Clear => {
+                self.read_to(wide, RDX, rs);
+                self.asm.op(NONE, wide, 0xf7, 2, Place::Reg(RDX), false); // not
+                self.asm.arith(wide, AND, RDX, Place::Reg(RAX));
+            }
+            _ => {
+                self.read_to(wide, RDX, rs);
+                self.asm.arith(wide, simple.unwrap(), RDX, Place::Reg(RAX));
+            }
+        }
+        self.exchange(true, CMPXCHG, bytes, RDX, place);
+        if self.env.threads {
+            self.asm.jump_on(cc::NE, again);
+        }
+        self.zero_extend(bytes, RAX, RAX);
+        self.write(rt, RAX);
+    }
+
+    fn load_exclusive(&mut self, bytes: u8, rt: decode::Reg, base: decode::Reg) {
+        use layout::cpu as c;
+        let place = self.translate(Address::Offset(base, 0), bytes.into(), false, true);
+        self.load(bytes, Access::Load, RAX, place);
+        let base = self.read(base, RCX);
+        self.asm.store64(cpu(c::EXCLUSIVE), base);
+        self.asm.store64(cpu(c::EXCLUSIVE_VALUE), RAX);
+        self.asm.store_imm(false, cpu(c::EXCLUSIVE_SIZE), bytes.into());
+        self.asm.store_imm(true, cpu(c::EXCLUSIVE_SECOND), 0);
+        self.write(rt, RAX);
+    }
+
+    fn store_exclusive(&mut self, bytes: u8, [rs, rt, base]: [decode::Reg; 3]) {
+        use layout::cpu as c;
+        let place = self.translate(Address::Offset(base, 0), bytes.into(), true, true);
+        let [fail, done] = [(); 2].map(|()| self.asm.label());
+        let base = self.read(base, RCX);
+        self.asm.arith(true, CMP, base, cpu(c::EXCLUSIVE));
+        self.asm.jump_on(cc::NE, fail);
+        self.asm.with_imm(false, CMP, cpu(c::EXCLUSIVE_SIZE), bytes.into());
+        self.asm.jump_on(cc::NE, fail);
+        if self.env.threads {
+            // It also has to have the same value.
+            self.asm.lea(true, RCX, place);
+            self.read_to(true, RDX, rt);
+            self.asm.load64(RAX, cpu(c::EXCLUSIVE_VALUE));
+            self.exchange(true, 0x0fb1, bytes, RDX, mem(RCX, 0));
+            self.asm.jump_on(cc::NE, fail);
+        } else {
+            self.store(bytes, rt, place);
+        }
+        self.asm.constant(RDX, 0);
+        self.asm.jump(done);
+        self.asm.bind(fail);
+        self.asm.constant(RDX, 1);
+        self.asm.bind(done);
+        self.asm.store_imm(true, cpu(c::EXCLUSIVE), -1);
+        self.write(rs, RDX);
     }
 
     fn vector_access(&mut self, bytes: u8, store: bool, rt: u8, rt2: Option<u8>, address: Address) {
@@ -1898,6 +2046,18 @@ impl<'a> Direct<'a> {
                 self.asm.bind(zero);
                 self.asm.store_imm(false, there, 0);
                 self.asm.bind(done);
+            }
+            Inst::Atomic { op, bytes, rs, rt, base } => self.atomic(op, bytes, [rs, rt, base]),
+            Inst::LoadExclusive { bytes, rt, base } => self.load_exclusive(bytes, rt, base),
+            Inst::StoreExclusive { bytes, rs, rt, base } => self.store_exclusive(bytes, [rs, rt, base]),
+            Inst::ClearExclusive => self.asm.store_imm(true, cpu(layout::cpu::EXCLUSIVE), -1),
+            Inst::ZeroLine { address } => {
+                let place = self.translate(Address::Line(address), 64, true, false);
+                let Place::Mem { base, index, scale, offset } = place else { unreachable!() };
+                for i in 0..8 {
+                    let part = Place::Mem { base, index, scale, offset: offset + 8 * i };
+                    self.asm.store_imm(true, part, 0);
+                }
             }
             Inst::ThreadPointer { store, rt } => {
                 let there = guest_reg(layout::regs::THREAD);

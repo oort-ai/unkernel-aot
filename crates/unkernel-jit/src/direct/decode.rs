@@ -65,6 +65,27 @@ pub enum Address {
     Index(Reg, Reg, Extend),
     /// Of the literal.
     At(u64),
+    /// Of the 64 bytes that it is in.
+    Line(Reg),
+}
+
+/// What an instruction does with memory at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atomic {
+    Add,
+    /// And not.
+    Clear,
+    Xor,
+    Set,
+    Max {
+        signed: bool,
+    },
+    Min {
+        signed: bool,
+    },
+    Swap,
+    /// Replaces it if it is `rs`, where what was there goes.
+    CompareSwap,
 }
 
 /// What a barrier keeps in order.
@@ -182,6 +203,33 @@ pub enum Inst {
         rd: Reg,
         rn: Reg,
         rm: Reg,
+    },
+    /// `ldadd` and its like, `swp` or `cas`: of memory and `rs`, with what was there to `rt`.
+    Atomic {
+        op: Atomic,
+        bytes: u8,
+        rs: Reg,
+        rt: Reg,
+        base: Reg,
+    },
+    /// `ldxr`, `ldaxr`
+    LoadExclusive {
+        bytes: u8,
+        rt: Reg,
+        base: Reg,
+    },
+    /// `stxr`, `stlxr`: whether it did not goes to `rs`.
+    StoreExclusive {
+        bytes: u8,
+        rs: Reg,
+        rt: Reg,
+        base: Reg,
+    },
+    /// `clrex`
+    ClearExclusive,
+    /// `dc zva`
+    ZeroLine {
+        address: Reg,
     },
     /// `crc32b` and its like, or `crc32cb`.
     Checksum {
@@ -448,7 +496,13 @@ fn branch(raw: u32, relative: impl Fn(u32, u32) -> u64, zr: impl Fn(u32) -> Reg)
             _ => Barrier::All,
         });
     }
+    if raw & 0xffff_f0ff == 0xd503_305f {
+        return Inst::ClearExclusive;
+    }
     match raw & 0xffff_ffe0 {
+        0xd50b_7420 => Inst::ZeroLine { address: zr(0) },
+        // `dczid_el0`: that it has 64 bytes.
+        0xd53b_00e0 => Inst::Const { rd: zr(0), value: 4 },
         0xd53b_4400 => Inst::FloatMode { store: false, rt: zr(0) },
         0xd51b_4400 => Inst::FloatMode { store: true, rt: zr(0) },
         0xd53b_d040 => Inst::ThreadPointer { store: false, rt: zr(0) },
@@ -628,7 +682,10 @@ fn access(
             let address = if bit(24) {
                 Address::Offset(base, i64::from(bits(raw, 10, 12)) << scale)
             } else if bit(21) {
-                // Register offsets, or atomics, if these bits are others.
+                if !vector && bits(raw, 10, 2) == 0 {
+                    return atomic(raw, base, zr(16), rt);
+                }
+                // Register offsets.
                 let option = bits(raw, 13, 3);
                 if bits(raw, 10, 2) != 2 || option & 2 == 0 {
                     return other;
@@ -660,6 +717,13 @@ fn access(
             }
         }
         0b001 if vector => vector::lanes(raw).map_or(other, Inst::Vectors),
+        0b001 if raw & 0x3fa0_7c00 == 0x08a0_7c00 => {
+            Inst::Atomic { op: Atomic::CompareSwap, bytes: 1 << size, rs: zr(16), rt, base }
+        }
+        0b001 if raw & 0x3fff_7c00 == 0x085f_7c00 => Inst::LoadExclusive { bytes: 1 << size, rt, base },
+        0b001 if raw & 0x3fe0_7c00 == 0x0800_7c00 => {
+            Inst::StoreExclusive { bytes: 1 << size, rs: zr(16), rt, base }
+        }
         // `ldar`, `stlr`
         0b001 if raw & 0x3fbf_fc00 == 0x089f_fc00 => Inst::Access {
             bytes: 1 << size,
@@ -670,6 +734,26 @@ fn access(
         },
         _ => other,
     }
+}
+
+fn atomic(raw: u32, base: Reg, rs: Reg, rt: Reg) -> Inst {
+    let bytes = 1 << bits(raw, 30, 2);
+    let op = match bits(raw, 12, 4) {
+        0 => Atomic::Add,
+        1 => Atomic::Clear,
+        2 => Atomic::Xor,
+        3 => Atomic::Set,
+        op @ (4 | 6) => Atomic::Max { signed: op == 4 },
+        op @ (5 | 7) => Atomic::Min { signed: op == 5 },
+        8 => Atomic::Swap,
+        // `ldapr`, for which `ldar` is good enough.
+        12 if raw & 0x00ff_0000 == 0x00bf_0000 => {
+            let address = Address::Offset(base, 0);
+            return Inst::Access { bytes, access: Access::Load, rt, address, ordered: true };
+        }
+        _ => return Inst::Other,
+    };
+    Inst::Atomic { op, bytes, rs, rt, base }
 }
 
 impl Inst {
@@ -701,6 +785,10 @@ impl Inst {
         matches!(
             self,
             Access { .. }
+                | Atomic { .. }
+                | LoadExclusive { .. }
+                | StoreExclusive { .. }
+                | ZeroLine { .. }
                 | Pair { .. }
                 | VectorAccess { .. }
                 | Branch { .. }
@@ -735,9 +823,35 @@ impl Inst {
                 f(*index, false);
             }
             Address::At(_) => {}
+            Address::Line(base) => f(*base, false),
         };
         match self {
-            Inst::Nop | Inst::Barrier(_) | Inst::Syscall | Inst::Other | Inst::Unknown => {}
+            Inst::Nop
+            | Inst::Barrier(_)
+            | Inst::ClearExclusive
+            | Inst::Syscall
+            | Inst::Other
+            | Inst::Unknown => {}
+            Inst::Atomic { op, rs, rt, base, .. } => {
+                f(*base, false);
+                f(*rs, false);
+                if *op == Atomic::CompareSwap {
+                    f(*rt, false);
+                    f(*rs, true);
+                } else {
+                    f(*rt, true);
+                }
+            }
+            Inst::LoadExclusive { rt, base, .. } => {
+                f(*base, false);
+                f(*rt, true);
+            }
+            Inst::StoreExclusive { rs, rt, base, .. } => {
+                f(*base, false);
+                f(*rt, false);
+                f(*rs, true);
+            }
+            Inst::ZeroLine { address } => f(*address, false),
             Inst::Floats(float) => float.registers(&mut f),
             Inst::Vectors(vector) => {
                 if let Some(a) = vector.address() {

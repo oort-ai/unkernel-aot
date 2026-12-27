@@ -132,6 +132,7 @@ impl Features {
         use std::arch::is_aarch64_feature_detected as has;
         match inst {
             Inst::Checksum { .. } => has!("crc"),
+            Inst::Atomic { .. } => has!("lse"),
             Inst::Vectors(Vector::Crypto { op, .. }) => match op {
                 AesRound { .. } | AesMix { .. } | CarrylessMul { .. } => has!("aes"),
                 Sha1Hash(_) | Sha1Rotate | Sha1Schedule0 | Sha1Schedule1 => has!("sha2"),

@@ -11,7 +11,7 @@
 
 use super::{Asm, Jump, Reg, W32, W64, ZERO, x};
 use crate::direct::decode::vector::{Float, Int, Vector};
-use crate::direct::decode::{self, Access, Address, Inst, Operand as Y, Test, ZR};
+use crate::direct::decode::{self, Access, Address, Atomic, Inst, Operand as Y, Test, ZR};
 use crate::direct::{At, Block, code, layout};
 use crate::ops::Label;
 use crate::{Env, Error};
@@ -787,6 +787,11 @@ impl<'a> Direct<'a> {
                 self.asm.constant(T0, pc);
                 T0
             }
+            Address::Line(base) => {
+                let base = self.read(base, T0);
+                self.asm.logical_constant(0x1200_0000, W64, T0, base, !63);
+                T0
+            }
         }
     }
 
@@ -839,22 +844,107 @@ impl<'a> Direct<'a> {
         self.write(base, to);
     }
 
-    fn access(
-        &mut self,
-        at: &At,
-        bytes: u8,
-        access: Access,
-        rt: decode::Reg,
-        address: Address,
-        ordered: bool,
-    ) {
+    /// kwemu's state, in `t1`.
+    fn state(&mut self) {
+        self.asm.constant(T1, self.shared.cpu.into());
+        self.asm.rrr(ADD, T1, MEMORY, T1);
+    }
+
+    fn atomic(&mut self, raw: u32, op: Atomic, bytes: u8, [rs, rt, base]: [decode::Reg; 3]) {
+        self.translate(Address::Offset(base, 0), bytes.into(), true, true);
+        self.asm.rrr(ADD, T3, MEMORY, T3);
+        let raw = raw & !(31 << 16 | 31 << 5 | 31) | u32::from(T3.0) << 5;
+        if op == Atomic::CompareSwap {
+            let from = self.read(rs, T0);
+            self.asm.rrr(ORR, T0, ZERO, from);
+            let new = self.read(rt, T1);
+            self.asm.put(raw | u32::from(T0.0) << 16 | u32::from(new.0));
+            if rs != ZR {
+                let to = self.destination(rs, T0);
+                self.asm.rrr(ORR, to, ZERO, T0);
+                self.write(rs, to);
+            }
+        } else {
+            let from = self.read(rs, T0);
+            let to = self.destination(rt, T1);
+            self.asm.put(raw | u32::from(from.0) << 16 | u32::from(to.0));
+            self.write(rt, to);
+        }
+    }
+
+    /// Like kwemu, this does not use the host's own exclusive accesses for it: these may not
+    /// have others in between, which kwemu's state needs.
+    fn load_exclusive(&mut self, bytes: u8, rt: decode::Reg, base: decode::Reg) {
+        use layout::cpu as c;
+        self.translate(Address::Offset(base, 0), bytes.into(), false, true);
+        self.asm.rrr(ADD, T3, MEMORY, T3);
+        self.asm.rr(0x08df_fc00 | bytes.trailing_zeros() << 30, T2, T3); // ldar
+        self.state();
+        let base = self.read(base, T0);
+        self.asm.at(STR_X, base, T1, c::EXCLUSIVE);
+        self.asm.at(STR_X, T2, T1, c::EXCLUSIVE_VALUE);
+        self.asm.add_far(T0, T1, c::EXCLUSIVE_SIZE);
+        self.asm.constant(T1, bytes.into());
+        self.asm.at(STR_W, T1, T0, 0);
+        self.asm.at(STR_X, ZERO, T0, c::EXCLUSIVE_SECOND - c::EXCLUSIVE_SIZE);
+        if rt != ZR {
+            let to = self.destination(rt, T2);
+            self.asm.rrr(ORR, to, ZERO, T2);
+            self.write(rt, to);
+        }
+    }
+
+    fn store_exclusive(&mut self, bytes: u8, [rs, rt, base]: [decode::Reg; 3]) {
+        use layout::cpu as c;
+        self.translate(Address::Offset(base, 0), bytes.into(), true, true);
+        self.asm.rrr(ADD, T3, MEMORY, T3);
+        self.state();
+        let [fail, done] = [(); 2].map(|()| self.asm.label());
+        // `t2` is 0 if it is the same address and size.
+        let base = self.read(base, T0);
+        self.asm.at(LDR_X, T2, T1, c::EXCLUSIVE);
+        self.asm.rrr(EOR, T2, T2, base);
+        self.asm.add_far(T0, T1, c::EXCLUSIVE_SIZE);
+        self.asm.at(LDR_W, T0, T0, 0);
+        self.asm.logical_constant(0x5200_0000, W64, T0, T0, bytes.into());
+        self.asm.rrr(ORR, T2, T2, T0);
+        self.asm.constant(T0, u64::MAX);
+        self.asm.at(STR_X, T0, T1, c::EXCLUSIVE);
+        self.asm.jump_zero(T2, false, fail);
+        let size = bytes.trailing_zeros() << 30;
+        let from = self.read(rt, T0);
+        if self.env.threads {
+            // It also has to have the same value.
+            self.asm.at(LDR_X, T1, T1, c::EXCLUSIVE_VALUE);
+            let again = self.asm.label();
+            self.asm.bind(again);
+            self.asm.rr(0x085f_fc00 | size, T2, T3); // ldaxr
+            self.asm.rrr(EOR, T2, T2, T1);
+            self.asm.jump_zero(T2, false, fail);
+            self.asm
+                .put(0x0800_fc00 | size | u32::from(T2.0) << 16 | u32::from(T3.0) << 5 | u32::from(from.0));
+            self.asm.jump_zero_of(false, T2, false, again);
+        } else {
+            self.asm.rr(0x3900_0000 | size, from, T3);
+        }
+        let to = if rs == ZR { T0 } else { self.destination(rs, T0) };
+        self.asm.constant(to, 0);
+        self.asm.jump(done);
+        self.asm.bind(fail);
+        self.asm.constant(to, 1);
+        self.asm.bind(done);
+        self.write(rs, to);
+    }
+
+    fn access(&mut self, bytes: u8, access: Access, rt: decode::Reg, address: Address, ordered: bool) {
         let store = access == Access::Store;
         self.translate(address, bytes.into(), store, ordered);
         let reg = if store { self.read(rt, T0) } else { self.destination(rt, T0) };
         if ordered {
             // `ldar`, `stlr`
             self.asm.rrr(ADD, T3, MEMORY, T3);
-            self.asm.put(at.raw & !0x3ff | u32::from(T3.0) << 5 | u32::from(reg.0));
+            let opcode = if store { 0x089f_fc00 } else { 0x08df_fc00 };
+            self.asm.rr(opcode | bytes.trailing_zeros() << 30, reg, T3);
         } else {
             let kind = match access {
                 Access::Store => 0,
@@ -1046,7 +1136,7 @@ impl<'a> Direct<'a> {
                 {
                     return self.interpret(at, refund, interpret);
                 }
-                self.access(at, bytes, access, rt, address, ordered)
+                self.access(bytes, access, rt, address, ordered)
             }
             Inst::Pair { bytes, access, rt, rt2, address } => {
                 // Processors do not agree on what the first ones do.
@@ -1085,6 +1175,21 @@ impl<'a> Direct<'a> {
                     self.asm.system(MSR_FPCR, ZERO);
                 }
                 self.asm.bind(done);
+            }
+            Inst::Atomic { op, bytes, rs, rt, base } => self.atomic(raw, op, bytes, [rs, rt, base]),
+            Inst::LoadExclusive { bytes, rt, base } => self.load_exclusive(bytes, rt, base),
+            Inst::StoreExclusive { bytes, rs, rt, base } => self.store_exclusive(bytes, [rs, rt, base]),
+            Inst::ClearExclusive => {
+                self.state();
+                self.asm.constant(T0, u64::MAX);
+                self.asm.at(STR_X, T0, T1, layout::cpu::EXCLUSIVE);
+            }
+            Inst::ZeroLine { address } => {
+                self.translate(Address::Line(address), 64, true, false);
+                self.asm.rrr(ADD, T3, MEMORY, T3);
+                for i in 0..4 {
+                    self.asm.pair_at(STP_X, [ZERO; 2], T3, 16 * i);
+                }
             }
             Inst::ThreadPointer { store, rt } => {
                 let there = layout::regs::THREAD as u32;

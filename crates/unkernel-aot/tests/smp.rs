@@ -180,3 +180,43 @@ fn stock_machine() {
     let seen = seen.lock().unwrap();
     assert!(String::from_utf8_lossy(&seen).contains("now 3"));
 }
+
+/// Starts three threads. Then all four add 1 to the same numbers, 50,000 times, in turn with
+/// `ldadd`, `ldaxr` and `stlxr`, `casal`, and under a lock made of `swpa` and `stlr`. The exit
+/// code is how many of these have a wrong sum.
+#[rustfmt::skip]
+const RACE: [u32; 71] = [
+    0x1000_0013, 0x9140_0673, 0xd280_0076, 0xd281_e000, 0xf2a0_00a0, 0x9100_03e1, 0xd280_0002,
+    0xd280_0003, 0xd280_0004, 0xd280_1b88, 0xd400_0001, 0xb400_00a0, 0xb7f8_0720, 0xf100_06d6,
+    0x54ff_fea1, 0xd280_0037, 0x5298_6a15, 0x5280_0021, 0xb821_0262, 0x9101_0264, 0x885f_fc83,
+    0x1100_0463, 0x8805_fc83, 0x35ff_ffa5, 0x9102_0264, 0xf940_0083, 0xaa03_03e6, 0x9100_0467,
+    0xc8e6_fc87, 0xeb03_00df, 0xaa06_03e3, 0x54ff_ff61, 0x9103_0264, 0xb8a1_8085, 0x35ff_ffe5,
+    0xb940_0883, 0x1100_0463, 0xb900_0883, 0x889f_fc9f, 0x7100_06b5, 0x54ff_fd21, 0x9104_0264,
+    0xb8e1_0085, 0xb500_0097, 0xd280_0000, 0xd280_0ba8, 0xd400_0001, 0xd280_0f88, 0xd400_0001,
+    0x88df_fc85, 0x7100_10bf, 0x54ff_ff81, 0x5281_a801, 0x72a0_0061, 0xd280_0000, 0xb940_0262,
+    0x6b01_005f, 0x9a80_0400, 0xb940_4262, 0x6b01_005f, 0x9a80_0400, 0xb940_8262, 0x6b01_005f,
+    0x9a80_0400, 0xb940_ca62, 0x6b01_005f, 0x9a80_0400, 0xd280_0bc8, 0xd400_0001, 0xd280_0c60,
+    0x17ff_fffd,
+];
+
+#[test]
+fn atomic_instructions() {
+    // One segment for all, with room for the numbers in the next page.
+    let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+    file.resize(16, 0);
+    file.extend([2u16, 183].map(u16::to_le_bytes).concat());
+    file.extend(1u32.to_le_bytes());
+    file.extend([0x40_1000u64, 64, 0].map(u64::to_le_bytes).concat());
+    file.extend(0u32.to_le_bytes());
+    file.extend([64u16, 56, 1, 64, 0, 0].map(u16::to_le_bytes).concat());
+    file.extend([1u32, 7].map(u32::to_le_bytes).concat());
+    let size = 4 * RACE.len() as u64;
+    file.extend([0x1000u64, 0x40_1000, 0x40_1000, size, 0x3000, 0x1000].map(u64::to_le_bytes).concat());
+    file.resize(0x1000, 0);
+    file.extend(RACE.map(u32::to_le_bytes).concat());
+    for cpus in [4, 2] {
+        let command = Command::new("/tmp/race").file("/tmp/race", 0o755, &file[..]);
+        let out = command.timeout(LIMIT).with_features().cpus(cpus).output().unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+}

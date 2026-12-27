@@ -1,7 +1,7 @@
 //! What a hostile guest can ask for. That the code is right is tested where there is a
 //! kernel, in `unkernel-aot`.
 
-use super::decode::{Inst, decode};
+use super::decode::{Atomic, Inst, ZR, decode};
 use super::*;
 use crate::arch::Features;
 use crate::{Compiler, Env, Links};
@@ -139,4 +139,22 @@ fn garbage_is_refused() {
     for region in [1, SIZE as u32 - 8, u32::MAX] {
         assert!(matches!(compile(&good, region), Err(Refusal::Request)));
     }
+}
+
+#[test]
+fn atomics_are_known() {
+    let get = |raw| decode(raw, 0);
+    // ldaddal w1, w2, [sp]
+    let inst = Inst::Atomic { op: Atomic::Add, bytes: 4, rs: 1, rt: 2, base: 31 };
+    assert_eq!(get(0xb8e1_03e2), inst);
+    // cas x3, xzr, [x4]
+    let inst = Inst::Atomic { op: Atomic::CompareSwap, bytes: 8, rs: 3, rt: ZR, base: 4 };
+    assert_eq!(get(0xc8a3_7c9f), inst);
+    // ldaxrb w3, [x4]; stxrh w5, w3, [x4]
+    assert_eq!(get(0x085f_fc83), Inst::LoadExclusive { bytes: 1, rt: 3, base: 4 });
+    assert_eq!(get(0x4805_7c83), Inst::StoreExclusive { bytes: 2, rs: 5, rt: 3, base: 4 });
+    assert_eq!(get(0xd503_3f5f), Inst::ClearExclusive);
+    assert_eq!(get(0xd50b_7429), Inst::ZeroLine { address: 9 });
+    // kwemu does pairs: ldxp x1, x2, [x3]; casp x2, x3, x4, x5, [x6]
+    assert_eq!([0xc87f_0861, 0x4822_7cc4].map(get), [Inst::Other; 2]);
 }

@@ -19,6 +19,9 @@ pub mod layout {
     /// Offsets in kwemu's state of a processor.
     pub mod cpu {
         pub const IRQ_PENDING: u32 = 16;
+        /// What the last exclusive load was of, or all ones, and the value that it had.
+        pub const EXCLUSIVE: u32 = 72;
+        pub const EXCLUSIVE_VALUE: u32 = 96;
         /// Operations are numbered. From this one on, the numbers go on when the place for
         /// them starts again, which is as large as the mask says.
         pub const FIRST_KEPT: u32 = 144;
@@ -44,6 +47,9 @@ pub mod layout {
         pub const CURRENT: u32 = 9_294_208;
         pub const PAGES: u32 = 9_363_936;
         pub const SIZES: u32 = 9_372_128;
+        /// How many bytes that was, and what a pair had in the second half.
+        pub const EXCLUSIVE_SIZE: u32 = 9_427_944;
+        pub const EXCLUSIVE_SECOND: u32 = 9_427_952;
         /// All of the above is before this.
         pub const END: u32 = 10 << 20;
     }

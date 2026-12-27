@@ -205,8 +205,13 @@ is not there: the host uses its code instead. The kernel itself is the same.
   translator itself is written from Arm's manual.
 - **Not all instructions.** If one of the blocks has one that is not known, all of them become a
   module, as before. Both kinds of code go on in each other. These are
-  those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For atomics and
-  system registers, the code calls kwemu's interpreter.
+  those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For most
+  system registers, and exclusive accesses to pairs, the code calls kwemu's interpreter.
+- **Atomic instructions** stay what they are on AArch64, if the host has them (`lse`), and else
+  the blocks get a module. On x86-64, they become `lock xadd`, `xchg`, or `lock cmpxchg`, which
+  goes on until it succeeds where there is nothing better. With one processor, there is no `lock`.
+  Exclusive accesses (`ldxr`, `stxr`) use kwemu's own record of the last one on both, since code may
+  stop between the two. With several processors, `stxr` compares the value too.
 - **Ciphers and hashes use what the host has for them**: AES, SHA-1, SHA-256, SHA-512, SHA-3,
   `pmull` and `crc32`. On AArch64, they stay what they are. x86-64 has AES, SHA-1 and SHA-256, but
   divides them in another way, so that some pairs become one instruction: `aese` and
@@ -254,6 +259,15 @@ The others are from x86-64:
 | `seq 20000 \| sort -r \| gzip` | 494 ms | 229 ms | −54% |
 | `seq`, `grep`, `sed` | 785 ms | 337 ms | −57% |
 | 200 times `/bin/true` | 121 ms | 114 ms | −5% |
+
+A program in Go is full of atomic instructions (medians of four to six runs, x86-64):
+
+| In a Go program | `jit` | Atomics interpreted | `jit-direct` |
+| --- | --- | --- | --- |
+| 20 million times `atomic.AddInt64` | 72 ms | 387 ms | 47 ms |
+| 5 million times `Lock` and `Unlock` | 59 ms | 197 ms | 39 ms |
+| 300,000 values through a channel | 1174 ms | 528 ms | 442 ms |
+| 200,000 slices of up to 4 kB | 755 ms | 538 ms | 336 ms |
 
 | In `python:3.13-slim` (medians of 28 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |
