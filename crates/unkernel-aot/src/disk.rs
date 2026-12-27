@@ -3,8 +3,12 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::layer::LayerDisk;
+use crate::snapshot::Disk;
 
 /// A disk. Requests are made one at a time, on the machine's thread, which they
 /// block; they are within [`size`](Self::size).
@@ -20,6 +24,52 @@ pub trait BlockDevice: Send {
     /// Makes the writes so far durable.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// A disk of a machine.
+pub(crate) enum Attached {
+    /// What [`Command::layer`](crate::Command::layer) is about.
+    Layer(LayerDisk),
+    Other(Box<dyn BlockDevice>),
+}
+
+impl Attached {
+    /// What a snapshot has to know of it.
+    pub fn describe(&mut self) -> io::Result<Disk> {
+        let stamp = match self {
+            Self::Layer(layer) => layer.stamp(),
+            Self::Other(_) => 0,
+        };
+        Disk::new(&mut **self, stamp)
+    }
+
+    /// The same, for a snapshot that is made now.
+    pub fn save(&mut self) -> io::Result<Disk> {
+        if let Self::Layer(layer) = self {
+            layer.mark()?;
+        }
+        self.flush()?;
+        self.describe()
+    }
+}
+
+impl Deref for Attached {
+    type Target = dyn BlockDevice;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Layer(layer) => layer,
+            Self::Other(disk) => disk.as_ref(),
+        }
+    }
+}
+
+impl DerefMut for Attached {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Layer(layer) => layer,
+            Self::Other(disk) => disk.as_mut(),
+        }
     }
 }
 

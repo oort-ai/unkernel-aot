@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use corosensei::stack::DefaultStack;
+use corosensei::stack::{DefaultStack, Stack};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use unkernel_kernel::{Kernel, Trap};
 
@@ -27,6 +27,20 @@ use crate::Exit;
 /// unwind information, until it is done with that function. The largest of the kernel has more
 /// than 1100.
 const STACK_SIZE: usize = if cfg!(target_vendor = "apple") { 16 << 20 } else { 1 << 20 };
+
+/// How much of it the kernel's own functions can use. If they call each other any deeper,
+/// that is a trap. A signal, from the guard page, would end the whole process.
+///
+/// What is left is for the trap to unwind the stack, for host calls, for a frame of compiled
+/// code, which has up to 64 KiB, and for one function of the kernel that does not check.
+/// Booting and all that the tests do takes less than 16 KiB.
+pub const KERNEL_STACK: usize = STACK_SIZE / 2;
+
+/// How many tasks one processor can have. Each has memory of the host for its stack, and
+/// mappings, of which Linux gives a process 65530 by default. A kernel that is as it should
+/// be stops earlier, because each task takes some of the guest's memory, but not one that
+/// makes them up. Only a guest with more than 2 GiB could have more.
+const MAX_TASKS: usize = 16 << 10;
 
 /// Stacks kept for the next task.
 const MAX_FREE_STACKS: usize = 32;
@@ -113,20 +127,32 @@ impl Drop for Fiber {
 }
 
 /// Runs the kernel until the machine ends. `first` is the code of the first task:
-/// [`Kernel::start`] or another function that does not return.
-pub fn run(kernel: Kernel, current: &Current, first: impl FnOnce(&mut Kernel) + 'static) -> Exit {
+/// [`Kernel::start`] or another function that does not return. Each task can use `room` of its
+/// stack: see [`KERNEL_STACK`].
+pub fn run(
+    kernel: Kernel,
+    current: &Current,
+    room: usize,
+    first: impl FnOnce(&mut Kernel) + 'static,
+) -> Exit {
+    assert!(room <= KERNEL_STACK);
     // Every fiber has the kernel borrowed on its stack, so it is shared by raw
     // pointer. They never run at the same time, and a fiber is only left inside
     // `suspend`, an opaque call that the kernel's address has escaped to: no
     // instance field or guest memory is cached across it.
     let kernel = Box::into_raw(Box::new(kernel));
-    let exit = schedule(kernel, current, first);
+    let exit = schedule(kernel, current, room, first);
     // SAFETY: `schedule` has dropped all fibers.
     drop(unsafe { Box::from_raw(kernel) });
     exit
 }
 
-fn schedule(kernel: *mut Kernel, current: &Current, first: impl FnOnce(&mut Kernel) + 'static) -> Exit {
+fn schedule(
+    kernel: *mut Kernel,
+    current: &Current,
+    room: usize,
+    first: impl FnOnce(&mut Kernel) + 'static,
+) -> Exit {
     let mut free: Vec<DefaultStack> = Vec::new();
     let mut parked: HashMap<i64, Fiber> = HashMap::new();
     let recycle = |free: &mut Vec<DefaultStack>, fiber: Fiber| {
@@ -140,9 +166,23 @@ fn schedule(kernel: *mut Kernel, current: &Current, first: impl FnOnce(&mut Kern
         None => DefaultStack::new(STACK_SIZE),
     };
 
+    // The kernel, for a task that starts on this stack. Nothing that a task owns is ever
+    // dropped, so what it runs is not in a box.
+    let on = move |stack: &DefaultStack| {
+        let limit = stack.base().get() - room;
+        move || {
+            // SAFETY: see `run`.
+            let kernel = unsafe { &mut *kernel };
+            kernel.set_stack_limit(limit);
+            kernel
+        }
+    };
+
     let mut running = match new_stack(&mut free) {
-        // SAFETY: see `run`.
-        Ok(stack) => Fiber::new(stack, current.clone(), move |_| unsafe { first(&mut *kernel) }),
+        Ok(stack) => {
+            let kernel = on(&stack);
+            Fiber::new(stack, current.clone(), move |_| first(kernel()))
+        }
         Err(e) => return Exit::Trap(format!("cannot allocate a task's stack: {e}")),
     };
     let mut from = 0;
@@ -169,11 +209,14 @@ fn schedule(kernel: *mut Kernel, current: &Current, first: impl FnOnce(&mut Kern
             if let Some(fiber) = parked.remove(&next) {
                 recycle(&mut free, fiber);
             }
+            if parked.len() >= MAX_TASKS {
+                return Exit::Trap("the kernel has too many tasks".into());
+            }
             match new_stack(&mut free) {
-                // SAFETY: see `run`.
-                Ok(stack) => Fiber::new(stack, current.clone(), move |prev| unsafe {
-                    (*kernel).ret_from_fork(prev, next);
-                }),
+                Ok(stack) => {
+                    let kernel = on(&stack);
+                    Fiber::new(stack, current.clone(), move |prev| kernel().ret_from_fork(prev, next))
+                }
                 Err(e) => return Exit::Trap(format!("cannot allocate a task's stack: {e}")),
             }
         } else {

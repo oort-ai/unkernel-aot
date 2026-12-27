@@ -46,6 +46,8 @@ pub const CACHED_FOR: Duration = Duration::from_millis(1050);
 const MAX_FIDS: usize = 16384;
 const MAX_OPEN: usize = 256;
 const MAX_PATH: usize = 4096;
+/// The protocol's limit for the names of one `Twalk`.
+const MAX_NAMES: u16 = 16;
 
 // Flags of the guest's `open`, `unlinkat` and `chmod`, which are those of Linux on
 // AArch64.
@@ -552,6 +554,9 @@ impl Session {
     fn walk(&mut self, share: &Share, r: &mut Reader, out: &mut Writer) -> Result<(), Errno> {
         let from = self.fid(r)?;
         let (number, count) = (r.u32()?, r.u16()?);
+        if count > MAX_NAMES {
+            return Err(Errno::INVAL);
+        }
         let (mut path, start) = (from.path.clone(), from.qid);
         let mut qids = Vec::new();
         for i in 0..count {
@@ -584,12 +589,21 @@ impl Session {
         if from.as_os_str().is_empty() {
             return Err(Errno::BUSY);
         }
-        share.dir.rename(&from, &share.dir, &to)?;
-        for fid in self.fids.values_mut() {
+        let mut moved = Vec::new();
+        for (number, fid) in &self.fids {
             if let Ok(rest) = fid.path.strip_prefix(&from) {
                 // Joining an empty path would add a slash.
-                fid.path = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                let path = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                // One directory can be moved below another any number of times.
+                if path.as_os_str().len() > MAX_PATH {
+                    return Err(Errno::NAMETOOLONG);
+                }
+                moved.push((*number, path));
             }
+        }
+        share.dir.rename(&from, &share.dir, &to)?;
+        for (number, path) in moved {
+            self.fids.get_mut(&number).expect("it was just there").path = path;
         }
         Ok(())
     }

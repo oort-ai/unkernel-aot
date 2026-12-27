@@ -154,7 +154,8 @@ let out = image.command_with(["curl", "--version"])?.layer("curl.layer").output(
 ```
 
 The layer only has the differences, so it needs the same image each time. One machine at a
-time can use it. It takes about 5 ms more to boot.
+time can use it, and `Layer::clone_to` makes a copy for another one. It takes about 5 ms more
+to boot.
 
 `Command::terminal` runs the program on a terminal, like `docker run -t`, instead of with
 pipes. Shells then have a prompt and job control:
@@ -195,8 +196,9 @@ Programs can also export files without a name (`memfd_create`), by the ioctl of
 `/dev/kwshm`, which gives them a number for `shm.open_id`.
 
 The guest can reach what you give it and nothing else. Its memory is one buffer,
-and every access to it is bounds-checked; a kernel that goes wrong ends as
-`Exit::Trap`.
+and every access to it is bounds-checked; a kernel that goes wrong, or calls itself
+without an end, ends as `Exit::Trap`. That takes a program that unwinds: with
+`panic = "abort"`, a trap ends the whole process.
 
 ### Snapshots
 
@@ -220,6 +222,25 @@ shell takes 12 ms instead of 40.
 the guest, so treat the file like the secrets in it. Network connections do not
 survive. Files in shared directories are not part of it: the program goes on with those
 that are there when it is restored.
+
+A program with a [layer](#api) is saved by `Child::suspend`, which also ends it, so that the
+layer stays as it was at that moment. Each restored program then gets a copy of its own:
+
+```rust
+let base = Layer::new("base.layer");
+let mut child = command.layer(base.clone()).spawn()?;
+// When it has installed what is needed, and is ready:
+let ready = child.suspend()?;
+
+for i in 0..10 {
+    let layer = base.clone_to(format!("{i}.layer"))?;
+    children.push(Command::restore(&ready).image(image.clone()).layer(layer).spawn()?);
+}
+```
+
+On btrfs, XFS and APFS, the copies share their blocks until they change, and are made at
+once. Elsewhere, what was written is copied. A layer that has changed since does not fit the
+snapshot any more, and is refused.
 
 `Machine::snapshot` does the same for a machine, and `Machine::suspend` for one with
 disks that it writes to.
@@ -246,6 +267,20 @@ there to make attacks harder:
 |---|---|
 | By default | 0.52 s |
 | With fixed addresses | 0.26 s |
+
+Each machine first interprets a program, to find out what is worth compiling. If you run the
+same ones again and again, give all of them a `JitProfile`. Then only the first has to:
+
+```rust
+let profile = JitProfile::new();
+let command = command.jit(true).fixed_addresses(true).jit_profile(&profile);
+```
+
+It takes `fixed_addresses`, or machines that are [restored](#snapshots) from the same snapshot,
+because code is only known again at the same address. It saves
+[about a tenth of a short run](docs/design.md#what-earlier-machines-found-out), and nothing for
+programs that run long. The profile lives as long as your process, and has no compiled code
+in it.
 
 `jit-direct` instead of `jit` takes another half off most programs, but is younger, and
 [an experiment](docs/design.md#without-the-modules).
@@ -311,13 +346,15 @@ on x86-64 should work but are untested; Windows on AArch64 is
   on Windows, the guest cannot create symbolic links there either.
 - **IPv6** in the guest. The kernel that `unkernel` ships is built without it, so programs
   that insist on it fail, and one cannot connect to an IPv6 address, only to a name.
-- **Snapshots** of programs on a terminal, or with a layer.
+- **Snapshots** of programs on a terminal.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.
-- **A native stack overflow in the kernel ends the host process.** Each kernel
-  task has 1 MiB of native stack (16 on macOS) with a guard page. Linux bounds its own stack
-  use, but nothing here proves that a hostile guest cannot reach the guard, so
-  do not treat this as a hardened sandbox yet.
+- **Proof as a sandbox.** What a guest can do to the host is
+  [limited, and tested](docs/design.md#what-a-hostile-guest-can-do), but nobody else has
+  looked for holes yet. A kernel that a guest has taken over can also keep a processor busy
+  so that `stop`, a timeout, and dropping the `Machine` wait for it without an end. For
+  guests that you do not trust, use a process that you can kill, with limits of its own,
+  and leave `jit` out.
 
 ## Licence
 

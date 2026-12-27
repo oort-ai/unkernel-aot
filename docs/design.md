@@ -118,7 +118,8 @@ which knows nothing of the kernel, and uses `wasmparser` for validation only.
   left, kwemu goes on interpreting.
 - **The modules are not trusted.** They come out of the guest's memory. Each one is
   validated. The time and memory to compile one grow with its size, which is at most
-  64 KiB, and a frame has at most 64 KiB.
+  64 KiB, and a frame has at most 64 KiB. Tests change random bytes of modules, and see that
+  what is still valid stays within the memory, right up to its end.
 - **Bounds checks stay.** Most accesses are at a bounded distance from two arguments,
   the addresses of the guest's registers and of kwemu's state. These are checked
   once, at the start. If an argument is too close to the end of the memory, the code
@@ -277,7 +278,8 @@ is not there: the host uses its code instead. The kernel itself is the same.
   and where it calls the interpreter: other registers for the arguments, a fifth one on the
   stack, and more registers that belong to the caller.
 - **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
-  bounds check after kwemu's own lookup of the address.
+  bounds check after kwemu's own lookup of the address. A test fills kwemu's tables with
+  addresses around the end of the memory.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
   Some of the programs are all about infinities, NaNs and what is close to a limit.
 
@@ -398,6 +400,59 @@ these did not help:
 What is left is mostly that a region writes the guest's registers to memory at its end, and the
 next one reads them again.
 
+### What earlier machines found out
+
+Each machine starts without compiled code. The obvious way to help one that runs the same
+programs as another is to keep the code. But that would save little, because compiling is quick:
+
+| Of the time of a run | `jit` | `jit-direct` |
+| --- | --- | --- |
+| Shell loop, 20,000 turns | 20 of 905 ms | 9 of 390 ms |
+| `awk`, 20,000 turns | 7 of 344 ms | 3 of 170 ms |
+| `seq 20000 \| sort -r \| gzip` | 18 of 552 ms | 5 of 240 ms |
+
+It would also have a price. The code has addresses of its machine in it, and the numbers of
+kwemu's operations. These are in the modules too, so that only a quarter to a half of those are the same
+the next time, even at the same addresses. And machines would have to trust code that is there
+because of another guest.
+
+What takes longer is to find out what to compile: a block is interpreted until 16,384 instructions
+have run in it, or 65,536 with modules. A machine [knows what it compiled itself](#code-that-is-known),
+but the next one starts with nothing, unless it is restored from a snapshot. So a `JitProfile` ([`profile.rs`](../crates/unkernel-aot/src/profile.rs))
+keeps that, and no code. When kwemu is about to have a block compiled, its fingerprint
+goes there: a hash of its instructions and their address. When kwemu has decoded a block that the
+machine itself does not know, the host looks there. If the profile knows the fingerprint, the block
+only has to run 2048 instructions, or 8192 with modules, which is the same eighth.
+
+- **Not at once.** kwemu compiles blocks together that go on in each other, and has to have seen
+  them for that.
+- **Once for each block and processor.** After that, it is up to what the machine itself knows.
+- **Only at the same address.** We tried it without addresses, when machines did not know their own
+  code yet: programs at random ones gained nothing.
+- **Nothing depends on it being right.** A wrong or missing fingerprint only changes when a
+  block is compiled. The compiler reads the guest's memory as always.
+- **It is bounded**, as guests decide what goes there: two generations of 65,536 fingerprints, of
+  which the older one is dropped when the newer one is full.
+
+| With a boot, or restored (medians, x86-64) | `jit` | With a profile | `jit-direct` | With a profile |
+| --- | --- | --- | --- | --- |
+| Boot, `true`, power off | 45 ms | 44 ms | 51 ms | 52 ms |
+| 200 times `/bin/true` | 119 ms | 111 ms | 128 ms | 114 ms |
+| Shell loop, 2,000 turns | 271 ms | 240 ms | 115 ms | 102 ms |
+| The same in a restored shell | 201 ms | 198 ms | 79 ms | 69 ms |
+| Shell loop, 20,000 turns | 1296 ms | 1272 ms | 518 ms | 470 ms |
+| `awk`, 20,000 turns | 561 ms | 558 ms | 189 ms | 196 ms |
+| `seq 20000 \| sort -r \| gzip` | 648 ms | 634 ms | 279 ms | 263 ms |
+| `sha256sum` of 8 MiB | 484 ms | 493 ms | 243 ms | 245 ms |
+| `json` in a restored Python | 175 ms | 173 ms | 87 ms | 88 ms |
+
+All have fixed addresses, except for the restored ones. The runs with and without took turns, for 7 s
+each, so the slow ones ran only 5 to 8 times, on a host that was not quiet: differences of 5% are
+noise. The short shell loop took 11 to 17% less with `jit-direct` each time that we measured. Before
+machines knew their own code, a profile took almost half off it, but that is now mostly there
+without one. At random addresses, a profile does not help: 200 processes took from 4% less to 12%
+more.
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's
@@ -408,6 +463,33 @@ the machine's own state.
 
 Drivers of devices that we do not have answer `-ENODEV` to `init`. If the kernel
 calls one of their other functions all the same, the machine ends with a trap.
+
+### What a hostile guest can do
+
+A program in the guest may find a way into its kernel. So what the kernel passes to host
+calls can be anything, and the host may not do more for it than for a kernel that is as it
+should be. Every address is checked. What takes memory of the host has a limit:
+
+| | |
+|---|---|
+| Native stacks | Half of each is for the kernel, and then it traps: see [Tasks](#tasks). 16384 for each processor. |
+| One read or write of files | 1024 buffers, 16 MiB to the console. Copied by at most 1 MiB, like all of a disk's requests. |
+| Random bytes, what to wait for, open files | 1 MiB and 64 in one call, 16 files. |
+| Frames of the network | 64 KiB each. 1024 may wait for the network, or 16 MiB. |
+| Vsock | 256 KiB for each connection and direction. 1024 packets may wait for the guest, which decides how small they are: with more, a single write could become 256 thousand. |
+| Shared directories | Files and messages have limits. A path has 4096 bytes, also if directories move below each other. |
+| Shared memory | 4096 files, which have the guest's pages twice at most, all together. |
+| Snapshots | One map with a bit for each page. |
+| Compiled code | Modules of 64 KiB, and 32 MiB of code. |
+
+These are for each machine. The stacks are the most by far: with all of them used, they take
+16 GiB, though Linux itself stops much earlier, because each task takes some of the guest's
+memory.
+
+**A loop is not interrupted.** Interrupts are the kernel's to look for, so one that does not,
+and makes no host calls, runs for ever, and the machine's thread with it. wasm2rs can count
+turns, but that would cost all guests some time. Those who need this can have a process for
+each machine, and kill it.
 
 ## Tasks
 
@@ -426,6 +508,17 @@ scheduler, which resumes `next`, or starts it on a new stack.
 Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB. On macOS, it is
 16 MiB: a trap unwinds the kernel, and the unwinder there takes 5 MiB for its largest function. Only
 pages that are used take memory.
+
+**The end of the stack is a trap.** Linux bounds its own recursion, but a guest that has found a
+hole in it need not. The guard page turns that into a signal, which ends the host's process.
+So `build.rs` has each function that calls others compare the stack pointer with the limit of
+the task first, and so does the way into [compiled code](#compiling-guest-code), which can call
+itself as well. The limit is at half of the stack. The other half is for what does not check:
+the functions that call none (the largest of all has a frame of 2 KiB), host calls, compiled
+code, whose frames have up to 64 KiB, and the unwinder. wasm2rs has a limit for the depth of
+calls, but it counts for each thread, on which we have many stacks, and a task that ends never
+returns from its calls. In `cargo run --release --example bench`, the checks cost less
+than what changes from one build to the next, which is up to 17% for a loop in awk.
 
 All fibers hold the same `&mut Instance` on their stacks, though only one runs at
 a time. Rust's aliasing model does not bless that. It holds in practice because a
@@ -544,7 +637,7 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   64 blocks. The first one has the digest of an image, as its UUID; for other disks,
   this is no proof. A machine that can write to
   a disk has to end with its snapshot, because the kernel has parts of the file
-  system in memory, which must match the disk.
+  system in memory, which must match the disk. For [layers](#layers), we can tell.
 - **Network** connections end, since the sockets on the host cannot be saved. The new
   stack does not know them, and answers with a reset. The guest may be waiting for
   data and not send anything, so we send it something that does not fit first.
@@ -552,7 +645,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
-- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known).
+- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known). A
+  [profile](#what-earlier-machines-found-out) can add what other machines compiled.
   The kernel asks again whether there is a compiler, so builds with and without the feature `jit` can read each other's. With and
   without `smp`, they cannot: that is another kernel.
 
@@ -796,5 +890,19 @@ The guest's changes go to the upper directory of an overlay. That is in memory, 
 - **It is locked**, as two kernels with the same ext4 would destroy it. The lock ends with the
   machine, however that ends. After a crash, ext4's journal takes care: we killed processes that were
   writing, and all that the guest had synced was there.
+- **A snapshot needs the layer as it was.** The guest does not have to write anything out for that: its
+  requests are done when the call returns, so once all tasks are parked, its memory and the file
+  together are exact. But if the file has changed since, the kernel would go on with an ext4 that is
+  not there any more, and destroy it. 64 blocks of 8 GiB would not tell. So the file gets a random
+  number when the program is suspended, and loses it before the next write, whoever makes that. It
+  is in the first bytes, which ext4 leaves to boot loaders. The guest has them in its cache with the
+  superblock, so it reads zeros there, and what it writes there is dropped. After a power failure of
+  the host, the number can be there although a write was not lost: to sync it would cost each
+  restored program some milliseconds.
+- **Copies share blocks** where the host can do that: `FICLONE` on Linux, `clonefile` on macOS.
+  Otherwise, we copy what is not a hole. Windows is not asked where those are, so all of the file is
+  read there, but zeros are not written. The first block comes last, so that half a copy is not taken
+  for a layer.
 
-It adds 5 ms to a boot, and 10% to writing 200 MB.
+It adds 5 ms to a boot, and 10% to writing 200 MB. A copy takes 0.2 ms on btrfs, and a shell
+that was restored with it has answered after 10 ms.

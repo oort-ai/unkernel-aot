@@ -9,8 +9,9 @@
 //! 3. Drop code that cannot run here (see `STUBS`).
 //! 4. Transpile.
 //! 5. Make the code use the memory in `src/memory.rs`.
-//! 6. With the feature `jit`, let the host replace functions (see `jit_hooks`).
-//! 7. Generate the `Imports` implementation for the concrete `Host` type.
+//! 6. Make functions check that there is stack left (see `check_stack`).
+//! 7. With the feature `jit`, let the host replace functions (see `jit_hooks`).
+//! 8. Generate the `Imports` implementation for the concrete `Host` type.
 //!
 //! With the feature `smp`, all of this is done with another kernel, which the module
 //! carries as a patch (see `smp_patch`).
@@ -170,14 +171,14 @@ fn main() {
     let generated = fs::read_to_string(dir.join("lib.rs")).unwrap();
     let accessors = accessors(&generated);
     let generated = own_memory(&generated, smp);
-    let mut hooks = 0;
+    let (mut hooks, mut checked) = (0, 0);
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.file_name().unwrap().to_str().unwrap().starts_with("funcs_") {
             let source = fs::read_to_string(&path).unwrap();
             // It would leave the copies that `cache_memory` makes dangling.
             assert!(!source.contains("memory_grow"), "the kernel grows its memory");
-            let mut source = cache_memory(&source, &accessors);
+            let mut source = check_stack(&cache_memory(&source, &accessors), &mut checked);
             if smp {
                 hook(&mut source, module.relax, "__inst.imports.relax();");
             }
@@ -191,15 +192,22 @@ fn main() {
         }
     }
     assert_eq!(hooks, 2 * usize::from(jit && is_known), "the kernel has another JIT");
+    // Most of them call others. If wasm2rs writes that in another way, none would.
+    assert!(checked > 10_000, "only {checked} functions check the stack");
     let with_cached = generated.replacen(
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn cached(&self) -> crate::Memory<'static>;\n    \
+         fn stack(&self);\n    \
          fn relax(&mut self);\n    \
          fn wait(&mut self, addr: u64, expected: u64, width: usize, timeout: i64) -> i32;\n    \
          fn notify(&mut self, addr: u64, count: u32) -> i32;\n",
         1,
     );
     assert_ne!(with_cached, generated, "no Imports trait");
+    // `Kernel` sets something there.
+    let field = "    imports: H,\n";
+    assert_eq!(with_cached.matches(field).count(), 1, "wasm2rs changed its instance");
+    let with_cached = with_cached.replacen(field, "    pub(crate) imports: H,\n", 1);
     let library = if jit { jit_hooks(&with_cached, &module, &out) } else { with_cached };
     fs::write(dir.join("lib.rs"), library).unwrap();
     fs::write(out.join("host_impl.rs"), host_impl(&generated, smp, if jit { JIT_ON } else { JIT_OFF }))
@@ -248,7 +256,8 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
          self.{name}(f, a0, a1, a2, a3)\n    }}\n\n    \
          pub fn {name}{signature}        \
          if let Some(code) = self.imports.compiled(f) {{\n            \
-         self.imports.entered(a0);\n            \
+         self.imports.stack();\n            \
+             self.imports.entered(a0);\n            \
          return crate::jit::enter(self, code, [a0, a1, a2, a3]);\n        }}\n{after}"
     );
     hooked.replacen(
@@ -517,6 +526,39 @@ fn cache_memory(source: &str, accessors: &[&str]) -> String {
     out
 }
 
+/// Makes functions that call others trap if little is left of the stack.
+///
+/// Those that do not are left out: each has one frame at most on top of one that was
+/// checked, and what is left is enough for that. So every recursion is checked, however the
+/// functions find each other.
+fn check_stack(source: &str, checked: &mut usize) -> String {
+    let calls = |body: &str| {
+        let direct = body.match_indices("func").any(|(i, _)| {
+            let rest = &body[i + 4..];
+            let name = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            name.len() < rest.len() && name.starts_with('(')
+        });
+        direct || body.contains("call_ref_t")
+    };
+    let mut out = String::with_capacity(source.len() + source.len() / 32);
+    let mut lines = source.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        if !line.starts_with("pub fn func") || !line.ends_with("{\n") {
+            continue;
+        }
+        let start = out.len();
+        while let Some(line) = lines.next_if(|l| *l != "}\n") {
+            out.push_str(line);
+        }
+        if calls(&out[start..]) {
+            out.insert_str(start, "    __inst.imports.stack();\n");
+            *checked += 1;
+        }
+    }
+    out
+}
+
 /// Writes `impl Imports for Host` from the methods of the generated trait.
 fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
@@ -531,6 +573,7 @@ fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
         );
     }
     out.push_str("    #[inline(always)]\n    fn cached(&self) -> Memory<'static> { self.memory }\n");
+    out.push_str("    #[inline(always)]\n    fn stack(&self) { self.check_stack() }\n");
     out.push_str("    #[inline(always)]\n    fn relax(&mut self) { self.relaxed() }\n");
     out.push_str("    fn wait(&mut self, addr: u64, expected: u64, width: usize, timeout: i64) -> i32 { self.waited(addr, expected, width, timeout) }\n");
     out.push_str("    fn notify(&mut self, addr: u64, count: u32) -> i32 { self.notified(addr, count) }\n");
@@ -557,7 +600,9 @@ fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
         let expr = if let Some((_, method)) = expected.iter().find(|(n, _)| *n == name) {
             handled += 1;
             let args: String = args.iter().map(|a| format!(", {a}")).collect();
-            format!("self.calls.{method}(self.memory{args})")
+            // This one also has to do something with the stack that it comes back to.
+            let calls = if *method == "switch_to" { "" } else { "calls." };
+            format!("self.{calls}{method}(self.memory{args})")
         } else if let Some((_, value)) = CONSTANT.iter().chain(jit).find(|(n, _)| *n == name) {
             (*value).to_string()
         } else if name == "unkernel_wasm_dump_stacktrace" {

@@ -14,15 +14,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unkernel_kernel::{Fault, HostCalls, Memory, PAGE_SIZE, Parking, SharedMemory};
 
-#[cfg(feature = "smp")]
-use crate::fiber;
-use crate::fiber::Current;
+use crate::disk::Attached;
+use crate::fiber::{self, Current};
 use crate::net::{self, Link};
 use crate::share::{self, Served};
 use crate::shm;
-use crate::snapshot::{self, Data, Disk, Snapshot};
+use crate::snapshot::{self, Data, Snapshot};
 use crate::vsock::{self, Vsock};
-use crate::{BlockDevice, Error, Exit};
+use crate::{Error, Exit};
 #[cfg(feature = "smp")]
 use unkernel_kernel::Kernel;
 
@@ -34,6 +33,7 @@ mod errno {
     pub const FAULT: i32 = 21;
     pub const INVAL: i32 = 28;
     pub const IO: i32 = 29;
+    pub const NFILE: i32 = 41;
     pub const NOENT: i32 = 44;
     pub const NOTDIR: i32 = 54;
     pub const ROFS: i32 = 69;
@@ -77,6 +77,24 @@ const EXIT_PANIC: i32 = 253;
 /// How much of stderr is kept for a panic's message.
 const STDERR_KEPT: usize = 4096;
 
+// The kernel is not trusted, since programs in the guest may have found a way into it. It has
+// numbers for sizes and counts that are only limited by its memory, and that can name the
+// same memory many times. The following keeps what one call takes of the host's memory far
+// below that, and the call short enough that the machine can be stopped.
+
+/// How much is copied at a time.
+const CHUNK: usize = 1 << 20;
+/// How many buffers a read or write can have, like Linux's `IOV_MAX`.
+const MAX_IOVECS: usize = 1024;
+/// How much is written to the console at once. The caller is told if that is less.
+const MAX_CONSOLE_WRITE: usize = 16 << 20;
+/// What the kernel can wait for at once: it has a clock and the console.
+const MAX_SUBSCRIPTIONS: usize = 64;
+/// How many random bytes it gets at once.
+const MAX_RANDOM: usize = 1 << 20;
+/// How many files it can have open. It needs one more than there are at the start.
+const MAX_FDS: usize = 16;
+
 /// Whether someone waits for a snapshot.
 #[derive(Default)]
 enum Request {
@@ -86,6 +104,9 @@ enum Request {
         /// Whether the machine is to end with it.
         last: bool,
         reply: Sender<Answer>,
+        /// How often the guest has said that it could not stop. After the last attempt,
+        /// nobody listens to that.
+        failed: u32,
     },
     /// There will not be any.
     Ended,
@@ -193,7 +214,7 @@ impl Shared {
         let (reply, answers) = mpsc::channel();
         match &mut *self.request() {
             Request::Ended => return Err(ended()),
-            request => *request = Request::Waiting { last, reply },
+            request => *request = Request::Waiting { last, reply, failed: 0 },
         }
         let give_up = Instant::now() + SNAPSHOT_TIMEOUT;
         let mut failed = 0;
@@ -312,12 +333,16 @@ pub struct Common {
     clock: Duration,
     /// How many processors there are to be.
     pub cpus: usize,
+    /// How much stack a task of the kernel can use.
+    pub kernel_stack: usize,
     /// The machine goes on from a snapshot.
     pub restored: bool,
     /// The threads of all but the first.
     pub threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     #[cfg(feature = "jit")]
     pub jit: Option<crate::jit::Start>,
+    #[cfg(feature = "jit")]
+    pub jit_profile: Option<crate::JitProfile>,
 }
 
 impl Common {
@@ -329,10 +354,13 @@ impl Common {
             started: Instant::now(),
             clock,
             cpus: 1,
+            kernel_stack: fiber::KERNEL_STACK,
             restored: false,
             threads: Arc::default(),
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
         }
     }
 
@@ -353,9 +381,11 @@ impl Common {
             let current = host.current.clone();
             let exit = match Kernel::another(common.memory, Box::new(host)) {
                 Some(kernel) if common.restored => {
-                    fiber::run(kernel, &current, move |kernel| kernel.resume_cpu(idle))
+                    fiber::run(kernel, &current, common.kernel_stack, move |kernel| kernel.resume_cpu(idle))
                 }
-                Some(kernel) => fiber::run(kernel, &current, move |kernel| kernel.start_cpu(idle)),
+                Some(kernel) => {
+                    fiber::run(kernel, &current, common.kernel_stack, move |kernel| kernel.start_cpu(idle))
+                }
                 None => Exit::Trap("the kernel starts a processor too early".into()),
             };
             common.shared.end(exit);
@@ -374,7 +404,7 @@ pub struct HostState {
     /// NUL-terminated.
     args: Vec<Vec<u8>>,
     initrd: Vec<u8>,
-    disks: Vec<Box<dyn BlockDevice>>,
+    disks: Vec<Attached>,
     fds: BTreeMap<i32, Fd>,
     /// The bits of the others that the first one has started.
     #[cfg(feature = "smp")]
@@ -386,7 +416,7 @@ pub struct HostState {
 
 impl HostState {
     /// The first processor.
-    pub fn new(common: Common, cmdline: &str, initrd: Vec<u8>, disks: Vec<Box<dyn BlockDevice>>) -> Self {
+    pub fn new(common: Common, cmdline: &str, initrd: Vec<u8>, disks: Vec<Attached>) -> Self {
         Self {
             common,
             cpu: 0,
@@ -451,23 +481,31 @@ impl HostState {
         n: i32,
     ) -> Result<Result<u32, i32>, Fault> {
         let mut total = 0;
-        for i in 0..n as u32 as usize {
-            let (at, len) = iovec(mem, iovs, i)?;
-            let data = mem.read_vec(at, len)?;
-            let mut console = self.common.console();
-            let Console { sink, stderr } = &mut *console;
-            match self.fds.get(&fd) {
-                Some(Fd::Stdout) => sink(&data),
-                Some(Fd::Stderr) => {
-                    stderr.extend_from_slice(&data);
-                    let excess = stderr.len().saturating_sub(STDERR_KEPT);
-                    stderr.drain(..excess);
-                }
-                _ => return Ok(Err(errno::BADF)),
-            }
-            total += data.len() as u32;
+        if addr(n) > MAX_IOVECS {
+            return Ok(Err(errno::INVAL));
         }
-        Ok(Ok(total))
+        for i in 0..addr(n) {
+            let (at, len) = iovec(mem, iovs, i)?;
+            mem.check(at, len)?;
+            let len = len.min(MAX_CONSOLE_WRITE - total);
+            // Also once if there is nothing, for the error.
+            for done in (0..len.max(1)).step_by(CHUNK) {
+                let data = mem.read_vec(at + done, (len - done).min(CHUNK))?;
+                let mut console = self.common.console();
+                let Console { sink, stderr } = &mut *console;
+                match self.fds.get(&fd) {
+                    Some(Fd::Stdout) => sink(&data),
+                    Some(Fd::Stderr) => {
+                        stderr.extend_from_slice(&data);
+                        let excess = stderr.len().saturating_sub(STDERR_KEPT);
+                        stderr.drain(..excess);
+                    }
+                    _ => return Ok(Err(errno::BADF)),
+                }
+            }
+            total += len;
+        }
+        Ok(Ok(total as u32))
     }
 
     fn try_fd_read(
@@ -478,7 +516,10 @@ impl HostState {
         n: i32,
     ) -> Result<Result<u32, i32>, Fault> {
         let mut total = 0;
-        for i in 0..n as u32 as usize {
+        if addr(n) > MAX_IOVECS {
+            return Ok(Err(errno::INVAL));
+        }
+        for i in 0..addr(n) {
             let (at, len) = iovec(mem, iovs, i)?;
             mem.check(at, len)?;
             let got = match self.fds.get_mut(&fd) {
@@ -517,12 +558,10 @@ impl HostState {
         n: i32,
         nevents: i32,
     ) -> Result<i32, Fault> {
-        let n = n as u32 as usize;
-        if n == 0 {
+        let n = addr(n);
+        if !(1..=MAX_SUBSCRIPTIONS).contains(&n) {
             return Ok(errno::INVAL);
         }
-        // Checks the whole array, so that `n` is sane.
-        mem.check(addr(subs), n.checked_mul(SUB_SIZE).ok_or(Fault)?)?;
         let subs = (0..n)
             .map(|i| self.subscription(mem, addr(subs) + SUB_SIZE * i))
             .collect::<Result<Vec<_>, _>>()?;
@@ -640,8 +679,7 @@ impl HostState {
         }
         let mut disks = Vec::new();
         for disk in &mut self.disks {
-            disk.flush()?;
-            disks.push(Disk::new(disk.as_mut())?);
+            disks.push(disk.save()?);
         }
         // Before anything here is locked, because it waits for their threads.
         let served = self.common.shared.shares.get().map_or(&[][..], |served| served);
@@ -696,20 +734,27 @@ impl HostState {
                 return Ok(-EIO);
             }
             mem.check(at, len)?;
-            self.buffer.resize(len.max(self.buffer.len()), 0);
-            let data = &mut self.buffer[..len];
-            if op == block::OP_READ {
-                if disk.read_at(offset, data).is_err() {
+            for done in (0..len).step_by(CHUNK) {
+                // All of a disk can be a single request.
+                if self.common.shared.is_over() {
                     return Ok(-EIO);
                 }
-                mem.write(at, data)?;
-            } else {
-                mem.read(at, data)?;
-                if disk.write_at(offset, data).is_err() {
-                    return Ok(-EIO);
+                let (at, len) = (at + done, (len - done).min(CHUNK));
+                self.buffer.resize(len.max(self.buffer.len()), 0);
+                let data = &mut self.buffer[..len];
+                if op == block::OP_READ {
+                    if disk.read_at(offset, data).is_err() {
+                        return Ok(-EIO);
+                    }
+                    mem.write(at, data)?;
+                } else {
+                    mem.read(at, data)?;
+                    if disk.write_at(offset, data).is_err() {
+                        return Ok(-EIO);
+                    }
                 }
+                offset += len as u64;
             }
-            offset += len as u64;
         }
         Ok(0)
     }
@@ -835,6 +880,9 @@ impl HostCalls for HostState {
     }
 
     fn net_send(&mut self, mem: Memory<'_>, buf: i64, len: i64) -> i64 {
+        if len as u64 > net::MAX_FRAME as u64 {
+            return -i64::from(EINVAL);
+        }
         let Ok(frame) = mem.read_vec(buf as usize, len as usize) else { return -i64::from(EFAULT) };
         if let Some(net) = &self.common.shared.net {
             net.send(&frame);
@@ -862,6 +910,10 @@ impl HostCalls for HostState {
     }
 
     fn vsock_send(&mut self, mem: Memory<'_>, header: i64, data: i64, len: i32) -> i32 {
+        // No connection takes more.
+        if addr(len) > vsock::BUFFER as usize {
+            return -EINVAL;
+        }
         let mut header_bytes = [0; vsock::HEADER];
         let header = mem.read(header as usize, &mut header_bytes);
         // Without data, the pointer means nothing.
@@ -932,12 +984,15 @@ impl HostCalls for HostState {
         pages: i64,
         count: i32,
     ) {
-        // Without any, the pointer means nothing.
-        let pages = if count == 0 { Ok(Vec::new()) } else { mem.read_vec(pages as usize, addr(count) * 4) };
-        if let Some(shm) = &self.common.shared.shm {
-            // If they are wrong, there is no such file.
-            shm.attach(id as u32, flags as u32, size as u64, &pages.unwrap_or_default());
-        }
+        let Some(shm) = &self.common.shared.shm else { return };
+        // Without any, the pointer means nothing. No file has more than all pages.
+        let pages = match addr(count) {
+            0 => Ok(Vec::new()),
+            count if count > mem.len() / shm::PAGE as usize => Err(Fault),
+            count => mem.read_vec(pages as usize, count * 4),
+        };
+        // If they are wrong, there is no such file.
+        shm.attach(id as u32, flags as u32, size as u64, &pages.unwrap_or_default());
     }
 
     fn shm_detach(&mut self, _: Memory<'_>, id: i32) {
@@ -959,16 +1014,19 @@ impl HostCalls for HostState {
             return -EBUSY;
         }
         if result != 0 {
-            let name = mem.read_vec(blocker as usize, 64).unwrap_or_default();
-            let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default());
-            if let Request::Waiting { reply, .. } = &*self.common.shared.request() {
-                let why = format!("the guest's task {name:?} did not stop (error {})", -result);
+            if let Request::Waiting { reply, failed, .. } = &mut *self.common.shared.request()
+                && *failed < SNAPSHOT_ATTEMPTS
+            {
+                *failed += 1;
+                let name = mem.read_vec(blocker as usize, 64).unwrap_or_default();
+                let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default());
+                let why = format!("the guest's task {name:?} did not stop (error {})", result.wrapping_neg());
                 let _ = reply.send(Answer::Running(why));
             }
             return 0;
         }
         let request = std::mem::take(&mut *self.common.shared.request());
-        let Request::Waiting { last, reply } = request else { return -EBUSY };
+        let Request::Waiting { last, reply, .. } = request else { return -EBUSY };
         let answer = match snapshot::free_map(mem, free_map as u64, free_bits as u64) {
             Ok(free) => self.save(mem, &free, last),
             Err(Fault) => return -EFAULT,
@@ -985,6 +1043,9 @@ impl HostCalls for HostState {
     fn random_get(&mut self, mem: Memory<'_>, buf: i32, len: i32) -> i32 {
         if mem.check(addr(buf), addr(len)).is_err() {
             return errno::FAULT;
+        }
+        if addr(len) > MAX_RANDOM {
+            return errno::INVAL;
         }
         let mut bytes = vec![0; addr(len)];
         match getrandom::fill(&mut bytes) {
@@ -1094,6 +1155,9 @@ impl HostCalls for HostState {
         if oflags & DIRECTORY != 0 {
             return errno::NOTDIR;
         }
+        if self.fds.len() >= MAX_FDS {
+            return errno::NFILE;
+        }
         let fd = (4..).find(|fd| !self.fds.contains_key(fd)).unwrap();
         self.fds.insert(fd, Fd::Initrd { pos: 0 });
         wasi(mem.write_u32(addr(opened), fd as u32).map(|()| errno::SUCCESS))
@@ -1128,6 +1192,6 @@ impl HostCalls for HostState {
 
     #[cfg(feature = "jit")]
     fn jit(&mut self, env: unkernel_kernel::jit::Env) -> Option<Box<dyn unkernel_kernel::jit::Compiler>> {
-        self.common.jit?(env, self.common.shared.jit.clone())
+        self.common.jit?(env, self.common.shared.jit.clone(), self.common.jit_profile.clone())
     }
 }

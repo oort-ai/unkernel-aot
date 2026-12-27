@@ -699,8 +699,9 @@ impl Stack {
 
 impl Link {
     /// The frames from the guest, and whether the machine has ended.
-    fn take(&self) -> (Vec<Vec<u8>>, bool) {
+    pub(super) fn take(&self) -> (Vec<Vec<u8>>, bool) {
         let mut queues = self.lock();
+        queues.bytes_to_host = 0;
         (std::mem::take(&mut queues.to_host), queues.down)
     }
 }

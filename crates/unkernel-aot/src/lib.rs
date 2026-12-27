@@ -68,9 +68,12 @@ mod jit;
 mod layer;
 mod machine;
 mod net;
+#[cfg(feature = "jit")]
+mod profile;
 mod share;
 mod shm;
 mod snapshot;
+mod sparse;
 mod terminal;
 mod vsock;
 
@@ -81,6 +84,8 @@ pub use image::Image;
 pub use layer::Layer;
 pub use machine::{Exit, Machine, MachineBuilder};
 pub use net::Network;
+#[cfg(feature = "jit")]
+pub use profile::JitProfile;
 pub use shm::{Shm, ShmFile};
 pub use snapshot::Snapshot;
 pub use unkernel_oci;

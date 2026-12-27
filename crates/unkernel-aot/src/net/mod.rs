@@ -40,6 +40,13 @@ pub type Flow = (u16, SocketAddrV4);
 /// Frames that may wait, in each direction.
 const MAX_QUEUED: usize = 1024;
 
+/// The largest frame that the guest can send: an IP packet cannot be larger. With the size
+/// that `Command` sets, they have a quarter of this.
+pub const MAX_FRAME: usize = 14 + 65535;
+/// What the frames that wait for the host may have together. That is `MAX_QUEUED` of the
+/// usual size.
+const MAX_QUEUED_BYTES: usize = 16 << 20;
+
 /// The cable between the guest's network device and the stack's thread.
 pub struct Link {
     queues: Mutex<Queues>,
@@ -49,6 +56,8 @@ pub struct Link {
 #[derive(Default)]
 struct Queues {
     to_host: Vec<Vec<u8>>,
+    /// The sizes of these.
+    bytes_to_host: usize,
     to_guest: VecDeque<Vec<u8>>,
     /// The stack has more for the guest than there was room for.
     full: bool,
@@ -78,7 +87,9 @@ impl Link {
     pub fn send(&self, frame: &[u8]) {
         let mut queues = self.lock();
         let first = queues.to_host.is_empty();
-        if queues.to_host.len() < MAX_QUEUED {
+        let bytes = queues.bytes_to_host + frame.len();
+        if queues.to_host.len() < MAX_QUEUED && bytes <= MAX_QUEUED_BYTES {
+            queues.bytes_to_host = bytes;
             queues.to_host.push(frame.to_vec());
         }
         drop(queues);
@@ -113,5 +124,24 @@ impl Link {
     pub fn shut_down(&self) {
         self.lock().down = true;
         self.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stack may be slow, or the guest too fast.
+    #[test]
+    fn frames_that_wait_are_limited() {
+        let poll = mio::Poll::new().unwrap();
+        let link = Link::new(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
+        for size in [60, 15_014, MAX_FRAME] {
+            (0..2 * MAX_QUEUED).for_each(|_| link.send(&vec![0; size]));
+            let (frames, _) = link.take();
+            let bytes: usize = frames.iter().map(Vec::len).sum();
+            assert_eq!(frames.len(), MAX_QUEUED.min(MAX_QUEUED_BYTES / size));
+            assert!(bytes <= MAX_QUEUED_BYTES, "{bytes}");
+        }
     }
 }

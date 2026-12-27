@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use unkernel_kernel::MAX_CPUS;
 use unkernel_kernel::{Kernel, PAGE_SIZE, SharedMemory};
 
+use crate::disk::Attached;
 use crate::host::{Common, ConsoleSink, HostState, Shared};
+use crate::layer::LayerDisk;
 use crate::net::{self, Policy, Published};
-use crate::snapshot::{Disk, Snapshot};
+use crate::snapshot::Snapshot;
 use crate::{BlockDevice, Error, Network, Shm, fiber, shm};
 
 /// Room that the kernel needs besides its image and the initramfs.
@@ -54,15 +56,18 @@ pub struct MachineBuilder {
     cmdline: String,
     initrd: Vec<u8>,
     console: ConsoleSink,
-    disks: Vec<Box<dyn BlockDevice>>,
+    disks: Vec<Attached>,
     network: Network,
     shm: bool,
     timeout: Option<Duration>,
     restored: Option<Snapshot>,
     /// Whether that is of a `Child`.
     program: bool,
+    kernel_stack: usize,
     #[cfg(feature = "jit")]
     pub(crate) jit: Option<crate::jit::Start>,
+    #[cfg(feature = "jit")]
+    jit_profile: Option<crate::JitProfile>,
 }
 
 impl MachineBuilder {
@@ -102,7 +107,12 @@ impl MachineBuilder {
 
     /// Attaches a disk: the first is `/dev/wda`, then `/dev/wdb`, up to 16.
     pub fn disk(mut self, disk: impl BlockDevice + 'static) -> Self {
-        self.disks.push(Box::new(disk));
+        self.disks.push(Attached::Other(Box::new(disk)));
+        self
+    }
+
+    pub(crate) fn layer(mut self, layer: LayerDisk) -> Self {
+        self.disks.push(Attached::Layer(layer));
         self
     }
 
@@ -131,6 +141,14 @@ impl MachineBuilder {
     #[cfg(feature = "jit")]
     pub fn jit(mut self, on: bool) -> Self {
         self.jit = on.then_some(crate::jit::start);
+        self
+    }
+
+    /// Compiles sooner what ran often in earlier machines, like
+    /// [`Command::jit_profile`](crate::Command::jit_profile).
+    #[cfg(feature = "jit")]
+    pub fn jit_profile(mut self, profile: &crate::JitProfile) -> Self {
+        self.jit_profile = Some(profile.clone());
         self
     }
 
@@ -209,10 +227,12 @@ impl MachineBuilder {
             let clock = self.restored.as_ref().map_or(Duration::ZERO, |s| s.data().clock_to_restore());
             let mut common = Common::new(for_thread.clone(), memory.clone(), self.console, clock);
             common.cpus = self.cpus;
+            common.kernel_stack = self.kernel_stack;
             common.restored = self.restored.is_some();
             #[cfg(feature = "jit")]
             {
                 common.jit = self.jit;
+                common.jit_profile = self.jit_profile;
             }
             let others = common.threads.clone();
             let host = HostState::new(common, &self.cmdline, self.initrd, self.disks);
@@ -232,7 +252,7 @@ impl MachineBuilder {
                 shm.start(shm_memory, files);
             }
             debug_assert!(kernel.image_end() + floor <= pages * PAGE_SIZE);
-            for_thread.end(fiber::run(kernel, &current, first));
+            for_thread.end(fiber::run(kernel, &current, self.kernel_stack, first));
             // This was the only one that starts them.
             let others = std::mem::take(&mut *others.lock().unwrap_or_else(PoisonError::into_inner));
             for thread in others {
@@ -283,8 +303,11 @@ impl MachineBuilder {
             return config(&format!("it needs {} disks, not {}", expected.len(), self.disks.len()));
         }
         for (i, (disk, expected)) in self.disks.iter_mut().zip(expected).enumerate() {
-            if Disk::new(disk.as_mut())? != *expected {
-                return config(&format!("disk {i} is not as it was"));
+            if disk.describe()? != *expected {
+                return match disk {
+                    Attached::Layer(_) => config("the layer has changed since, or is another one"),
+                    Attached::Other(_) => config(&format!("disk {i} is not as it was")),
+                };
             }
         }
         Ok(())
@@ -330,8 +353,11 @@ impl Machine {
             timeout: None,
             restored: None,
             program: false,
+            kernel_stack: fiber::KERNEL_STACK,
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
         }
     }
 
@@ -457,5 +483,30 @@ impl Drop for Machine {
     fn drop(&mut self) {
         self.shared.stop();
         self.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boot(kernel_stack: usize) -> Exit {
+        let mut builder = Machine::builder().timeout(Duration::from_secs(120));
+        builder.kernel_stack = kernel_stack;
+        let mut machine = builder.spawn().unwrap();
+        machine.write("poweroff -f\n");
+        machine.wait()
+    }
+
+    /// The kernel ends, and not this process. It is the same if it needs too much of a stack
+    /// of the usual size.
+    #[test]
+    fn too_deep_calls_are_a_trap() {
+        // With nothing, the first function traps, and with little, one that others called.
+        for room in [0, 1 << 10, 2 << 10, 3 << 10] {
+            assert_eq!(boot(room), Exit::Trap("call stack exhausted".into()), "{room}");
+        }
+        // There is far more than it needs.
+        assert_eq!(boot(fiber::KERNEL_STACK / 8), Exit::Halt(0));
     }
 }
