@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
+use crate::cache;
 use crate::erofs::Writer;
 use crate::file::{Config, null_is_default, read_trailer, write_trailer};
 use crate::layer::{self, Verified};
@@ -174,10 +175,12 @@ impl Image {
     }
 
     /// Converts the image to a file in the directory `dir`, named after its
-    /// digest, unless it is there already. Returns the file's path.
+    /// digest, unless it is there already. Returns the file's path. [`prune`](crate::prune)
+    /// deletes old ones.
     pub fn cached_in(&self, dir: impl AsRef<Path>) -> Result<PathBuf, Error> {
-        let path = dir.as_ref().join(format!("{}.img", self.digest.replace(':', "-")));
+        let path = dir.as_ref().join(cache::file_name(&self.digest));
         if File::open(&path).is_ok_and(|mut f| read_trailer(&mut f).is_ok()) {
+            cache::touch(&path);
             return Ok(path);
         }
         std::fs::create_dir_all(dir)?;

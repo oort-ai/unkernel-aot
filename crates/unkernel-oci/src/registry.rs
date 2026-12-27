@@ -1,7 +1,8 @@
 //! Pulls from registries, over the OCI distribution API.
 
 use std::io::Read;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -10,6 +11,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body};
 
 use crate::Error;
+use crate::docker::{self, Login};
 use crate::manifest::{Blobs, Descriptor, Image, check_digest, is_digest};
 
 const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, \
@@ -20,12 +22,21 @@ const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, \
 /// Pulls images from registries.
 ///
 /// It asks for no more than the image it is given, anonymously unless it has
-/// [credentials](Self::credentials). It does not read Docker's configuration.
+/// [credentials](Self::credentials), or is told to use
+/// [Docker's](Self::docker_credentials).
 /// `HTTPS_PROXY` and `NO_PROXY` apply, and the system's certificates are trusted.
 #[derive(Clone)]
 pub struct Registry {
     agent: Agent,
-    credentials: Option<(String, String)>,
+    credentials: Credentials,
+}
+
+#[derive(Clone)]
+enum Credentials {
+    None,
+    Given(Login),
+    /// What Docker has, in this directory.
+    Docker(PathBuf),
 }
 
 impl Default for Registry {
@@ -48,13 +59,34 @@ impl Registry {
             .timeout_per_read(Some(Duration::from_secs(60)))
             .user_agent(concat!("unkernel-oci/", env!("CARGO_PKG_VERSION")))
             .build();
-        Self { agent: config.new_agent(), credentials: None }
+        Self { agent: config.new_agent(), credentials: Credentials::None }
     }
 
     /// For registries and images that need a login. They are sent to the
     /// registry of each image, or to the token service that it names.
     pub fn credentials(mut self, user: impl Into<String>, password: impl Into<String>) -> Self {
-        self.credentials = Some((user.into(), password.into()));
+        self.credentials =
+            Credentials::Given(Login::Password { user: user.into(), password: password.into() });
+        self
+    }
+
+    /// Uses the logins that `docker login` has saved, each for its registry: those in
+    /// Docker's `config.json`, or from the credential helpers that this names, which are
+    /// programs that then run. This happens when a registry asks who we are. If there is
+    /// no login for it, we are anonymous.
+    ///
+    /// The file is in `$DOCKER_CONFIG`, or in `.docker` in the user's directory.
+    pub fn docker_credentials(self) -> Self {
+        match docker::directory() {
+            Some(directory) => self.docker_credentials_in(directory),
+            None => self,
+        }
+    }
+
+    /// Like [`docker_credentials`](Self::docker_credentials), with the `config.json` in
+    /// another directory.
+    pub fn docker_credentials_in(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.credentials = Credentials::Docker(directory.into());
         self
     }
 
@@ -67,7 +99,7 @@ impl Registry {
         let digest = reference.version;
         let connection =
             Connection { registry: self.clone(), base: reference.base, repository: reference.repository };
-        let blobs = Remote { connection, authorization: Mutex::new(None) };
+        let blobs = Remote { connection, authorization: Mutex::new(None), login: OnceLock::new() };
         let mut from = Descriptor {
             media_type: String::new(),
             digest,
@@ -148,6 +180,8 @@ struct Remote {
     connection: Connection,
     /// The header that the registry last accepted.
     authorization: Mutex<Option<String>>,
+    /// Once we had to look for it.
+    login: OnceLock<Option<Login>>,
 }
 
 impl Blobs for Remote {
@@ -205,13 +239,33 @@ impl Remote {
         }
     }
 
+    /// Who we are, for this registry.
+    fn login(&self) -> Result<Option<&Login>, Error> {
+        if let Some(login) = self.login.get() {
+            return Ok(login.as_ref());
+        }
+        let Connection { registry, base, .. } = &self.connection;
+        let login = match &registry.credentials {
+            Credentials::None => None,
+            Credentials::Given(login) => Some(login.clone()),
+            Credentials::Docker(directory) => {
+                let host = base.split_once("://").map_or(&**base, |(_, host)| host);
+                docker::login(directory, host)?
+            }
+        };
+        Ok(self.login.get_or_init(|| login).as_ref())
+    }
+
     /// Answers the challenge in a 401 response.
     fn authorize(&self, response: &Response<Body>) -> Result<String, Error> {
         let Connection { registry, base, repository } = &self.connection;
-        let basic = registry
-            .credentials
-            .as_ref()
-            .map(|(user, password)| format!("Basic {}", base64(format!("{user}:{password}").as_bytes())));
+        let login = self.login()?;
+        let basic = match login {
+            Some(Login::Password { user, password }) => {
+                Some(format!("Basic {}", base64(format!("{user}:{password}").as_bytes())))
+            }
+            _ => None,
+        };
         let challenges = response.headers().get_all(header::WWW_AUTHENTICATE);
         let challenges: Vec<&str> = challenges.iter().filter_map(|v| v.to_str().ok()).collect();
         let bearer = challenges.iter().find_map(|c| c.strip_prefix("Bearer ").or(c.strip_prefix("bearer ")));
@@ -223,14 +277,26 @@ impl Remote {
             return Err(Error::Registry(format!("{base} names a token service without HTTPS: {realm:?}")));
         }
         let scope = format!("repository:{repository}:pull");
-        let mut request = registry.agent.get(realm).query("scope", &scope);
-        if let Some(service) = parameter(bearer, "service") {
-            request = request.query("service", service);
-        }
-        if let Some(basic) = basic {
-            request = request.header(header::AUTHORIZATION, basic);
-        }
-        let response = request.call().map_err(|e| Error::Registry(format!("{realm}: {e}")))?;
+        let service = parameter(bearer, "service");
+        let response = if let Some(Login::IdentityToken(token)) = login {
+            registry.agent.post(realm).send_form([
+                ("grant_type", "refresh_token"),
+                ("client_id", "unkernel-oci"),
+                ("service", service.unwrap_or_default()),
+                ("scope", &scope),
+                ("refresh_token", token),
+            ])
+        } else {
+            let mut request = registry.agent.get(realm).query("scope", &scope);
+            if let Some(service) = service {
+                request = request.query("service", service);
+            }
+            if let Some(basic) = basic {
+                request = request.header(header::AUTHORIZATION, basic);
+            }
+            request.call()
+        };
+        let response = response.map_err(|e| Error::Registry(format!("{realm}: {e}")))?;
         if response.status() != StatusCode::OK {
             return Err(refused(realm, response.status(), response));
         }

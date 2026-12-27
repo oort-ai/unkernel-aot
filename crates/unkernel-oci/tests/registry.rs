@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,17 @@ fn serve() -> Server {
                 // base64 of `me:secret`
                 assert_eq!(authorization, Some("Basic bWU6c2VjcmV0"));
                 ("200 OK", String::new(), b"{\"token\":\"T\"}".to_vec())
+            } else if path == "/token" {
+                let mut form = vec![0; header("content-length").unwrap().parse().unwrap()];
+                stream.read_exact(&mut form).unwrap();
+                let form = String::from_utf8(form).unwrap();
+                for part in
+                    ["grant_type=refresh_token", "service=test", "scope=repository", "refresh_token=I"]
+                {
+                    assert!(form.contains(part), "{form}");
+                }
+                assert_eq!(authorization, None);
+                ("200 OK", String::new(), b"{\"access_token\":\"T\"}".to_vec())
             } else if let Some(name) = path.strip_prefix("/storage/") {
                 assert_eq!(authorization, None, "the token was sent elsewhere");
                 assert!(header("host").unwrap().starts_with("localhost:"));
@@ -172,6 +183,27 @@ fn pulls() {
     assert_eq!(left, [file]);
     let error = registry.image(&name("none")).err().unwrap().to_string();
     assert!(error.contains("404") && error.contains("unknown"), "{error}");
+}
+
+#[test]
+fn uses_docker_logins() {
+    let server = serve();
+    let host = format!("127.0.0.1:{}", server.port);
+    let dir = temp("logins");
+    let registry = Registry::new().docker_credentials_in(&dir);
+    let config = |json: serde_json::Value| std::fs::write(dir.join("config.json"), json.to_string()).unwrap();
+    for auth in [
+        serde_json::json!({ "auth": "bWU6c2VjcmV0" }),
+        serde_json::json!({ "auth": "MDA6", "identitytoken": "I" }),
+    ] {
+        config(serde_json::json!({ "auths": { &host: auth, "other.example": { "auth": "eDp5" } } }));
+        let image = registry.image(&format!("{host}/some/image:ok")).unwrap();
+        image.write_to(dir.join("image")).unwrap();
+    }
+    // It is asked for when the registry wants it, and its problems are reported.
+    config(serde_json::json!({ "credsStore": "not-there" }));
+    let error = registry.image(&format!("{host}/some/image:ok")).err().unwrap().to_string();
+    assert!(error.contains("docker-credential-not-there"), "{error}");
 }
 
 #[test]

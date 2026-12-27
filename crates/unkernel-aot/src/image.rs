@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "pull")]
+use std::time::Duration;
 
 use unkernel_oci::{Config, read_trailer};
 
@@ -43,17 +45,40 @@ impl Image {
     }
 
     /// Pulls an image such as `alpine:3.22` from its registry, without a login.
-    /// It must be public and for `linux/arm64`.
+    /// It must be public and for `linux/arm64`. For others, there is
+    /// [`pull_with`](Self::pull_with).
     ///
     /// This asks the registry each time what the name stands for, but fetches and
     /// converts each image only once. The results are kept in the user's cache
-    /// directory, below `unkernel-aot`, or in `$UNKERNEL_CACHE`. Nothing removes
-    /// old ones.
+    /// directory, below `unkernel-aot`, or in `$UNKERNEL_CACHE`, until you
+    /// [`prune`](Self::prune) them.
     ///
     /// For more control, use `unkernel_oci` and [`open`](Self::open).
     #[cfg(feature = "pull")]
     pub fn pull(reference: &str) -> Result<Self, Error> {
-        Self::open(unkernel_oci::Registry::new().image(reference)?.cached_in(cache_dir()?)?)
+        Self::pull_with(&unkernel_oci::Registry::new(), reference)
+    }
+
+    /// Like [`pull`](Self::pull), with a login: your own, or what `docker login` has saved.
+    ///
+    /// ```no_run
+    /// use unkernel_aot::{Image, unkernel_oci::Registry};
+    ///
+    /// let registry = Registry::new().docker_credentials();
+    /// let image = Image::pull_with(&registry, "ghcr.io/me/private:1")?;
+    /// # Ok::<(), unkernel_aot::Error>(())
+    /// ```
+    #[cfg(feature = "pull")]
+    pub fn pull_with(registry: &unkernel_oci::Registry, reference: &str) -> Result<Self, Error> {
+        Self::open(registry.image(reference)?.cached_in(cache_dir()?)?)
+    }
+
+    /// Deletes the images in the cache that were not pulled for at least `unused_for`, by
+    /// any program of this user, or all of them with [`Duration::ZERO`]. Returns how many
+    /// bytes that were. Machines that use such an image go on.
+    #[cfg(feature = "pull")]
+    pub fn prune(unused_for: Duration) -> Result<u64, Error> {
+        Ok(unkernel_oci::prune(cache_dir()?, unused_for)?)
     }
 
     /// How the image wants to be run.

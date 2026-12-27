@@ -375,6 +375,13 @@ read-only, with an overlayfs on top whose upper layer is in the guest's memory.
 - **The tar reader is ours**, except for parsing headers: the `tar` crate reads
   extended headers into memory at whatever size they claim.
 
+- **Logins of Docker are only used if the program asks for it**, and only when a
+  registry wants one. Finding them can mean to run a credential helper, which may ask
+  the user to unlock a keychain.
+- **The cache is not cleaned by itself.** We cannot know which images will be booted
+  without a network. `Image::prune` goes by the time of the last pull, which is the
+  file's modification time, and only touches files with names of ours.
+
 In the guest, the image is the root of a mount namespace, not a chroot, so that
 the program sees only its own mounts, and can use user namespaces. busybox's
 `nsenter` sets the user, and one group. If the user has more, the program is started

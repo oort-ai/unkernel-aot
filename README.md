@@ -86,6 +86,13 @@ make `Command`s with the image's entry point, environment, working directory and
 user. An image is converted once, to a single file, and is not changed by the
 machines that use it. Images for anything but `linux/arm64` are refused.
 
+```rust
+// A private image, with what `docker login` has saved.
+let image = Image::pull_with(&Registry::new().docker_credentials(), "ghcr.io/me/app:1")?;
+// Deletes what was not pulled for 30 days.
+Image::prune(Duration::from_secs(30 * 24 * 60 * 60))?;
+```
+
 [`Machine`](crates/unkernel-aot/src/machine.rs) is the machine itself: a console
 to read and type on, disks (`MemDisk`, `FileDisk`, or your own `BlockDevice`),
 the kernel command line, and the initramfs.
@@ -214,7 +221,6 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
-- **The credentials in Docker's configuration**, and cleaning up the image cache.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
   terminal.
 - **Snapshots** of programs with shared directories.

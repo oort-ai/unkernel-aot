@@ -17,6 +17,9 @@
 //! This crate does not contain the kernel, so a build script can use it to make
 //! an image that the program then embeds.
 
+mod cache;
+#[cfg(feature = "registry")]
+mod docker;
 mod erofs;
 mod file;
 mod layer;
@@ -27,6 +30,7 @@ mod registry;
 mod tar;
 mod tree;
 
+pub use cache::prune;
 pub use file::{Config, read_trailer};
 pub use manifest::Image;
 #[cfg(feature = "registry")]
