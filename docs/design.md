@@ -182,6 +182,50 @@ BusyBox's `awk` gets about 8% faster, and we measured nothing beyond the noise f
 shell loops and `sha256sum`. Vectors stay in the frame, except on the way from one instruction to
 the next.
 
+### Without the modules
+
+The feature `jit-direct` is an experiment. On x86-64, but not on Windows, `unkernel-jit` then
+compiles the guest's AArch64 instructions themselves (`src/direct.rs`). It has the same effect as
+`jit` elsewhere.
+
+kwemu still finds what runs often, chooses the blocks that belong together, and notices when
+their code changes. `build.rs` puts a call to the host at the start of its `emitModule`. If the
+host has code for the blocks, kwemu emits nothing, and later asks to put a module in a slot that
+is not there: the host uses its code instead. The kernel itself is the same.
+
+- **The code follows kwemu's protocol**: where the registers are, what a result means, how to
+  look up an address, when to stop for an interrupt or at the end of a budget, and what to check
+  before going on in another block. This only holds for one kernel. `build.rs` compares its hash,
+  and leaves others alone. The translator itself is written from Arm's manual.
+- **Integers only.** If one of the blocks has other instructions on floats or vectors than loads
+  and stores, all of them become a module, as before. Both kinds of code go on in each other.
+  For atomics and system registers, the code calls kwemu's interpreter.
+- **Flags stay in the host's** until something changes these. They are only saved if they can
+  still matter.
+- **Ten of the guest's registers have registers**, those with the most uses in the blocks.
+  The others are used in memory.
+- **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
+  bounds check after kwemu's own lookup of the address.
+- **It is tested against the interpreter**, with random programs, and with all other test suites.
+
+| With a boot (medians of 16 to 18 pairs) | `jit` | `jit-direct` | |
+| --- | --- | --- | --- |
+| `sha256sum` of 16 MiB | 624 ms | 370 ms | −41% |
+| Shell loop, 20,000 turns | 874 ms | 562 ms | −36% |
+| `awk`, 60,000 turns | 811 ms | 536 ms | −34% |
+| `seq 20000 \| sort -r \| gzip` | 474 ms | 268 ms | −44% |
+| `seq`, `grep`, `sed` | 720 ms | 454 ms | −37% |
+| 200 times `/bin/true` | 108 ms | 107 ms | |
+
+| In `python:3.13-slim` (medians of 20 pairs) | `jit` | `jit-direct` | |
+| --- | --- | --- | --- |
+| Calls of a function | 4.7 ms | 2.2 ms | −53% |
+| Sorting | 15.8 ms | 7.1 ms | −55% |
+| `json` | 40.2 ms | 24.9 ms | −39% |
+| A loop with floats | 28.8 ms | 18.4 ms | −37% |
+| `bytes.find` | 1.6 ms | 1.6 ms | |
+| All, with a boot | 3.18 s | 2.53 s | −20% |
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's

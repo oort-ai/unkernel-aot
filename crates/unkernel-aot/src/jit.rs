@@ -21,6 +21,9 @@ pub struct Jit {
 pub struct Counts {
     pub compiled: AtomicUsize,
     pub failed: AtomicUsize,
+    /// Of those compiled, the ones without a module.
+    #[cfg(all(feature = "jit-direct", target_arch = "x86_64", not(windows)))]
+    pub direct: AtomicUsize,
     /// Of the code in use.
     pub bytes: AtomicUsize,
 }
@@ -67,6 +70,22 @@ impl Compiler for Jit {
         // function, and jumps to what its links have. It lives as long as `code`. This is
         // the kernel's thread.
         Some(unsafe { jit::Code::new(entry, Box::new(code)) })
+    }
+
+    #[cfg(all(feature = "jit-direct", target_arch = "x86_64", not(windows)))]
+    fn compile_directly(&mut self, memory: &[u8], blocks: jit::Blocks) -> Option<(jit::Code, usize)> {
+        let jit::Blocks { cpu, block, region, interpret } = blocks;
+        let request = unkernel_jit::direct::Request { cpu, block, region, interpret };
+        // If it has instructions that this does not know, kwemu may know them.
+        let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile_direct(memory, &request)));
+        let (code, fast, length) = code.ok()?.ok()?;
+        self.counts.direct.fetch_add(1, Ordering::Relaxed);
+        self.counts.compiled.fetch_add(1, Ordering::Relaxed);
+        self.counts.bytes.fetch_add(code.size(), Ordering::Relaxed);
+        let entry = code.entry();
+        let code = InUse { code, counts: self.counts.clone() };
+        // SAFETY: like above.
+        Some((unsafe { jit::Code::new(entry, Box::new(code)) }.with_direct(fast), length))
     }
 
     fn features(&self) -> jit::Features {
@@ -196,3 +215,6 @@ mod tests {
         assert_eq!(exit_with(|_, _| Some(Box::new(Fake(entry)))), Exit::Halt(0));
     }
 }
+
+#[cfg(all(test, feature = "jit-direct", target_arch = "x86_64", not(windows)))]
+mod direct;

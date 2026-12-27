@@ -214,7 +214,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
 | `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories, the network, `Machine`, `Command`, `Image`. |
-| `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. |
+| `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. With `jit-direct`, an experiment, it compiles the guest's code itself, on x86-64. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 

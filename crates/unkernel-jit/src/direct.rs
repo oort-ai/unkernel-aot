@@ -1,0 +1,244 @@
+//! Compiles AArch64 instructions themselves, instead of the WebAssembly that kwemu
+//! makes of them.
+//!
+//! kwemu still finds the code that runs often, and decides what to compile together,
+//! when to stop running it, and when it is not valid any more. When it is about to emit
+//! a module, it can ask here first. The code from here does exactly what that of the
+//! module would do to the guest's registers, memory, and kwemu's own state: this has
+//! to know where these are ([`layout`]), and follows the same protocol.
+//!
+//! Like modules, all that this reads is in the guest's memory, and **not trusted**.
+
+pub mod decode;
+
+use decode::{Inst, Test};
+
+/// Where things are in the guest's memory. It holds for the one kernel that
+/// `cargo xtask fetch` gets.
+pub mod layout {
+    /// Offsets in kwemu's state of a processor.
+    pub mod cpu {
+        pub const IRQ_PENDING: u32 = 16;
+        /// Operations are numbered. From this one on, the numbers go on when the place for
+        /// them starts again, which is as large as the mask says.
+        pub const FIRST_KEPT: u32 = 144;
+        pub const KEPT_MASK: u32 = 168;
+        /// Pairs of a tag and what to add to a guest's address. The next one is for
+        /// writing.
+        pub const TLB_READ: u32 = 1800;
+        pub const TLB_WRITE: u32 = TLB_READ + (1 << 18);
+        /// The index of a page, times 16.
+        pub const TLB_MASK: u32 = 0x3fff0;
+        /// The generations of the two entries of a set for pages with code.
+        pub const TLB_CODE: u32 = 592_160;
+        pub const TLB_CODE_SETS: u64 = 256;
+        pub const TLB_CODE_SET: u32 = 64;
+        pub const TLB_CODE_ENTRY: u32 = 32;
+        pub const BLOCKS: u32 = 674_064;
+        pub const BLOCK_SETS: u32 = 1 << 14;
+        pub const OPS: u32 = 2_525_456;
+        pub const GROW_THRESHOLD: u32 = 9_292_140;
+        pub const SLOT_BASE: u32 = 9_292_144;
+        pub const CURRENT_SLOT: u32 = 9_292_148;
+        pub const SLOT_OFFSETS: u32 = 9_292_154;
+        pub const CURRENT: u32 = 9_294_208;
+        pub const PAGES: u32 = 9_363_936;
+        pub const SIZES: u32 = 9_372_128;
+        /// All of the above is before this.
+        pub const END: u32 = 10 << 20;
+    }
+    pub mod block {
+        pub const SIZE: u32 = 56;
+        pub const PC: u32 = 0;
+        pub const GENERATION: u32 = 8;
+        pub const OP: u32 = 32;
+        /// How many operations, and how many instructions, both of 16 bits.
+        pub const OPS: u32 = 36;
+        pub const LENGTH: u32 = 38;
+        /// Compiled, referenced, 8 bits of the member at 16, and the slot.
+        pub const STATE: u32 = 48;
+        pub const HITS: u32 = 52;
+    }
+    /// The registers: 31 of 64 bits, `sp`, and this.
+    pub mod regs {
+        pub const PC: i32 = 256;
+        pub const FLAGS: i32 = 264;
+        pub const THREAD: i32 = 280;
+        pub const VECTORS: i32 = 288;
+        pub const END: u32 = 288 + 32 * 16;
+    }
+    pub mod region {
+        pub const LENGTH: u32 = 8;
+        pub const MEMBERS: u32 = 24;
+    }
+}
+
+/// kwemu's.
+const MAX_MEMBERS: usize = 16;
+const MAX_LENGTH: usize = 64;
+
+/// What compiled code returns in the lowest 8 bits. Less than these is the operation
+/// that it stopped before.
+pub mod code {
+    pub const DONE: u32 = 64;
+    pub const DONE_SIDE: u32 = 65;
+    pub const DONE_STOP: u32 = 66;
+    pub const SYSCALL: u32 = 67;
+}
+
+/// What to compile. These are addresses in the guest's memory.
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub cpu: u32,
+    pub block: u32,
+    /// The region that it is the first member of, or 0.
+    pub region: u32,
+    /// The index in the kernel's table of a function that interprets an instruction.
+    pub interpret: u32,
+}
+
+/// An instruction and where it is.
+#[derive(Clone, Copy, Debug)]
+pub struct At {
+    pub inst: Inst,
+    pub raw: u32,
+    pub pc: u64,
+}
+
+/// A block of the guest's code.
+#[derive(Default, Debug)]
+pub struct Block {
+    pub address: u32,
+    pub pc: u64,
+    pub op: u32,
+    pub code: Vec<At>,
+    /// Whether the last instruction is what ends it. If not, it goes on at `end`.
+    pub ends: bool,
+    pub end: u64,
+}
+
+/// Why something was not compiled.
+#[derive(Clone, Copy, Debug)]
+pub enum Refusal {
+    /// It is not what kwemu would ask for.
+    Request,
+    Instruction(u32),
+    Host,
+}
+
+fn read<const N: usize>(memory: &[u8], at: u64) -> Result<[u8; N], Refusal> {
+    let at = usize::try_from(at).map_err(|_| Refusal::Request)?;
+    let bytes = memory.get(at..).and_then(|m| m.first_chunk()).ok_or(Refusal::Request)?;
+    Ok(*bytes)
+}
+
+fn read32(memory: &[u8], at: u32) -> Result<u32, Refusal> {
+    read(memory, at.into()).map(u32::from_le_bytes)
+}
+
+fn read64(memory: &[u8], at: u32) -> Result<u64, Refusal> {
+    read(memory, at.into()).map(u64::from_le_bytes)
+}
+
+/// Reads a block's instructions, in the order that they run in: kwemu follows jumps
+/// within a page. It has a copy of them, which it compares to the memory before it uses
+/// a block again: that is what counts, and not what the memory has now.
+fn read_block(memory: &[u8], cpu: u32, address: u32) -> Result<Block, Refusal> {
+    use layout::block::*;
+    let field = |offset| address.checked_add(offset).ok_or(Refusal::Request);
+    let start = read64(memory, field(PC)?)?;
+    let lengths = read32(memory, field(OPS)?)?;
+    let (ops, length) = (lengths as usize & 0xffff, lengths as usize >> 16);
+    if length == 0 || length > MAX_LENGTH || !(ops == length || ops == length + 1) {
+        return Err(Refusal::Request);
+    }
+    let op = read32(memory, field(OP)?)?;
+    let state = |offset| cpu.checked_add(offset).ok_or(Refusal::Request);
+    let first_kept = read64(memory, state(layout::cpu::FIRST_KEPT)?)?;
+    let index = match u64::from(op).checked_sub(first_kept) {
+        Some(kept) => first_kept.wrapping_add(kept & read64(memory, state(layout::cpu::KEPT_MASK)?)?),
+        None => op.into(),
+    };
+    // Each operation has 16 bytes. The instructions come after those of the block.
+    let index = index.checked_add(ops as u64).filter(|i| *i < 1 << 28).ok_or(Refusal::Request)?;
+    let copy = u64::from(state(layout::cpu::OPS)?) + index * 16;
+    let mut code = Vec::with_capacity(length);
+    let mut pc = start;
+    for i in 0..length {
+        let raw = u32::from_le_bytes(read(memory, copy + 4 * i as u64)?);
+        let inst = decode::decode(raw, pc);
+        if inst == Inst::Vector {
+            return Err(Refusal::Instruction(raw));
+        }
+        code.push(At { inst, raw, pc });
+        pc = match inst {
+            Inst::Branch { target, .. } if i + 1 < length => target,
+            _ => pc.wrapping_add(4),
+        };
+    }
+    Ok(Block { address, pc: start, op, code, ends: ops == length, end: pc })
+}
+
+/// Reads all blocks that belong together.
+pub fn read_blocks(memory: &[u8], request: &Request) -> Result<Vec<Block>, Refusal> {
+    if request.region == 0 {
+        return Ok(vec![read_block(memory, request.cpu, request.block)?]);
+    }
+    let field = |offset| request.region.checked_add(offset).ok_or(Refusal::Request);
+    let length = read64(memory, field(layout::region::LENGTH)?)?;
+    if !(1..=MAX_MEMBERS as u64).contains(&length) {
+        return Err(Refusal::Request);
+    }
+    (0..length as u32)
+        .map(|i| {
+            let index = read32(memory, field(layout::region::MEMBERS + 4 * i)?)?;
+            if index >= 2 * layout::cpu::BLOCK_SETS {
+                return Err(Refusal::Request);
+            }
+            let address = request.cpu.checked_add(layout::cpu::BLOCKS + index * layout::block::SIZE);
+            read_block(memory, request.cpu, address.ok_or(Refusal::Request)?)
+        })
+        .collect()
+}
+
+/// The address in the guest's memory of the word that is not 0 if there is an
+/// interrupt.
+pub fn irq_pending(memory: &[u8], cpu: u32) -> Result<u32, Refusal> {
+    let pointer = read64(memory, cpu.checked_add(layout::cpu::IRQ_PENDING).ok_or(Refusal::Request)?)?;
+    u32::try_from(pointer).ok().filter(|p| *p != 0).ok_or(Refusal::Request)
+}
+
+impl Block {
+    /// Whether what the flags are before the `i`th instruction matters.
+    pub fn needs_flags(&self, i: usize) -> bool {
+        for at in &self.code[i..] {
+            if at.inst.reads_flags() || at.inst.can_leave() {
+                return true;
+            }
+            if at.inst.sets_flags() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether its last instruction can jump to its first.
+    pub fn is_loop(&self) -> bool {
+        match self.code.last().map(|at| at.inst) {
+            Some(Inst::Branch { target, .. } | Inst::BranchIf { target, .. }) => {
+                self.ends && target == self.pc
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Test {
+    /// Whether it always succeeds.
+    pub fn is_always(self) -> bool {
+        matches!(self, Test::Cond(14 | 15))
+    }
+}
+
+#[cfg(test)]
+mod tests;

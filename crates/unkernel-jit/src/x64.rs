@@ -3,6 +3,9 @@
 //! `rax`, `rcx`, `rdx`, `xmm0` and `xmm1` are for the assembler: any method may
 //! change them. All others can have the same register as source and destination.
 
+#[cfg(all(feature = "direct", not(windows)))]
+#[path = "x64/direct.rs"]
+pub mod direct;
 #[path = "x64/vector.rs"]
 mod vector;
 

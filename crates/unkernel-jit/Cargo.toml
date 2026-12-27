@@ -8,6 +8,11 @@ repository.workspace = true
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# Compiles the guest's own code, too: see `src/direct.rs`. Only on x86-64, and not on
+# Windows; elsewhere, this changes nothing.
+direct = []
+
 [dependencies]
 wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd"] }
 

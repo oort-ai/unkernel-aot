@@ -59,6 +59,24 @@ pub trait Compiler {
     fn features(&self) -> Features {
         Features::default()
     }
+
+    /// Compiles the guest's code itself, before kwemu makes a module of it. Also returns
+    /// how many instructions that is. `None` makes kwemu emit the module.
+    fn compile_directly(&mut self, _memory: &[u8], _blocks: Blocks) -> Option<(Code, usize)> {
+        None
+    }
+}
+
+/// What kwemu is about to make a module of: addresses of its own state. As they come
+/// from the guest's memory, so does all that is there: do not trust it.
+#[derive(Clone, Copy, Debug)]
+pub struct Blocks {
+    pub cpu: u32,
+    pub block: u32,
+    /// Or 0.
+    pub region: u32,
+    /// See [`INTERPRET`].
+    pub interpret: u32,
 }
 
 /// What a compiler can do beyond the instructions that kwemu always uses. It makes
@@ -74,6 +92,7 @@ pub struct Features {
 /// The code of a module.
 pub struct Code {
     entry: Entry,
+    direct: usize,
     owner: Box<dyn Any>,
 }
 
@@ -86,7 +105,12 @@ impl Code {
     /// with any arguments, on the kernel's thread, while what the [`Env`] names is
     /// valid.
     pub unsafe fn new(entry: Entry, owner: Box<dyn Any>) -> Self {
-        Self { entry, owner }
+        Self { entry, direct: 0, owner }
+    }
+
+    /// Another way to enter it, that only the compiler's code knows.
+    pub fn with_direct(self, direct: usize) -> Self {
+        Self { direct, ..self }
     }
 }
 
@@ -107,6 +131,8 @@ const PANICKED: u32 = u32::MAX;
 #[repr(C)]
 pub struct Slot {
     entry: Entry,
+    /// Compiled code knows that this comes next.
+    direct: usize,
     /// The calls out of it that have not returned. A task can sleep in one, while others
     /// go on, and kwemu gives the slot to other code.
     calls: Cell<u32>,
@@ -118,6 +144,8 @@ pub(crate) struct Jit {
     compiler: Option<Option<Box<dyn Compiler>>>,
     /// In the order of the kernel's table. `None` is a null pointer to compiled code.
     slots: Box<[Option<Box<Slot>>; COUNT]>,
+    /// Made before kwemu says where it goes.
+    pending: Option<Code>,
     /// Out of use, but some call has not returned, or had not when we last looked.
     /// They are freed at the latest with the kernel, after all tasks: a task that is
     /// abandoned in a call never returns from it.
@@ -127,7 +155,7 @@ pub(crate) struct Jit {
 
 impl Default for Jit {
     fn default() -> Self {
-        Self { compiler: None, slots: Box::new([const { None }; COUNT]), retired: Vec::new() }
+        Self { compiler: None, slots: Box::new([const { None }; COUNT]), pending: None, retired: Vec::new() }
     }
 }
 
@@ -182,19 +210,53 @@ impl Host {
     /// kwemu tries more or less hot blocks accordingly.
     pub(crate) fn jit_compile(&mut self, module: i64, len: i64, slot: i32) -> i32 {
         const NORMAL: i32 = 1;
+        let pending = self.jit.pending.take();
         let code = || {
+            if let Some(code) = pending {
+                return Some((slot_index(slot)?, code));
+            }
             let compiler = self.jit.compiler.as_mut()?.as_mut()?;
             let start = usize::try_from(module).ok()?;
             let end = start.checked_add(usize::try_from(len).ok()?)?;
             Some((slot_index(slot)?, compiler.compile(self.memory.get(start..end)?)?))
         };
         match { code }() {
-            Some((index, Code { entry, owner })) => {
-                self.jit.replace(index, Some(Box::new(Slot { entry, calls: Cell::new(0), _owner: owner })));
+            Some((index, Code { entry, direct, owner })) => {
+                self.jit.replace(
+                    index,
+                    Some(Box::new(Slot { entry, direct, calls: Cell::new(0), _owner: owner })),
+                );
                 NORMAL
             }
             None => -1,
         }
+    }
+
+    /// Instead of kwemu's `emitModule`: whether it is done. If so, `result` is the size of
+    /// the module, and that there was no error.
+    pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
+        // kwemu uses this to tell how large a region may grow. It is about what a module
+        // has, of at most 32 KiB.
+        const SIZE: usize = 40;
+        self.jit.pending = None;
+        let mut code = || {
+            let [cpu, block, region] = [cpu, block, region].map(u32::try_from);
+            let blocks =
+                Blocks { cpu: cpu.ok()?, block: block.ok()?, region: region.ok()?, interpret: INTERPRET };
+            let compiler = self.jit.compiler.as_mut()?.as_mut()?;
+            let (code, length) = compiler.compile_directly(&self.memory, blocks)?;
+            // The operations of the block, all of which are compiled.
+            let ops = *self.memory.get(blocks.block as usize + 36..)?.first_chunk::<2>()?;
+            let ops = u64::from(u16::from_le_bytes(ops));
+            let size = (length * SIZE).min(32 << 10) as u64;
+            for (at, value) in [(limit, ops), (result, size)] {
+                *self.memory.get_mut(at as u32 as usize..)?.first_chunk_mut()? = value.to_le_bytes();
+            }
+            *self.memory.get_mut(result as u32 as usize + 8..)?.first_chunk_mut()? = 0u16.to_le_bytes();
+            Some(code)
+        };
+        self.jit.pending = code();
+        self.jit.pending.is_some()
     }
 
     pub(crate) fn jit_free(&mut self, slot: i32) {

@@ -27,6 +27,8 @@ mod arch;
 mod arch;
 mod arena;
 mod compile;
+#[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+pub mod direct;
 mod module;
 mod ops;
 
@@ -172,6 +174,16 @@ pub struct Compiler {
     arena: Arc<Arena>,
     reader: module::Reader,
     compiler: compile::Compiler,
+    #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+    direct: Option<Direct>,
+}
+
+/// What code of `direct` needs, and what makes it.
+#[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+struct Direct {
+    asm: arch::Asm,
+    shared: arch::direct::Shared,
+    _code: Region,
 }
 
 impl Compiler {
@@ -180,7 +192,14 @@ impl Compiler {
         assert!(env.size <= 1 << 32);
         let arena = Arena::new(MAX_CODE).map_err(Error::Host)?;
         let compiler = compile::Compiler::new(arch::Features::detect());
-        Ok(Self { env, arena, reader: module::Reader::default(), compiler })
+        Ok(Self {
+            env,
+            arena,
+            reader: module::Reader::default(),
+            compiler,
+            #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+            direct: None,
+        })
     }
 
     /// What this processor has. Modules that need more are [`Error::Unsupported`].
@@ -193,6 +212,56 @@ impl Compiler {
         let (code, entry) = self.compiler.compile(&self.env)?;
         let region = self.arena.add(code).map_err(Error::Host)?.ok_or(Error::Full)?;
         Ok(Code { region, entry })
+    }
+
+    /// Compiles the guest's code itself: see `direct`. Also returns where to enter the
+    /// result from other code of this kind, and how many instructions it has.
+    #[cfg(all(feature = "direct", target_arch = "x86_64", not(windows)))]
+    pub fn compile_direct(
+        &mut self,
+        memory: &[u8],
+        request: &direct::Request,
+    ) -> Result<(Code, usize, usize), direct::Refusal> {
+        use direct::{Refusal, layout};
+        let blocks = direct::read_blocks(memory, request)?;
+        let irq = direct::irq_pending(memory, request.cpu)?;
+        let direct = match &mut self.direct {
+            Some(direct) => direct,
+            None => {
+                let features = arch::Features::detect();
+                if !(features.bmi1 && features.bmi2 && features.lzcnt) {
+                    return Err(Refusal::Host);
+                }
+                let end = request.cpu.checked_add(layout::cpu::END).ok_or(Refusal::Request)?;
+                if end > i32::MAX as u32 || u64::from(end.max(irq)) + 4096 > self.env.size {
+                    return Err(Refusal::Request);
+                }
+                let mut asm = arch::Asm::new(features);
+                arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
+                let code = asm.finish().map_err(|_| Refusal::Host)?;
+                let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;
+                let enter = region.start() as usize;
+                let shared = arch::direct::Shared { enter, cpu: request.cpu, irq };
+                self.direct.insert(Direct { asm, shared, _code: region })
+            }
+        };
+        let is_low = blocks.iter().all(|b| i32::try_from(b.address).is_ok());
+        if direct.shared.cpu != request.cpu || direct.shared.irq != irq || irq > i32::MAX as u32 || !is_low {
+            return Err(Refusal::Request);
+        }
+        let fast = arch::direct::Direct::compile(
+            &mut direct.asm,
+            &self.env,
+            direct.shared,
+            &blocks,
+            request.interpret,
+        )
+        .map_err(|_| Refusal::Host)?;
+        let code = direct.asm.finish().map_err(|_| Refusal::Host)?;
+        let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;
+        let fast = region.start() as usize + fast;
+        let length = blocks.iter().map(|b| b.code.len()).sum();
+        Ok((Code { region, entry: 0 }, fast, length))
     }
 }
 

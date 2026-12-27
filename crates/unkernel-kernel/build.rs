@@ -83,6 +83,14 @@ const STUBS: &[&str] = &[".La64.jit.emit.emitOp"];
 /// The names of the functions that the JIT replaces: this, a number, and `).f`.
 const SLOT: &str = ".Lemu.jitcore.Stub(";
 
+/// What emits a module for some blocks, and what interprets an instruction for one.
+const EMIT: &str = ".Lemu.jitcore.Jit(a64.jit.emit).emitModule";
+const INTERPRET: &str = ".La64.opexec.jitGeneric";
+
+/// The kernel that `unkernel-jit` knows where things are in, when it compiles the guest's
+/// code itself (`direct::layout`). Others always emit modules.
+const KNOWN: &str = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+
 /// A function body: no locals, `unreachable`, `end`.
 const UNREACHABLE: &[u8] = &[0x00, 0x00, 0x0b];
 
@@ -105,11 +113,13 @@ fn main() {
     let id: Vec<u8> = Sha256::digest(&wasm).to_vec();
     fs::write(out.join("id.rs"), format!("{id:?}")).unwrap();
 
+    let is_known = id.iter().map(|b| format!("{b:02x}")).collect::<String>() == KNOWN;
+
     let module = split(&wasm, if jit { &[] } else { STUBS });
-    fs::write(out.join("initrd.cpio"), module.initrd).unwrap();
-    fs::write(out.join("cmdline.txt"), module.cmdline).unwrap();
+    fs::write(out.join("initrd.cpio"), &module.initrd).unwrap();
+    fs::write(out.join("cmdline.txt"), &module.cmdline).unwrap();
     let core = out.join("core.wasm");
-    fs::write(&core, module.core).unwrap();
+    fs::write(&core, &module.core).unwrap();
 
     let dir = out.join("kernel");
     if dir.exists() {
@@ -126,22 +136,28 @@ fn main() {
 
     let generated = fs::read_to_string(dir.join("lib.rs")).unwrap();
     let accessors = accessors(&generated);
+    let mut emits = 0;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.file_name().unwrap().to_str().unwrap().starts_with("funcs_") {
             let source = fs::read_to_string(&path).unwrap();
             // It would leave the copies that `cache_memory` makes dangling.
             assert!(!source.contains("memory_grow"), "the kernel grows its memory");
-            fs::write(&path, cache_memory(&source, &accessors)).unwrap();
+            let mut source = cache_memory(&source, &accessors);
+            if jit && is_known {
+                emits += usize::from(hook_emit(&mut source, module.emit));
+            }
+            fs::write(&path, source).unwrap();
         }
     }
+    assert_eq!(emits, usize::from(jit && is_known), "the kernel has another JIT");
     let with_cached = generated.replacen(
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn cached(&self) -> crate::Memory;\n",
         1,
     );
     assert_ne!(with_cached, generated, "no Imports trait");
-    let library = if jit { jit_hooks(&with_cached, &module.slots, &out) } else { with_cached };
+    let library = if jit { jit_hooks(&with_cached, &module, &out) } else { with_cached };
     fs::write(dir.join("lib.rs"), library).unwrap();
     fs::write(out.join("host_impl.rs"), host_impl(&generated, if jit { JIT_ON } else { JIT_OFF })).unwrap();
 }
@@ -153,7 +169,8 @@ fn main() {
 /// The generated table cannot hold such code. But all calls of the slots go through
 /// one generated function, which gets the index of a function: there we ask
 /// `jit::enter` first.
-fn jit_hooks(library: &str, slots: &BTreeSet<u32>, out: &Path) -> String {
+fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
+    let slots = &module.slots;
     let (first, last) = (*slots.first().expect("the kernel has no JIT"), *slots.last().unwrap());
     assert_eq!((last - first) as usize + 1, slots.len(), "the JIT's functions are not in a row");
     // `t[7805] = 15674u32;` in the generated table.
@@ -167,8 +184,11 @@ fn jit_hooks(library: &str, slots: &BTreeSet<u32>, out: &Path) -> String {
     let constants = format!(
         "/// The functions that stand in for compiled code, and how many there are.\n\
          pub const FIRST: u32 = {first};\npub const COUNT: usize = {};\n\
-         /// The index of any of them, plus its index in the table.\npub const SUM: u32 = {sum};\n",
+         /// The index of any of them, plus its index in the table.\npub const SUM: u32 = {sum};\n\
+         /// The index in the table of what interprets an instruction for compiled code.\n\
+         pub const INTERPRET: u32 = {};\n",
         slots.len(),
+        index_in_table(module.interpret),
     );
     fs::write(out.join("jit_slots.rs"), constants).unwrap();
 
@@ -188,9 +208,19 @@ fn jit_hooks(library: &str, slots: &BTreeSet<u32>, out: &Path) -> String {
     );
     hooked.replacen(
         "pub trait Imports {\n",
-        "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n",
+        "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
+         fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n",
         1,
     )
+}
+
+/// Lets the host compile the guest's code before kwemu emits a module for it. Returns
+/// whether the function is in this file.
+fn hook_emit(source: &mut String, function: u32) -> bool {
+    let Some(start) = source.find(&format!("pub fn func{function}<")) else { return false };
+    let body = start + source[start..].find("{\n").unwrap() + 2;
+    source.insert_str(body, "    if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }\n");
+    true
 }
 
 fn wasm_path() -> PathBuf {
@@ -204,6 +234,9 @@ struct Module {
     core: Vec<u8>,
     /// The indices of the functions that `SLOT` names.
     slots: BTreeSet<u32>,
+    /// Those of `EMIT` and `INTERPRET`.
+    emit: u32,
+    interpret: u32,
     initrd: Vec<u8>,
     cmdline: Vec<u8>,
 }
@@ -211,8 +244,14 @@ struct Module {
 fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
     const IMPORT: u8 = 2;
     const CODE: u8 = 10;
-    let mut m =
-        Module { core: wasm[..8].to_vec(), slots: BTreeSet::new(), initrd: Vec::new(), cmdline: Vec::new() };
+    let mut m = Module {
+        core: wasm[..8].to_vec(),
+        slots: BTreeSet::new(),
+        emit: 0,
+        interpret: 0,
+        initrd: Vec::new(),
+        cmdline: Vec::new(),
+    };
 
     // The names come last in the file, but say which functions to stub.
     let mut imported = 0;
@@ -235,6 +274,10 @@ fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
                                 stubs.insert(name.index - imported);
                             } else if name.name.starts_with(SLOT) {
                                 m.slots.insert(name.index);
+                            } else if name.name == EMIT {
+                                m.emit = name.index;
+                            } else if name.name == INTERPRET {
+                                m.interpret = name.index;
                             }
                         }
                     }
@@ -363,6 +406,7 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
     if jit == JIT_ON {
         out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
+        out.push_str("    fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool { self.jit_direct(result, cpu, block, region, limit) }\n");
     }
     out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
     out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");

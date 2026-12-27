@@ -18,12 +18,15 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}${{ matrix.features && ', jit' }})
+    name: test (${{ matrix.os }}${{ matrix.jit && ', ' }}${{ matrix.jit }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        features: ["", "--features jit"]
+        jit: ["", jit]
+        include:
+          - os: ubuntu-latest
+            jit: jit-direct
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -34,12 +37,12 @@ jobs:
             ~/.cargo/registry
             artifacts
             target
-          key: ${{ matrix.os }}${{ matrix.features && '-jit' }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
+          key: ${{ matrix.os }}${{ matrix.jit && '-' }}${{ matrix.jit }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
       - run: cargo xtask fetch
-      - if: matrix.features
+      - if: matrix.jit
         run: cargo test --locked -p unkernel-jit
-      - run: cargo test --locked ${{ matrix.features }} --no-run
-      - run: cargo test --locked ${{ matrix.features }} --no-fail-fast -- --test-threads=2
+      - run: cargo test --locked ${{ matrix.jit && format('--features {0}', matrix.jit) }} --no-run
+      - run: cargo test --locked ${{ matrix.jit && format('--features {0}', matrix.jit) }} --no-fail-fast -- --test-threads=2
 
   lint:
     runs-on: ubuntu-latest
@@ -51,3 +54,4 @@ jobs:
       - run: cargo clippy --locked --workspace --lib --bins --examples --tests --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot --no-default-features --lib --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot --features jit --lib --examples --tests --no-deps -- -D warnings
+      - run: cargo clippy --locked -p unkernel-aot -p unkernel-jit --features unkernel-aot/jit-direct --lib --tests --no-deps -- -D warnings
