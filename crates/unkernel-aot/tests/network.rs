@@ -274,10 +274,10 @@ fn killed_while_it_answers() {
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(child);
-    match std::io::copy(&mut stream, &mut std::io::sink()) {
-        // There it cannot, but does not wait either.
-        Ok(_) => assert!(cfg!(target_vendor = "apple")),
-        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset),
+    let result = std::io::copy(&mut stream, &mut std::io::sink());
+    // There it cannot, but does not wait either.
+    if result.is_err() || cfg!(not(target_vendor = "apple")) {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionReset);
     }
 }
 
