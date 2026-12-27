@@ -39,8 +39,8 @@ fn clean_up(dir: &Path) {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn share(dir: &Path, writable: bool) -> [Share; 1] {
-    [Share::open(&dir.join("shared"), writable).unwrap()]
+fn share(dir: &Path, writable: bool) -> Arc<[Share]> {
+    [Share::open(&dir.join("shared"), "/d".into(), writable).unwrap()].into()
 }
 
 /// Fields of a request.
@@ -54,11 +54,11 @@ enum F<'a> {
 }
 use F::*;
 
-struct Client<'a>(Session<'a>);
+struct Client(Session);
 
-impl<'a> Client<'a> {
-    fn new(shares: &'a [Share]) -> Self {
-        let mut client = Self(Session::new(shares));
+impl Client {
+    fn new(shares: &Arc<[Share]>) -> Self {
+        let mut client = Self(Session::new(shares.clone()));
         client.ok(TATTACH, &[W(0), W(!0), S(b""), S(b"0:0:0"), W(0)]);
         client
     }
@@ -291,7 +291,7 @@ fn what_a_guest_can_hold_is_limited() {
 fn survives_nonsense() {
     let dir = setup("nonsense");
     let shares = share(&dir, true);
-    let mut session = Session::new(&shares);
+    let mut session = Session::new(shares.clone());
     let mut reply = Writer::default();
     // Requests that are often almost right: small numbers, and names that exist.
     let mut seed = 1u64;
@@ -337,4 +337,189 @@ fn survives_nonsense() {
     drop(session);
     drop(shares);
     clean_up(&dir);
+}
+
+/// Saves the session, and restores it with another directory, by way of a file.
+fn save_and_restore(session: &Session, dir: &Path) -> Client {
+    let saved = session.save("/d".into(), true);
+    let mut w = crate::snapshot::Encoder::default();
+    saved.encode(&mut w);
+    let read = Saved::decode(&mut crate::snapshot::Decoder::new(&w.finish()[..])).unwrap();
+    assert_eq!(saved, read);
+    let mut shares = [Share::open(dir, "/d".into(), true).unwrap()];
+    read.keep_numbers(&mut shares).unwrap();
+    Client(Session::restore(shares.into(), &read))
+}
+
+#[test]
+fn restored_sessions_go_on() {
+    let dir = setup("restored");
+    for i in 0..5 {
+        fs::write(dir.join(format!("shared/sub/{i}")), "x").unwrap();
+    }
+    for name in ["removed", "replaced", "later"] {
+        fs::write(dir.join("shared").join(name), name).unwrap();
+    }
+    let shares = share(&dir, true);
+    let mut c = Client::new(&shares);
+    c.walk(1, &["file"]).unwrap();
+    c.walk(2, &["file"]).unwrap();
+    c.ok(TLOPEN, &[W(2), W(2)]);
+    c.walk(3, &["sub"]).unwrap();
+    c.ok(TLOPEN, &[W(3), W(0)]);
+    // As much as two entries of a directory take, which are `.` and `..`.
+    assert_eq!(c.ok(TREADDIR, &[W(3), D(0), W(53)]).len(), 4 + 25 + 26);
+    for (fid, name) in [(4, "removed"), (5, "replaced"), (6, "later")] {
+        c.walk(fid, &[name]).unwrap();
+        c.ok(TLOPEN, &[W(fid), W(0)]);
+    }
+    if cfg!(unix) {
+        fs::remove_file(dir.join("shared/removed")).unwrap();
+        fs::write(dir.join("shared/new"), "another").unwrap();
+        fs::rename(dir.join("shared/new"), dir.join("shared/replaced")).unwrap();
+    }
+
+    let same = dir.join("shared");
+    let mut r = save_and_restore(&c.0, &same);
+    let version = |c: &mut Client| c.ok(TGETATTR, &[W(1), D(0)])[9..13].to_vec();
+    assert_ne!(version(&mut c), version(&mut r));
+    assert_eq!(r.read(2), b"content");
+    r.ok(TWRITE, &[W(2), D(0), W(1), B(b'C')]);
+    assert_eq!(fs::read(dir.join("shared/file")).unwrap(), b"Content");
+    let names = |c: &mut Client| {
+        let list = c.ok(TREADDIR, &[W(3), D(2), W(1000)]);
+        // All have names of one letter.
+        list[4..].chunks(25).map(|entry| entry[24]).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut c), names(&mut r));
+    assert_eq!(r.read(6), b"later");
+    if cfg!(unix) {
+        for fid in [4, 5] {
+            assert_eq!(c.read(fid), if fid == 4 { &b"removed"[..] } else { b"replaced" });
+            let zeros = [W(fid), W(SET_MODE), W(0), W(0), W(0), D(0), D(0), D(0), D(0), D(0)];
+            for (kind, fields) in
+                [(TREAD, &[W(fid), D(0), W(9)][..]), (TGETATTR, &[W(fid), D(0)]), (TSETATTR, &zeros)]
+            {
+                assert_eq!(r.call(kind, fields), Err(Errno::STALE), "{fid} {kind}");
+            }
+        }
+        // It stays lost, although there is something of this name.
+        let mut again = save_and_restore(&r.0, &same);
+        assert_eq!(again.call(TREAD, &[W(5), D(0), W(9)]), Err(Errno::STALE));
+        // Until the guest opens it anew.
+        assert_eq!(again.walk(7, &["replaced"]), Ok(1));
+        again.ok(TLOPEN, &[W(7), W(0)]);
+        assert_eq!(again.read(7), b"another");
+    }
+    r.ok(TCLUNK, &[W(4)]);
+
+    // With another directory, which has just one of them.
+    fs::create_dir(dir.join("other")).unwrap();
+    fs::write(dir.join("other/file"), "other").unwrap();
+    let mut o = save_and_restore(&c.0, &dir.join("other"));
+    assert_eq!(o.read(2), b"other");
+    assert_eq!(o.call(TREAD, &[W(6), D(0), W(9)]), Err(Errno::STALE));
+    assert_eq!(o.call(TREADDIR, &[W(3), D(2), W(1000)]), Err(Errno::STALE));
+
+    drop((c, r, o));
+    drop(shares);
+    clean_up(&dir);
+}
+
+/// What the guest takes for one file has to be one, and it must know its directories
+/// again.
+#[test]
+fn files_keep_their_numbers() {
+    let dir = setup("numbers");
+    let (one, two) = (dir.join("shared"), dir.join("two"));
+    fs::write(one.join("sub/b"), "b").unwrap();
+    fs::hard_link(one.join("sub/b"), one.join("link")).unwrap();
+    fs::write(one.join("kind"), "a file").unwrap();
+    fs::create_dir_all(two.join("sub")).unwrap();
+    fs::create_dir(two.join("kind")).unwrap();
+    for name in ["sub/b", "link", "file", "new"] {
+        fs::write(two.join(name), "x").unwrap();
+    }
+    let shares = share(&dir, true);
+    let mut c = Client::new(&shares);
+    let paths: [&[&str]; 6] = [&[], &["sub"], &["sub", "b"], &["link"], &["file"], &["kind"]];
+    for (i, path) in paths.iter().enumerate() {
+        c.walk(i as u32 + 1, path).unwrap();
+    }
+    let number = |c: &mut Client, fid| c.ok(TGETATTR, &[W(fid), D(0)])[13..21].to_vec();
+    let old: Vec<_> = (1..=6).map(|fid| number(&mut c, fid)).collect();
+    assert_eq!(old[2], old[3]);
+
+    let mut same = save_and_restore(&c.0, &one);
+    assert_eq!((1..=6).map(|fid| number(&mut same, fid)).collect::<Vec<_>>(), old);
+    drop(same);
+
+    // Twice, as the second one has to go by what the first one said.
+    let mut other = save_and_restore(&c.0, &two);
+    let first: Vec<_> = (1..=6).map(|fid| number(&mut other, fid)).collect();
+    let mut again = save_and_restore(&other.0, &two);
+    assert_eq!((1..=6).map(|fid| number(&mut again, fid)).collect::<Vec<_>>(), first);
+    for i in [0, 1, 4] {
+        assert_eq!(first[i], old[i], "{:?}", paths[i]);
+    }
+    // These are two files now.
+    assert_ne!(first[2], first[3]);
+    assert!(first[2] == old[2] || first[3] == old[2]);
+    assert_ne!(first[5], old[5]);
+
+    // A file gets the number that another one had.
+    let numbers = |known: &[(u64, u64)], of: &[u64]| {
+        let mut numbers = Numbers::default();
+        numbers.set_others(1 << 40);
+        known.iter().for_each(|(number, known)| numbers.keep(*number, *known));
+        of.iter().map(|n| numbers.for_guest(*n)).collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(&[(5, 5), (2, 1)], &[5, 2, 1, 7]), [5, 1, 1 | 1 << 40, 7]);
+
+    drop((c, other, again));
+    drop(shares);
+    clean_up(&dir);
+}
+
+#[test]
+fn appends_to_where_the_end_is() {
+    let dir = setup("append");
+    let shares = share(&dir, true);
+    let mut c = Client::new(&shares);
+    c.walk(1, &["file"]).unwrap();
+    c.ok(TLOPEN, &[W(1), W(1 | O_APPEND)]);
+    c.walk(2, &[]).unwrap();
+    c.ok(TLCREATE, &[W(2), S(b"new"), W(1 | O_APPEND), W(0o644), W(0)]);
+    let write = |c: &mut Client, fid, offset| c.ok(TWRITE, &[W(fid), D(offset), W(1), B(b'x')]);
+    for name in ["file", "new"] {
+        fs::write(dir.join("shared").join(name), "longer content").unwrap();
+    }
+    write(&mut c, 1, 7);
+    write(&mut c, 2, 0);
+    write(&mut save_and_restore(&c.0, &dir.join("shared")), 1, 8);
+    assert_eq!(fs::read(dir.join("shared/file")).unwrap(), b"longer contentxx");
+    assert_eq!(fs::read(dir.join("shared/new")).unwrap(), b"longer contentx");
+    // Such a file can be cut as well.
+    c.ok(TSETATTR, &[W(1), W(SET_SIZE), W(0), W(0), W(0), D(1), D(0), D(0), D(0), D(0)]);
+    assert_eq!(fs::read(dir.join("shared/file")).unwrap(), b"l");
+    c.ok(TLOPEN, &[W(1), W(1 | O_APPEND | O_TRUNC)]);
+    write(&mut c, 1, 0);
+    assert_eq!(c.read(1), b"x");
+    drop(c);
+    drop(shares);
+    clean_up(&dir);
+}
+
+#[test]
+fn a_saved_path_cannot_leave_the_directory() {
+    for path in [&b"../secret"[..], b"/etc", b"a//b", b"a/..", b"a/", b".", b"a\0"] {
+        let mut w = crate::snapshot::Encoder::default();
+        w.bytes(b"/d");
+        w.bool(true);
+        w.bool(true);
+        [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0].into_iter().for_each(|n| w.u32(n));
+        w.bytes(path);
+        let read = Saved::decode(&mut crate::snapshot::Decoder::new(&w.finish()[..]));
+        assert!(matches!(read, Err(crate::Error::Config(_))), "{path:?}");
+    }
 }

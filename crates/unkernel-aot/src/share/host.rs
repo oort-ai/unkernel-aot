@@ -37,15 +37,16 @@ pub struct Attributes {
 
 impl Attributes {
     /// `root` is the device of the shared directory. The guest sees one device,
-    /// so files on others get inode numbers that hardly collide.
-    pub fn new(m: &Metadata, root: u64) -> Self {
+    /// so files on others get inode numbers that hardly collide. With another `salt`,
+    /// all files seem to have changed.
+    pub fn new(m: &Metadata, root: u64, salt: u32) -> Self {
         let device = m.dev();
         let mode = mode(m);
         let times = times(m);
         let (seconds, nanos) = times[1];
         // The guest keeps what it has read for as long as this does not change.
         // With 0, it would keep nothing.
-        let version = (seconds as u32).rotate_left(16) ^ nanos ^ (m.len() as u32).rotate_left(24);
+        let version = (seconds as u32).rotate_left(16) ^ nanos ^ (m.len() as u32).rotate_left(24) ^ salt;
         let kind = match mode & S_IFMT {
             S_IFDIR => QID_DIR,
             S_IFLNK => QID_LINK,

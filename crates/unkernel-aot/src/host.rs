@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unkernel_kernel::{HostCalls, PAGE_SIZE};
@@ -15,6 +15,7 @@ use unkernel_kernel::{HostCalls, PAGE_SIZE};
 use crate::fiber::Current;
 use crate::mem::{self, Fault};
 use crate::net::{self, Link};
+use crate::share::{self, Served};
 use crate::snapshot::{self, Data, Disk, Memory, Snapshot};
 use crate::vsock::{self, Vsock};
 use crate::{BlockDevice, Error, Exit};
@@ -50,8 +51,15 @@ const IRQ_SNAPSHOT: u32 = 1 << 8;
 
 /// How long to wait for a snapshot. If tasks do not park, the kernel gives up earlier.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
-/// When to ask for it again. The kernel does not take notice while it boots.
-const SNAPSHOT_RETRY: Duration = Duration::from_millis(100);
+/// When to ask for it again. The kernel does not take notice while it boots. Later it
+/// does, and takes about 2 s to give up. To ask meanwhile would have it try again at once.
+const SNAPSHOT_RETRY_AT_BOOT: Duration = Duration::from_millis(100);
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
+/// How often tasks may fail to park. That can be bad luck: one that waits for another to
+/// start a program cannot, if that one has parked before.
+const SNAPSHOT_ATTEMPTS: u32 = 5;
+/// How long tasks can run before the second attempt. It is more before later ones.
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(20);
 
 /// The exit code of a kernel panic, whose message is on stderr.
 const EXIT_PANIC: i32 = 253;
@@ -67,10 +75,18 @@ enum Request {
     Waiting {
         /// Whether the machine is to end with it.
         last: bool,
-        reply: Sender<Result<Snapshot, Error>>,
+        reply: Sender<Answer>,
     },
     /// There will not be any.
     Ended,
+}
+
+/// What becomes of a request.
+enum Answer {
+    /// It is over.
+    Done(Result<Snapshot, Error>),
+    /// The guest could not stop this task. The request still waits.
+    Running(String),
 }
 
 /// What other threads use to reach a running machine.
@@ -86,11 +102,15 @@ pub struct Shared {
     /// Rows in the high half, columns in the low.
     console_size: AtomicU32,
     request: Mutex<Request>,
+    /// The kernel has read its initramfs.
+    booted: AtomicBool,
     /// When the machine stops itself.
     deadline: Option<Instant>,
     pub vsock: Vsock,
     /// If the machine has a network device.
     pub net: Option<Link>,
+    /// The directories that the machine has, if any.
+    pub shares: OnceLock<Vec<Served>>,
     #[cfg(feature = "jit")]
     pub jit: Arc<crate::jit::Counts>,
 }
@@ -114,6 +134,7 @@ impl Shared {
         self.input().extend(&data.input);
         self.console_size.store(data.console_size, Ordering::Relaxed);
         self.vsock.restore(&data.vsock);
+        self.booted.store(true, Ordering::Relaxed);
         // The kernel had not dealt with some of these, perhaps.
         self.raise(IRQ_CONSOLE | IRQ_NET | IRQ_VSOCK);
     }
@@ -125,30 +146,40 @@ impl Shared {
     /// Asks the machine for a snapshot and waits for it. If it is the `last`, the
     /// machine ends, unless there is an error.
     pub fn snapshot(&self, last: bool) -> Result<Snapshot, Error> {
-        let (reply, answer) = mpsc::channel();
+        let (reply, answers) = mpsc::channel();
         match &mut *self.request() {
             Request::Ended => return Err(ended()),
             request => *request = Request::Waiting { last, reply },
         }
         let give_up = Instant::now() + SNAPSHOT_TIMEOUT;
-        loop {
+        let mut failed = 0;
+        let why = loop {
+            let booted = self.booted.load(Ordering::Relaxed);
             self.raise(IRQ_SNAPSHOT);
-            match answer.recv_timeout(SNAPSHOT_RETRY) {
-                Ok(result) => return result,
+            match answers.recv_timeout(if booted { SNAPSHOT_RETRY } else { SNAPSHOT_RETRY_AT_BOOT }) {
+                Ok(Answer::Done(result)) => return result,
+                Ok(Answer::Running(why)) => {
+                    failed += 1;
+                    if failed == SNAPSHOT_ATTEMPTS {
+                        break why;
+                    }
+                    std::thread::sleep(SNAPSHOT_PAUSE * failed);
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(ended()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < give_up => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    let mut request = self.request();
-                    if let Request::Waiting { .. } = *request {
-                        *request = Request::None;
-                    }
-                    // It may have come just now.
-                    return answer
-                        .try_recv()
-                        .unwrap_or_else(|_| Err(Error::Snapshot("the guest does not react".into())));
-                }
+                Err(RecvTimeoutError::Timeout) => break "the guest does not react".into(),
             }
+        };
+        let mut request = self.request();
+        if let Request::Waiting { .. } = *request {
+            *request = Request::None;
         }
+        // It may have come just now.
+        let last = answers.try_iter().find_map(|answer| match answer {
+            Answer::Done(result) => Some(result),
+            Answer::Running(_) => None,
+        });
+        last.unwrap_or(Err(Error::Snapshot(why)))
     }
 
     fn input(&self) -> MutexGuard<'_, VecDeque<u8>> {
@@ -456,6 +487,9 @@ impl HostState {
             disk.flush()?;
             disks.push(Disk::new(disk.as_mut())?);
         }
+        // Before anything here is locked, because it waits for their threads.
+        let served = self.shared.shares.get().map_or(&[][..], |served| served);
+        let (shares, vsock) = share::save(served, &self.shared.vsock);
         Ok(Snapshot::new(Data {
             pages: mem.len() / PAGE_SIZE,
             memory: Memory::save(mem, free),
@@ -464,7 +498,8 @@ impl HostState {
             input: self.shared.input().iter().copied().collect(),
             disks,
             network: self.shared.net.as_ref().map(Link::connections),
-            vsock: self.shared.vsock.save(),
+            vsock,
+            shares,
         }))
     }
 
@@ -668,25 +703,28 @@ impl HostCalls for HostState {
             // It still boots, and is asked again.
             return -EBUSY;
         }
-        let request = std::mem::take(&mut *self.shared.request());
-        let Request::Waiting { last, reply } = request else { return -EBUSY };
-        let answer = if result != 0 {
+        if result != 0 {
             let name = mem::slice(mem, blocker as usize, 64).unwrap_or_default();
             let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default());
-            Err(Error::Snapshot(format!("the guest's task {name:?} did not stop (error {})", -result)))
-        } else {
-            match snapshot::free_map(mem, free_map as u64, free_bits as u64) {
-                Ok(free) => self.save(mem, free, last),
-                Err(Fault) => return -EFAULT,
+            if let Request::Waiting { reply, .. } = &*self.shared.request() {
+                let why = format!("the guest's task {name:?} did not stop (error {})", -result);
+                let _ = reply.send(Answer::Running(why));
             }
+            return 0;
+        }
+        let request = std::mem::take(&mut *self.shared.request());
+        let Request::Waiting { last, reply } = request else { return -EBUSY };
+        let answer = match snapshot::free_map(mem, free_map as u64, free_bits as u64) {
+            Ok(free) => self.save(mem, free, last),
+            Err(Fault) => return -EFAULT,
         };
         let done = answer.is_ok();
         // If it is gone, it has given up.
-        let _ = reply.send(answer);
+        let _ = reply.send(Answer::Done(answer));
         if done && last {
             self.current.exit(Exit::Stopped);
         }
-        if done || result != 0 { 0 } else { -EIO }
+        if done { 0 } else { -EIO }
     }
 
     fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32 {
@@ -808,6 +846,7 @@ impl HostCalls for HostState {
             return errno::BADF;
         }
         self.fds.remove(&fd);
+        self.shared.booted.store(true, Ordering::Relaxed);
         errno::SUCCESS
     }
 

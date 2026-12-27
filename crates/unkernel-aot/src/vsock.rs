@@ -59,6 +59,11 @@ pub struct State {
 struct Port {
     /// The guest's address, once it has connected.
     peer: Option<(u64, u32)>,
+    /// The guest has sent something after that. Until then, it may have given up: a
+    /// snapshot interrupts programs that are connecting, and they try again.
+    confirmed: bool,
+    /// What was sent until then.
+    unconfirmed: Vec<u8>,
     closed: bool,
     /// The host only reads. Its side then stays open until the guest is done.
     read_only: bool,
@@ -204,10 +209,12 @@ impl State {
         self.ports.get(&(number, 0)).is_some_and(|p| !p.sent_all)
     }
 
-    /// Whether there are the first slots of these ports, and no others but `optional`.
-    pub fn has_just(&self, numbers: &[u32], optional: u32) -> bool {
-        numbers.iter().all(|n| self.ports.contains_key(&(*n, 0)))
-            && self.ports.keys().all(|(n, slot)| *slot == 0 && (numbers.contains(n) || *n == optional))
+    /// Whether there are these ports, each with so many slots, and no others but the
+    /// first slot of `optional`.
+    pub fn has_just(&self, ports: &[(u32, u32)], optional: u32) -> bool {
+        let count = ports.iter().map(|(_, slots)| *slots as usize).sum::<usize>();
+        let rest = self.ports.len() - usize::from(self.ports.contains_key(&(optional, 0)));
+        rest == count && ports.iter().all(|(n, slots)| (0..*slots).all(|i| self.ports.contains_key(&(*n, i))))
     }
 
     pub fn encode(&self, w: &mut Encoder) {
@@ -243,7 +250,9 @@ impl State {
         let Self { ports, to_guest, .. } = self;
         let slots = (h.dst.1, 0)..=(h.dst.1, u32::MAX);
         let find = |peer| ports.range(slots.clone()).find(|(_, p)| !p.closed && p.peer == peer);
-        let known = find(Some(h.src)).or_else(|| find(None).filter(|_| h.op == OP_REQUEST));
+        let abandoned = || ports.range(slots.clone()).find(|(_, p)| p.is_open() && !p.confirmed);
+        let known =
+            find(Some(h.src)).or_else(|| find(None).or_else(abandoned).filter(|_| h.op == OP_REQUEST));
         let key = known.map(|(key, _)| *key).filter(|_| h.kind == TYPE_STREAM);
         let Some(port) = key.and_then(|key| ports.get_mut(&key)) else {
             if h.op != OP_RST {
@@ -259,9 +268,18 @@ impl State {
             port.credit_requested = false;
         }
         let number = h.dst.1;
+        if h.op == OP_REQUEST && port.peer != Some(h.src) || h.op == OP_RST && !port.confirmed {
+            port.start_over();
+        }
+        port.confirmed |= !matches!(h.op, OP_REQUEST | OP_RST);
+        if port.confirmed {
+            port.unconfirmed = Vec::new();
+        }
         match h.op {
+            OP_RST if port.peer.is_none() => {}
             OP_REQUEST if port.peer.is_none() => {
                 port.peer = Some(h.src);
+                (port.peer_buffer, port.peer_taken) = (h.buffer, h.taken);
                 port.packet(number, OP_RESPONSE, 0, &[], to_guest);
             }
             OP_RW if !port.received_all && port.received.len() + data.len() <= BUFFER as usize => {
@@ -298,14 +316,16 @@ impl Port {
         for data in [&self.received, &self.to_send] {
             w.bytes(&data.iter().copied().collect::<Vec<_>>());
         }
+        w.bytes(&self.unconfirmed);
     }
 
     fn decode<R: io::Read>(r: &mut Decoder<R>) -> Result<Self, Error> {
         let has_peer = r.bool()?;
         let peer = (r.u64()?, r.u32()?);
         let mut port = Self { peer: has_peer.then_some(peer), ..Self::default() };
-        let Self { closed, read_only, received_all, sent_all, credit_requested, broken, .. } = &mut port;
-        for flag in [closed, read_only, received_all, sent_all, credit_requested, broken] {
+        let Self { confirmed, closed, read_only, received_all, sent_all, credit_requested, broken, .. } =
+            &mut port;
+        for flag in [confirmed, closed, read_only, received_all, sent_all, credit_requested, broken] {
             *flag = r.bool()?;
         }
         let Self { taken, announced, sent, peer_buffer, peer_taken, shut, .. } = &mut port;
@@ -314,6 +334,7 @@ impl Port {
         }
         port.received = r.bytes()?.into();
         port.to_send = r.bytes()?.into();
+        port.unconfirmed = r.bytes()?;
         // What `Stream` writes at once may be more, but then nothing follows.
         let limit = BUFFER as usize;
         if port.received.len() > limit || port.to_send.len() > limit && !port.sent_all {
@@ -323,8 +344,16 @@ impl Port {
     }
 
     /// In the order in which they are saved.
-    fn flags(&self) -> [bool; 6] {
-        [self.closed, self.read_only, self.received_all, self.sent_all, self.credit_requested, self.broken]
+    fn flags(&self) -> [bool; 7] {
+        [
+            self.confirmed,
+            self.closed,
+            self.read_only,
+            self.received_all,
+            self.sent_all,
+            self.credit_requested,
+            self.broken,
+        ]
     }
 
     fn numbers(&self) -> [u32; 6] {
@@ -353,6 +382,16 @@ impl Port {
         out.push_back(packet);
     }
 
+    /// Forgets a connection that the guest has not used.
+    fn start_over(&mut self) {
+        self.peer = None;
+        let sent = std::mem::take(&mut self.unconfirmed);
+        for byte in sent.into_iter().rev() {
+            self.to_send.push_front(byte);
+        }
+        (self.sent, self.shut, self.credit_requested) = (0, 0, false);
+    }
+
     fn reset(&mut self, number: u32, out: &mut VecDeque<Vec<u8>>) {
         self.packet(number, OP_RST, 0, &[], out);
         self.closed = true;
@@ -375,6 +414,9 @@ impl Port {
             }
             let data: Vec<u8> = self.to_send.drain(..n as usize).collect();
             self.packet(number, OP_RW, 0, &data, out);
+            if !self.confirmed {
+                self.unconfirmed.extend_from_slice(&data);
+            }
             self.sent = self.sent.wrapping_add(n);
         }
         let sent_all = self.broken || self.sent_all && self.to_send.is_empty();
@@ -419,9 +461,9 @@ impl Stream {
         Self::new(shared, (port, slot), Port::default())
     }
 
-    /// Takes the first slot of a port that was restored.
-    pub fn restored(shared: &Arc<Shared>, port: u32) -> Self {
-        Self { shared: shared.clone(), port: (port, 0) }
+    /// Takes a slot of a port that was restored.
+    pub fn restored(shared: &Arc<Shared>, port: u32, slot: u32) -> Self {
+        Self { shared: shared.clone(), port: (port, slot) }
     }
 
     /// Writes all of it, without waiting for room, and then nothing more.
@@ -456,7 +498,8 @@ impl Stream {
         self.shared.vsock.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for data. Returns 0 when the guest has sent all of it, or has ended.
+    /// Waits for data, and takes all that there is and fits. Returns 0 when the guest has
+    /// sent everything, or has ended.
     pub fn read(&self, buf: &mut [u8]) -> usize {
         if buf.is_empty() {
             return 0;
@@ -474,13 +517,47 @@ impl Stream {
             state = self.wait(state);
         }
         self.with(&mut state, |port, out| {
-            let n = io::Read::read(&mut port.received, buf).expect("reading memory");
+            // It can be in two pieces.
+            let mut n = 0;
+            while n < buf.len() && !port.received.is_empty() {
+                n += io::Read::read(&mut port.received, &mut buf[n..]).expect("reading memory");
+            }
             port.taken = port.taken.wrapping_add(n as u32);
             if port.is_open() && port.taken.wrapping_sub(port.announced) >= BUFFER / 2 {
                 port.packet(self.port.0, OP_CREDIT_UPDATE, 0, &[], out);
             }
             n
         })
+    }
+
+    /// Waits until the guest has sent a whole message, and there is room for an answer
+    /// of `max` bytes: then [`write`](Self::write) takes it at once. Returns its size,
+    /// with which messages start. If that is more than `max`, it does not wait for the
+    /// rest. `max` is at most half of the buffer, which is what the guest can always send.
+    ///
+    /// This takes nothing, so what waits here is saved with the stream.
+    pub fn wait_for_message(&self, max: u32) -> Option<u32> {
+        debug_assert!(max <= BUFFER / 2);
+        let mut state = self.shared.vsock.lock();
+        loop {
+            let port = &state.ports[&self.port];
+            if port.closed || port.broken || state.down {
+                return None;
+            }
+            let there = port.received.len();
+            let size = (there >= 4).then(|| u32::from_le_bytes(std::array::from_fn(|i| port.received[i])));
+            match size {
+                Some(size) if size > max => return Some(size),
+                Some(size) if there >= size as usize => {
+                    if port.to_send.len() + max as usize <= BUFFER as usize {
+                        return Some(size);
+                    }
+                }
+                _ if port.received_all => return None,
+                _ => {}
+            }
+            state = self.wait(state);
+        }
     }
 
     /// Waits for room in the buffer, not for the guest to read.
@@ -553,6 +630,80 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_whole_messages() {
+        let shared = started();
+        let stream = Stream::both(&shared, 1, 0);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| stream.wait_for_message(100));
+            send(&shared, OP_REQUEST, 0, &[], (10, 0));
+            for part in [&b"\x06\0"[..], b"\0\0", b"a"] {
+                send(&shared, OP_RW, 0, part, (10, 0));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!waiting.is_finished());
+            send(&shared, OP_RW, 0, b"b\xff\xff\0\0", (10, 0));
+            assert_eq!(waiting.join().unwrap(), Some(6));
+            assert_eq!(stream.read(&mut [0; 6]), 6);
+            // Too long, so whoever asks has to give up.
+            assert_eq!(stream.wait_for_message(100), Some(0xffff));
+            assert_eq!(stream.read(&mut [0; 9]), 4);
+
+            // No room for an answer, until the guest reads. It has taken 10 already.
+            stream.write(&vec![0; BUFFER as usize]).unwrap();
+            send(&shared, OP_RW, 0, b"\x04\0\0\0", (10, 0));
+            let waiting = s.spawn(|| stream.wait_for_message(100));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!waiting.is_finished());
+            send(&shared, OP_CREDIT_UPDATE, 0, &[], (200, 10));
+            assert_eq!(waiting.join().unwrap(), Some(4));
+        });
+        assert_eq!(stream.read(&mut [0; 9]), 4);
+        // A message that will not be complete.
+        send(&shared, OP_RW, 0, b"\x09\0\0\0", (200, 10));
+        send(&shared, OP_SHUTDOWN, SHUT_SEND, &[], (200, 10));
+        assert_eq!(stream.wait_for_message(100), None);
+    }
+
+    /// A snapshot can interrupt a program while it connects. It then tries again.
+    #[test]
+    fn abandoned_connections_can_be_replaced() {
+        const OTHER: (u64, u32) = (GUEST.0, GUEST.1 + 1);
+        let from = |src, op, len| -> [u8; HEADER] {
+            let (kind, buffer) = (TYPE_STREAM, 5);
+            let dst = (HOST_CID, 1);
+            Header { src, dst, len, kind, op, flags: 0, buffer, taken: 0 }.encode().try_into().unwrap()
+        };
+        let data = |shared: &Shared| -> Vec<u8> {
+            received(shared).into_iter().filter(|(op, ..)| *op == OP_RW).flat_map(|(.., data)| data).collect()
+        };
+        // Whether we hear of the end of the first one before the second one starts.
+        for reset_first in [true, false] {
+            let shared = started();
+            Stream::writer(&shared, 1, Some(b"0123456789".to_vec()));
+            assert!(shared.vsock.send(&from(GUEST, OP_REQUEST, 0), &[], &mut false));
+            assert_eq!(data(&shared), b"01234");
+            if reset_first {
+                assert!(shared.vsock.send(&from(GUEST, OP_RST, 0), &[], &mut false));
+                assert_eq!(data(&shared), b"");
+            }
+            // Also in a copy.
+            let saved = shared.vsock.save();
+            shared.vsock.restore(&saved);
+            assert!(shared.vsock.send(&from(OTHER, OP_REQUEST, 0), &[], &mut false));
+            assert_eq!(data(&shared), b"01234");
+            if !reset_first {
+                assert!(shared.vsock.send(&from(GUEST, OP_RST, 0), &[], &mut false));
+            }
+            // From here on, it is that one, and nobody else.
+            assert!(shared.vsock.send(&from(OTHER, OP_CREDIT_UPDATE, 0), &[], &mut false));
+            assert!(shared.vsock.send(&from(GUEST, OP_REQUEST, 0), &[], &mut false));
+            assert_eq!(received(&shared).last().unwrap().0, OP_RST);
+            assert!(shared.vsock.send(&from(OTHER, OP_RST, 0), &[], &mut false));
+            assert!(shared.vsock.lock().ports[&(1, 0)].closed);
+        }
+    }
+
+    #[test]
     fn reads_to_the_end() {
         let shared = started();
         let stream = Stream::reader(&shared, 1);
@@ -622,8 +773,8 @@ mod tests {
         assert_eq!(from(7, OP_RW, b"x"), [OP_RST]);
         assert_eq!(from(7, OP_REQUEST, b""), [OP_RESPONSE]);
         assert_eq!(from(8, OP_REQUEST, b""), [OP_RESPONSE]);
-        assert_eq!(from(9, OP_REQUEST, b""), [OP_RST]);
         assert_eq!((from(8, OP_RW, b"8"), from(7, OP_RW, b"7")), (vec![], vec![]));
+        assert_eq!(from(9, OP_REQUEST, b""), [OP_RST]);
         let read = |stream: &Stream| {
             let mut buf = [0];
             stream.read(&mut buf);

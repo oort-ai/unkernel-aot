@@ -18,6 +18,8 @@ impl Errno {
     pub const NAMETOOLONG: Self = Self(36);
     pub const PROTO: Self = Self(71);
     pub const OPNOTSUPP: Self = Self(95);
+    /// An open file that is gone.
+    pub const STALE: Self = Self(116);
 }
 
 impl From<&io::Error> for Errno {
@@ -44,7 +46,7 @@ impl From<&io::Error> for Errno {
             ErrorKind::InvalidFilename => Self::NAMETOOLONG,
             ErrorKind::DirectoryNotEmpty => Self(39),
             ErrorKind::Unsupported => Self::OPNOTSUPP,
-            ErrorKind::StaleNetworkFileHandle => Self(116),
+            ErrorKind::StaleNetworkFileHandle => Self::STALE,
             ErrorKind::QuotaExceeded => Self(122),
             _ => Self::IO,
         }

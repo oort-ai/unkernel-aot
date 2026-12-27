@@ -170,7 +170,7 @@ impl MachineBuilder {
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
             let _down = down;
-            let clock = self.restored.as_ref().map_or(Duration::ZERO, |s| s.data().clock);
+            let clock = self.restored.as_ref().map_or(Duration::ZERO, |s| s.data().clock_to_restore());
             #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
             let mut host =
                 HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks, clock);

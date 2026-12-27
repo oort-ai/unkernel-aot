@@ -134,6 +134,9 @@ The network needs no privileges. It carries TCP and UDP over IPv4.
 command.share("project", "/src").share_writable("results", "/out")
 ```
 
+A program that is [restored](#snapshots) needs its directories again, and sees the files
+as they are then. They can also be other directories, for example one for each copy.
+
 The guest cannot leave it, by `..` or by a symbolic link. Files belong to the user
 that runs the program.
 
@@ -161,7 +164,8 @@ Python is ready here after 3 to 4 s, and a restored one has answered after 0.1 s
 shell takes 12 ms instead of 40.
 `Snapshot::write_to` and `read_from` keep it in a file. It holds the memory of
 the guest, so treat the file like the secrets in it. Network connections do not
-survive, and a program with shared directories cannot be saved.
+survive. Files in shared directories are not part of it: the program goes on with those
+that are there when it is restored.
 
 `Machine::snapshot` does the same for a machine, and `Machine::suspend` for one with
 disks that it writes to.
@@ -223,7 +227,6 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
   terminal.
-- **Snapshots** of programs with shared directories.
 - **More than one CPU** per machine. Machines run in parallel with each other.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.

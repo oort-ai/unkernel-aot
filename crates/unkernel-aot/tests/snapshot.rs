@@ -115,6 +115,25 @@ fn saves_a_machine_that_boots() {
     assert_eq!(child.wait_with_output().unwrap().stdout, b"hello\n");
 }
 
+/// The guest connects its streams when it starts, and the last one when it ends.
+#[test]
+fn saves_a_program_from_start_to_end() {
+    for run in 0..4 {
+        let mut child = sh("cat; echo end; exit 3").stdin("hello\n").spawn().unwrap();
+        loop {
+            std::thread::sleep(Duration::from_micros(700 + run * 200));
+            match child.snapshot() {
+                Ok(snapshot) if run % 2 == 0 => child = restore(&snapshot).spawn().unwrap(),
+                Ok(_) => {}
+                Err(Error::Snapshot(why)) if why.contains("ended") => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!((out.code, String::from_utf8(out.stdout).unwrap()), (3, "hello\nend\n".into()));
+    }
+}
+
 #[test]
 fn saves_busy_programs() {
     let script = "echo ready; i=0; while [ $i -lt 5000 ]; do i=$((i + 1)); done & \
@@ -228,7 +247,7 @@ fn what_cannot_be_changed() {
     let changed = "can only get another input";
     config_error(restore(&snapshot).arg("x").spawn(), changed);
     config_error(restore(&snapshot).file("/x", 0o600, "x").spawn(), changed);
-    config_error(restore(&snapshot).share(".", "/x").spawn(), changed);
+    config_error(restore(&snapshot).share(".", "/x").spawn(), "no such directory");
     config_error(restore(&snapshot).memory_mib(512).spawn(), "memory");
     config_error(restore(&snapshot).network(Network::all()).spawn(), "no network");
     config_error(Machine::restore(&snapshot).spawn(), "of a program");
@@ -236,9 +255,6 @@ fn what_cannot_be_changed() {
     let child = start(sh("echo ready; sleep 100"), "ready\n");
     let snapshot = child.snapshot().unwrap();
     config_error(restore(&snapshot).stdin("x").spawn(), "input had ended");
-
-    let shared = sh("echo ready; sleep 100").share(env!("CARGO_MANIFEST_DIR"), "/x");
-    config_error(start(shared, "ready\n").snapshot(), "shared directories");
 }
 
 /// Where the console's output goes, and waiting for it.

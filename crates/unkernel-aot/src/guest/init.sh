@@ -74,7 +74,13 @@ rmdir dev/.unkernel-aot
 # Each stream has a connection to a port of the host, and a process that copies.
 # The program itself gets pipes, which it can open again by /dev/stdout.
 port() {
-	/usr/bin/kwbox vsock connect $1
+	# The host can make a snapshot at any time, which interrupts this.
+	until /usr/bin/kwbox vsock connect $1 2> $own/why$1; do
+		grep -q "connect: Interrupted" $own/why$1 || {
+			cat $own/why$1 >&2
+			return 1
+		}
+	done
 }
 mkfifo $own/in $own/out $own/err
 chown "$uid" $own/in $own/out $own/err

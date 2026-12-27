@@ -57,13 +57,14 @@ impl Child {
     /// standard output. What it has written and you have not read is saved as well,
     /// as is what it has not read of its input. Its connections to the network break.
     ///
-    /// This fails with [`Error::Snapshot`] if the program has ended, and with
-    /// [`Error::Config`] if it has [shared](crate::Command::share) directories, whose
-    /// open files only exist here.
+    /// Files in [shared](crate::Command::share) directories are not saved, only their
+    /// names.
+    ///
+    /// It takes some milliseconds, but 2 s more if the guest has to try again, for example
+    /// because a program was just starting another one.
+    ///
+    /// This fails with [`Error::Snapshot`] if the program has ended.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
-        if !self.machine.servers.is_empty() {
-            return Err(Error::Config("a program with shared directories cannot be saved".into()));
-        }
         self.machine.snapshot()
     }
 

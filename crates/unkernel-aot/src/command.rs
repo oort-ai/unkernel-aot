@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::child::{Child, ChildOutput, ChildStdin};
 use crate::share::{self, Share};
+use crate::snapshot::Data;
 use crate::vsock::Stream;
 use crate::{Error, Image, Machine, MachineBuilder, Network, Snapshot, cpio, host};
 
@@ -41,6 +42,20 @@ struct Shared {
     host: PathBuf,
     guest: String,
     writable: bool,
+}
+
+impl Shared {
+    fn path(&self) -> String {
+        format!("/{}", self.guest.trim_matches('/'))
+    }
+
+    fn open(&self) -> Result<Share, Error> {
+        if !is_below_root(&self.guest) {
+            return Err(Error::Config(format!("bad path for a shared directory: {:?}", self.guest)));
+        }
+        Share::open(&self.host, self.path(), self.writable)
+            .map_err(|e| Error::Config(format!("cannot share {}: {e}", self.host.display())))
+    }
 }
 
 #[derive(Clone)]
@@ -112,6 +127,10 @@ impl Command {
     /// [`stdin`](Self::stdin) or [`stdin_piped`](Self::stdin_piped), and ends at once
     /// without them. [`timeout`](Self::timeout) counts from now on, and
     /// [`max_output`](Self::max_output) can be set.
+    ///
+    /// If it had directories of the host, it needs [the same](Self::share), or others with
+    /// what it expects there, at the same places in the guest. See there for what follows
+    /// if their files have changed.
     ///
     /// The rest is as it was. To set it is an [`Error::Config`].
     pub fn restore(snapshot: &Snapshot) -> Self {
@@ -189,12 +208,20 @@ impl Command {
     /// In the guest, all files belong to the user that runs the program, with the
     /// permissions that they have here. Changes on the host take up to a second to
     /// be seen.
+    ///
+    /// A [restored](Self::restore) program sees the files as they are then. Those that it
+    /// had open are opened again by their names, and go on at the same offset, whatever
+    /// they contain. If one was deleted or replaced before the program was saved, or is
+    /// not there when it is restored, to use it is an error in the guest (`ESTALE`).
     pub fn share(self, host: impl Into<PathBuf>, guest: impl Into<String>) -> Self {
         self.add_share(host.into(), guest.into(), false)
     }
 
     /// Like [`share`](Self::share), but the program can also change, create and
     /// delete files there, with the rights of this process.
+    ///
+    /// If you restore a program more than once, all of them write to the directory that
+    /// you give them. Each can have one of its own.
     ///
     /// Do not trust what it leaves: a symbolic link, for example, can point to any
     /// file of the host, for a program of the host that follows it.
@@ -258,7 +285,7 @@ impl Command {
     /// Boots a machine and starts the program, without waiting for either.
     pub fn spawn(&self) -> Result<Child, Error> {
         let (machine, shares) = match &self.restored {
-            Some(snapshot) => (self.restored_machine(snapshot)?, Vec::new()),
+            Some(snapshot) => self.restored_machine(snapshot)?,
             None => self.new_machine()?,
         };
         let console = Arc::new(Mutex::new(Vec::new()));
@@ -285,10 +312,11 @@ impl Command {
                 None => self.new_stdin(shared),
             };
             let reader = |port| match self.restored {
-                Some(_) => Stream::restored(shared, port),
+                Some(_) => Stream::restored(shared, port, 0),
                 None => Stream::reader(shared, port),
             };
-            let servers = share::serve(shared, shares);
+            let saved = self.restored.as_ref().map(|snapshot| &snapshot.data().shares[..]);
+            let servers = share::serve(shared, shares, saved);
             (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS), servers)
         })?;
         machine.servers = servers?;
@@ -312,15 +340,7 @@ impl Command {
             }
             initrd.file(&format!("{DIR}/files/{i}"), *mode, data);
         }
-        let mut shares = Vec::new();
-        for Shared { host, guest, writable } in &self.shares {
-            if !is_below_root(guest) {
-                return Err(Error::Config(format!("bad path for a shared directory: {guest:?}")));
-            }
-            let share = Share::open(host, *writable)
-                .map_err(|e| Error::Config(format!("cannot share {}: {e}", host.display())))?;
-            shares.push(share);
-        }
+        let shares = self.shares.iter().map(Shared::open).collect::<Result<_, _>>()?;
         initrd.file(&format!("{DIR}/config"), 0o600, self.settings()?.as_bytes());
         initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
         initrd.file(&format!("{DIR}/start"), 0o600, include_bytes!("guest/start.sh"));
@@ -340,29 +360,48 @@ impl Command {
         }
     }
 
-    fn restored_machine(&self, snapshot: &Snapshot) -> Result<MachineBuilder, Error> {
+    fn restored_machine(&self, snapshot: &Snapshot) -> Result<(MachineBuilder, Vec<Share>), Error> {
         let new = Self::new("");
         if (&self.program, &self.args, &self.env, &self.cwd, &self.user)
             != (&new.program, &new.args, &new.env, &new.cwd, &new.user)
-            || !(self.files.is_empty() && self.shares.is_empty())
+            || !self.files.is_empty()
         {
-            return Err(Error::Config("a restored program can only get another input and network".into()));
+            return Err(Error::Config(
+                "a restored program can only get another input, network and shared directories".into(),
+            ));
         }
-        let vsock = &snapshot.data().vsock;
-        if vsock.is_used() && !vsock.has_just(&[STDOUT, STDERR, STATUS], STDIN) {
+        let Data { vsock, shares: saved, .. } = snapshot.data();
+        let ports = [(STDOUT, 1), (STDERR, 1), (STATUS, 1), (share::PORT, saved.len() as u32)];
+        if vsock.is_used() && !vsock.has_just(&ports, STDIN) {
             return Err(Error::Config("the snapshot is damaged".into()));
         }
         if !matches!(self.stdin, Stdin::Null) && !vsock.is_writable(STDIN) {
             return Err(Error::Config("the program's input had ended when it was saved".into()));
         }
-        Ok(Machine::restore_any(snapshot, true).memory_mib(self.memory_mib))
+        // In the order that the guest knows them in.
+        let mut given: Vec<_> = self.shares.iter().collect();
+        let mut shares = Vec::new();
+        for saved in saved {
+            let kind = if saved.writable { "writable" } else { "read-only" };
+            let found = given.iter().position(|s| s.path() == saved.guest && s.writable == saved.writable);
+            let Some(i) = found else {
+                let why =
+                    format!("the program had a {kind} directory at {}, and needs one again", saved.guest);
+                return Err(Error::Config(why));
+            };
+            shares.push(given.remove(i).open()?);
+        }
+        if let Some(more) = given.first() {
+            return Err(Error::Config(format!("the program had no such directory at {}", more.path())));
+        }
+        Ok((Machine::restore_any(snapshot, true).memory_mib(self.memory_mib), shares))
     }
 
     fn restored_stdin(&self, shared: &Arc<host::Shared>, snapshot: &Snapshot) -> Option<ChildStdin> {
         if !snapshot.data().vsock.is_writable(STDIN) {
             return None;
         }
-        let stream = Stream::restored(shared, STDIN);
+        let stream = Stream::restored(shared, STDIN, 0);
         match &self.stdin {
             Stdin::Null => stream.finish(),
             Stdin::Data(data) => stream.write_last(data),
@@ -397,9 +436,9 @@ impl Command {
             out += &format!("put {i} {}\n", quote(&format!("/{}", path.trim_start_matches('/')))?);
         }
         out += "}\nmount_shares() {\n:\n";
-        for (i, Shared { guest, writable, .. }) in self.shares.iter().enumerate() {
-            let guest = quote(&format!("/{}", guest.trim_matches('/')))?;
-            out += &format!("share {i} {guest}{}\n", if *writable { "" } else { " ro" });
+        for (i, share) in self.shares.iter().enumerate() {
+            let guest = quote(&share.path())?;
+            out += &format!("share {i} {guest}{}\n", if share.writable { "" } else { " ro" });
         }
         out += "}\nrun() {\nexec $box env -i";
         if !self.env.iter().any(|(k, _)| k == "HOME") {

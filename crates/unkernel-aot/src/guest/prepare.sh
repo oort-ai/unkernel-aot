@@ -11,8 +11,12 @@ put() {
 	$box mkdir -p "${2%/*}/" && $box rm -f "$2" && $box cp -p $own/files/$1 "$2" || fail "cannot add $2"
 }
 share() {
-	$box mkdir -p "$2" && $own/kwbox 9p "$1:$uid:$gid" "$2" $3 2> $own/why ||
-		fail "cannot share a directory at $2: $($box cat $own/why)"
+	$box mkdir -p "$2"
+	# See `port` in `init`.
+	until $own/kwbox 9p "$1:$uid:$gid" "$2" $3 2> $own/why; do
+		$box grep -q "Interrupted" $own/why ||
+			fail "cannot share a directory at $2: $($box cat $own/why)"
+	done
 }
 . $own/config
 

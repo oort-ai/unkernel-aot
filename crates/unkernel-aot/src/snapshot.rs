@@ -13,6 +13,7 @@ use unkernel_kernel::PAGE_SIZE;
 
 use crate::mem::{self, Fault};
 use crate::net::Flow;
+use crate::share::{self, Saved};
 use crate::vsock;
 use crate::{BlockDevice, Error};
 
@@ -20,7 +21,7 @@ use crate::{BlockDevice, Error};
 const PAGE: usize = 4096;
 
 /// Ends in the version of the format.
-const MAGIC: [u8; 8] = *b"UNKSNAP\x01";
+const MAGIC: [u8; 8] = *b"UNKSNAP\x02";
 
 /// More than any machine has.
 const MAX_CONNECTIONS: u32 = 1 << 10;
@@ -57,6 +58,18 @@ pub(crate) struct Data {
     /// If it has a network device: its TCP connections, which will be gone.
     pub network: Option<Vec<Flow>>,
     pub vsock: vsock::State,
+    /// The directories of the host that it had.
+    pub shares: Vec<Saved>,
+}
+
+impl Data {
+    /// Where the monotonic clock goes on. If there are shared directories, that is a
+    /// moment later: the guest believes what it knows of their files for a second, but
+    /// for us it may be years.
+    pub fn clock_to_restore(&self) -> Duration {
+        let skipped = if self.shares.is_empty() { Duration::ZERO } else { share::CACHED_FOR };
+        self.clock.saturating_add(skipped)
+    }
 }
 
 /// The pages that are in use, and not zero.
@@ -151,7 +164,7 @@ impl Snapshot {
     /// This makes large writes only, but for a few at the start, so there is no need
     /// for a [`BufWriter`](io::BufWriter). It does not compress.
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let Data { pages, memory, clock, console_size, input, disks, network, vsock } = self.data();
+        let Data { pages, memory, clock, console_size, input, disks, network, vsock, shares } = self.data();
         let mut w = Encoder(Vec::new());
         w.0.extend_from_slice(&MAGIC);
         w.0.extend_from_slice(&unkernel_kernel::ID);
@@ -174,6 +187,8 @@ impl Snapshot {
             w.u32(to.port().into());
         }
         vsock.encode(&mut w);
+        w.u32(shares.len() as u32);
+        shares.iter().for_each(|share| share.encode(&mut w));
         w.u32(memory.runs.len() as u32);
         for (first, n) in &memory.runs {
             w.u32(*first);
@@ -219,6 +234,7 @@ impl Snapshot {
             .collect::<Result<_, Error>>()?;
         let network = has_network.then_some(connections);
         let vsock = vsock::State::decode(&mut r)?;
+        let shares = (0..r.count(1 << 16)?).map(|_| Saved::decode(&mut r)).collect::<Result<_, _>>()?;
 
         let limit = (pages * PAGE_SIZE / PAGE) as u32;
         let mut runs = Vec::new();
@@ -234,7 +250,7 @@ impl Snapshot {
         }
         let data = r.take(count * PAGE)?;
         let memory = Memory { runs, data };
-        Ok(Self::new(Data { pages, memory, clock, console_size, input, disks, network, vsock }))
+        Ok(Self::new(Data { pages, memory, clock, console_size, input, disks, network, vsock, shares }))
     }
 }
 
@@ -257,9 +273,14 @@ fn malformed(why: &str) -> Error {
 }
 
 /// Writes numbers, little-endian, and byte strings with their length.
+#[derive(Default)]
 pub(crate) struct Encoder(Vec<u8>);
 
 impl Encoder {
+    #[cfg(test)]
+    pub fn finish(self) -> Vec<u8> {
+        self.0
+    }
     pub fn bool(&mut self, v: bool) {
         self.0.push(v.into());
     }
@@ -279,6 +300,10 @@ impl Encoder {
 pub(crate) struct Decoder<R>(R);
 
 impl<R: Read> Decoder<R> {
+    #[cfg(test)]
+    pub fn new(input: R) -> Self {
+        Self(input)
+    }
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
         self.0.read_exact(out).map_err(|e| match e.kind() {
             io::ErrorKind::UnexpectedEof => malformed("the snapshot is incomplete"),
@@ -346,6 +371,7 @@ mod tests {
             disks: vec![Disk::new(&mut MemDisk::new(5000)).unwrap()],
             network: Some(vec![(4000, "192.0.2.1:80".parse().unwrap())]),
             vsock: vsock::State::default(),
+            shares: Vec::new(),
         })
     }
 

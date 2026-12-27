@@ -242,8 +242,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
 - **Network** connections end, since the sockets on the host cannot be saved. The new
   stack does not know them, and answers with a reset. The guest may be waiting for
   data and not send anything, so we send it something that does not fit first.
-- **Shared directories** are refused. Their open files are descriptors of this
-  process.
+- **Shared directories** are not saved, but the names of the files that the guest knows
+  or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
 - **Compiled code** is thrown away. The kernel asks again whether there is a
@@ -252,6 +252,14 @@ use, of which the kernel has a map, and not zero. The devices add what they know
 The kernel takes fresh random numbers when it is restored: a test compares what two
 copies read from `/dev/urandom`. Generators inside programs are copied with their
 state.
+
+Tasks can fail to park: one that waits for another to start a program cannot, if that
+one has parked before. The kernel gives up after 2 s, and we ask again, but only after
+the guest had some time to run. Asking earlier would start the next attempt at once, and
+the same tasks would be in the way for ever.
+
+Parking also interrupts programs that are connecting a socket. Ours try again, and the
+host lets a new connection take the place of one that the guest has not used.
 
 A file with a snapshot is not trusted. What is wrong with its structure is an error.
 What is in the memory is the guest's, which can do no more with it than a guest that
@@ -348,6 +356,32 @@ The guest keeps attributes for a second, and file contents for as long as the ti
 of modification and size do not change. Writes go to the host at once. On a server
 in this container, a guest read a file of 200 MB at 325 MB/s the first time, and
 wrote at 290 MB/s; `ls -l` of 1,000 files takes 0.35 s, and creating as many 0.85 s.
+
+### Shared directories in snapshots
+
+- **The caller names the directories again**, and the snapshot only knows where the
+  guest had them. So a file with a snapshot, which can come from anybody, does not
+  decide what of the host the guest gets.
+- **Requests are whole.** The thread that serves a directory takes a request only when
+  all of it is there, and holds a lock until the answer is in the stream. The machine
+  takes these locks to save the streams. So a request is either still in the stream, or
+  its answer is.
+- **Files are found by their paths.** Open ones are opened again, and need not have the
+  same content: the directory may be a copy, on another system. But if there was already
+  another file at the path when the program was saved, or if there is none when it is
+  restored, the guest gets `ESTALE`, as from NFS. It would otherwise write to a file that
+  it has never opened.
+- **Files keep the inode numbers that the guest knows.** Otherwise it refuses to go on in
+  its working directory, or at the top of a shared one, if that is a copy. The files at the
+  known paths get the numbers of before, and any other file that happens to have one of
+  these gets another. So two files never look like one.
+- **What the guest has cached is dropped.** It believes attributes for a second, so its
+  clock goes on a second later. Contents it keeps as long as a file's version does not
+  change, which we make from the time and the size. Two directories can have files that
+  agree in both, so each machine mixes a random number into it.
+
+Files that the guest opened to append are open like that here, too. Before, the guest
+decided where the end was, and overwrote what others had written since it last looked.
 
 ## Images
 
