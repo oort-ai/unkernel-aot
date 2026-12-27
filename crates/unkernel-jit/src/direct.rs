@@ -177,8 +177,10 @@ fn read_block(memory: &[u8], cpu: u32, address: u32) -> Result<Block, Refusal> {
             return Err(Refusal::Instruction(raw));
         }
         code.push(At { inst, raw, pc });
+        // A block goes on after a jump, unless that is what it ends with. It can be the
+        // last instruction even so: a block also stops before the start of a page.
         pc = match inst {
-            Inst::Branch { target, .. } if i + 1 < length => target,
+            Inst::Branch { target, .. } => target,
             _ => pc.wrapping_add(4),
         };
     }

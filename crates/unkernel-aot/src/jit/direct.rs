@@ -150,6 +150,8 @@ struct Program {
     vectors: bool,
     /// If so, whether each has two or three special values, and nothing hides what it does.
     alone: bool,
+    /// Whether each loop has a part at the start of a page.
+    pages: bool,
     /// How many tests kwemu does without us.
     unusual: usize,
 }
@@ -364,6 +366,28 @@ impl Program {
         }
     }
 
+    fn go_to(&mut self, target: usize, call: bool) {
+        let distance = (target as i32 - self.code.len() as i32) as u32 & 0x3ff_ffff;
+        self.code.push(u32::from(call) << 31 | 0x1400_0000 | distance);
+    }
+
+    /// Some instructions at the start of a page. The loop is to begin after them, and
+    /// to call them, or to jump there and back. kwemu does not go on over there, but
+    /// ends the block after the jump.
+    fn page(&mut self) -> (usize, usize, bool) {
+        let page = (self.code.len() + 1).next_multiple_of(0x400);
+        let call = self.random.below(2) == 0;
+        let skip = self.code.len();
+        self.code.resize(page, 0);
+        for _ in 0..1 + self.random.below(8) {
+            self.some();
+        }
+        let back = self.code.len();
+        self.code.push(0xd65f_03c0); // ret
+        self.code[skip] = 0x1400_0000 | (self.code.len() - skip) as u32;
+        (page, back, call)
+    }
+
     /// A loop of random instructions. Then it writes the registers to `x24`, which
     /// goes on.
     fn test(&mut self, length: usize) {
@@ -387,7 +411,18 @@ impl Program {
         let on_the_way = mode != 0 && self.random.below(2) == 0;
         // `msr fpcr, x27`, or `xzr`, and `msr fpsr, xzr`
         self.code.extend([if on_the_way { 0xd51b_441f } else { 0xd51b_441b }, 0xd51b_443f]);
+        let page = self.pages.then(|| self.page());
         let start = self.code.len();
+        if let Some((page, back, call)) = page {
+            for _ in 0..self.random.below(8) {
+                self.some();
+            }
+            self.go_to(page, call);
+            if !call {
+                self.code.push(0xd420_0000); // brk #0
+                self.code[back] = 0x1400_0000 | (self.code.len() - back) as u32;
+            }
+        }
         if self.vectors {
             // Other values each time: `ubfiz x26, x20, #4, #6; add x26, x26, x25`
             self.code.extend([0xd37c_169a, 0x8b19_035a]);
@@ -496,14 +531,17 @@ enum Kind {
     Vectors,
     /// See `Program::alone`.
     Alone,
+    /// See `Program::pages`.
+    Pages,
 }
 
 fn compare(seed: u64, tests: usize, length: usize, kind: Kind) {
     let mut program = Program {
         random: Random(seed),
         code: Vec::new(),
-        vectors: kind != Kind::Integers,
+        vectors: matches!(kind, Kind::Vectors | Kind::Alone),
         alone: kind == Kind::Alone,
+        pages: kind == Kind::Pages,
         unusual: 0,
     };
     // What the vectors start with, after a jump: 128 of them, and
@@ -582,6 +620,11 @@ fn long_blocks() {
 #[test]
 fn many_blocks() {
     compare(3, 20, 250, Kind::Integers);
+}
+
+#[test]
+fn starts_of_pages() {
+    compare(7, 60, 12, Kind::Pages);
 }
 
 #[test]
