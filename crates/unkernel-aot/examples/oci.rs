@@ -14,9 +14,12 @@
 //! It sees no files of the host, unless `-v HOST_DIR:GUEST_DIR` comes before the
 //! image, for reading, or `-v HOST_DIR:GUEST_DIR:rw`.
 //!
+//! The program gets the input of this one. It has no terminal, so a shell shows a prompt
+//! only if it is told to: `alpine:3.22 sh -i`.
+//!
 //! With `cargo run --features jit`, guest code that runs often is compiled.
 
-use std::io::{copy, stderr, stdout};
+use std::io::{Read, Write, copy, stderr, stdin, stdout};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
@@ -51,10 +54,21 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     })?;
     #[cfg(feature = "jit")]
     let command = command.jit(true);
-    let mut child = command.network(network).memory_mib(1024).spawn()?;
+    let mut child = command.network(network).memory_mib(1024).stdin_piped().spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    // It ends with the process, at the latest.
+    std::thread::spawn(move || copy(&mut stdin(), &mut input));
     let mut errors = child.stderr.take().unwrap();
     let thread = std::thread::spawn(move || copy(&mut errors, &mut stderr()));
-    copy(&mut child.stdout.take().unwrap(), &mut stdout())?;
+    // `copy` would keep the last line until it is complete.
+    let (mut output, mut buffer) = (child.stdout.take().unwrap(), [0; 1 << 16]);
+    loop {
+        match output.read(&mut buffer)? {
+            0 => break,
+            n => stdout().write_all(&buffer[..n])?,
+        }
+        stdout().flush()?;
+    }
     thread.join().unwrap()?;
     Ok(ExitCode::from(child.wait()? as u8))
 }

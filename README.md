@@ -61,6 +61,10 @@ cargo run --release --example oci -- --net all alpine:3.22 wget -qO- https://exa
 ```
 
 ```bash
+cargo run --release --example oci -- --net all alpine:3.22 sh -i
+```
+
+```bash
 cargo run --release --example oci -- -v .:/src alpine:3.22 ls -l /src
 ```
 
