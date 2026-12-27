@@ -167,13 +167,15 @@ impl MachineBuilder {
         let parking = memory.parking().clone();
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
         let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref());
-        let mut published = Vec::new();
+        let (mut published, mut published_udp) = (Vec::new(), Vec::new());
         let (shared, network) = match Policy::new(&self.network)? {
             Some(policy) => {
                 let ports = Published::listen(&self.network)?;
                 published.extend(ports.iter().map(|p| (p.guest_port, p.address)));
+                let udp = Published::listen_udp(&self.network)?;
+                published_udp.extend(udp.iter().map(|p| (p.guest_port, p.address)));
                 let shared = |link| Arc::new(Shared::new(deadline, parking.clone(), Some(link)));
-                let (shared, thread) = net::start(policy, ports, old, shared)?;
+                let (shared, thread) = net::start(policy, ports, udp, old, shared)?;
                 (shared, Some(thread))
             }
             None => (Arc::new(Shared::new(deadline, parking, None)), None),
@@ -225,6 +227,7 @@ impl MachineBuilder {
             thread: Some(thread),
             network,
             published,
+            published_udp,
             servers: Vec::new(),
         };
         Ok((machine, extra))
@@ -282,6 +285,7 @@ pub struct Machine {
     network: Option<JoinHandle<()>>,
     /// Ports of the guest, and where the host listens for them.
     published: Vec<(u16, SocketAddr)>,
+    published_udp: Vec<(u16, SocketAddr)>,
     /// Threads that serve the machine, and end after it.
     pub(crate) servers: Vec<JoinHandle<()>>,
 }
@@ -358,6 +362,11 @@ impl Machine {
     /// [published](Network::publish). If there are several addresses, this is the first.
     pub fn published(&self, guest_port: u16) -> Option<SocketAddr> {
         self.published.iter().find(|(port, _)| *port == guest_port).map(|(_, address)| *address)
+    }
+
+    /// The same for a [UDP port](Network::publish_udp).
+    pub fn published_udp(&self, guest_port: u16) -> Option<SocketAddr> {
+        self.published_udp.iter().find(|(port, _)| *port == guest_port).map(|(_, address)| *address)
     }
 
     /// Types on the console.

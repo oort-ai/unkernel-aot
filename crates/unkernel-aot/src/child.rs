@@ -56,6 +56,11 @@ impl Child {
         self.machine.published(guest_port)
     }
 
+    /// The same for a [UDP port](crate::Network::publish_udp).
+    pub fn published_udp(&self, guest_port: u16) -> Option<SocketAddr> {
+        self.machine.published_udp(guest_port)
+    }
+
     /// Tells the program the new size of its [terminal](crate::Command::terminal).
     pub fn resize(&self, cols: u16, rows: u16) {
         if self.has_terminal {

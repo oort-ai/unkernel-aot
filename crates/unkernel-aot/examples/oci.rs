@@ -10,7 +10,8 @@
 //! or a destination, such as `pypi.org:443`, as often as needed.
 //!
 //! With `-p 8080:80` before the image, port 8080 of this host's 127.0.0.1 leads to its
-//! port 80, and with `-p 0.0.0.0:8080:80`, that of all addresses.
+//! port 80, and with `-p 0.0.0.0:8080:80`, that of all addresses. `-p 5353:53/udp` is for
+//! UDP.
 //!
 //! It sees no files of the host, unless `-v HOST_DIR:GUEST_DIR` comes before the
 //! image, for reading, or `-v HOST_DIR:GUEST_DIR:rw`.
@@ -41,7 +42,7 @@ use unkernel_aot::{Image, Network};
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
-    let usage = "usage: oci [--pull] [--fixed-addresses] [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT]... \
+    let usage = "usage: oci [--pull] [--fixed-addresses] [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT[/udp]]... \
                  [-v HOST_DIR:GUEST_DIR[:rw]]... [--layer FILE] [--cpus N] IMAGE [ARG]...";
     let (mut all, mut destinations, mut ports, mut shares) = (false, Vec::new(), Vec::new(), Vec::new());
     let (mut layer, mut cpus) = (None, 1);
@@ -85,7 +86,10 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
     let network = if all { Network::all() } else { Network::new() };
     let network = destinations.into_iter().fold(network, Network::allow);
-    let network = ports.into_iter().fold(network, |n, (host, guest)| n.publish_on(host, guest));
+    let network = ports.into_iter().fold(network, |n, (host, guest, is_udp)| match is_udp {
+        true => n.publish_udp_on(host, guest),
+        false => n.publish_on(host, guest),
+    });
 
     let name = args.next().ok_or(usage)?;
     let image = if Path::new(&name).is_file() {
@@ -169,11 +173,17 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 }
 
 /// `8080:80`, or `192.0.2.1:8080:80`, or `[::1]:8080:80`.
-fn port(text: &str) -> Option<(SocketAddr, u16)> {
+/// Also whether it is one of UDP.
+fn port(text: &str) -> Option<(SocketAddr, u16, bool)> {
+    let (text, is_udp) = match text.split_once('/') {
+        Some((text, protocol @ ("tcp" | "udp"))) => (text, protocol == "udp"),
+        Some(_) => return None,
+        None => (text, false),
+    };
     let (host, guest) = text.rsplit_once(':')?;
     let host = match host.parse::<u16>() {
         Ok(port) => (Ipv4Addr::LOCALHOST, port).into(),
         Err(_) => host.parse().ok()?,
     };
-    Some((host, guest.parse().ok()?))
+    Some((host, guest.parse().ok()?, is_udp))
 }

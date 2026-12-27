@@ -517,13 +517,23 @@ and is the same on all three systems.
   What the guest sends just before it powers off is still delivered.
 - **UDP** gets a host socket for each pair of guest port and destination, until it
   has been idle for a minute. Large datagrams are taken apart and put together.
-- **Pings** are answered by the gateway and the DNS server. Others get no answer,
-  because the host sends none.
+- **Published UDP ports** have one host socket each, and a table of the last 256 clients,
+  until they have been idle for a minute. The guest sees each as a different address, and
+  what it sends there goes to that client. If it is refused, nobody hears of it.
+- **Pings** are answered by the gateway and the DNS server. For others, the host sends one
+  itself ([`ping.rs`](../crates/unkernel-aot/src/net/ping.rs)), with the kind of socket that
+  Linux and macOS have for this, or with `IcmpSendEcho` on Windows. The guest gets its answer
+  only if the host got one. If it may not ping there, or the host may not, it is told that
+  the address is unreachable. A rule for one port allows no pings.
 - **DNS** goes to the host's own resolver (`getaddrinfo`), with its configuration.
   It answers queries for IPv4 addresses; to others, it says that there is no such
   record.
+- **IPv6** is not in the guest's kernel, which `unkernel` builds without it (+467 KB, by its
+  notes). If a name has only IPv6 addresses, the guest gets one of 240.0.0.0/5 for each,
+  which are reserved, and the host connects to the real one. It is a hash of the real one, so
+  that a guest from a snapshot does not take one for another. This is what NAT46 does.
 - A machine has at most 128 TCP connections, of which 96 can be to published ports, 32
-  UDP sockets and 16 lookups at a time, because they are file descriptors and memory of
+  UDP sockets, 16 lookups and 16 pings at a time, because they are file descriptors and memory of
   the host's process.
 
 What the guest may connect to is decided in
@@ -537,9 +547,10 @@ What the guest may connect to is decided in
   out. Names below an allowed `*.example.com` are, and its owner sees them.
 - **The host's loopback interface has its own name.** Many services there trust
   whoever can connect. No other address or name leads there, also not a name that
-  its owner points to 127.0.0.1.
+  its owner points to 127.0.0.1 or `::1`.
 - **Link-local addresses need a rule of their own**, also with `Network::all()`:
-  169.254.169.254 gives a cloud machine's credentials to whoever asks.
+  169.254.169.254 gives a cloud machine's credentials to whoever asks. The IPv6 addresses
+  that do the same cannot be allowed at all.
 
 Packets are up to 15,000 bytes, ten times those of Ethernet. On a server in this
 container, a guest received 100 MB at about 1.2 GB/s (0.1 with 1,500) and sent at

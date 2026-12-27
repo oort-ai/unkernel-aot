@@ -28,7 +28,7 @@ corosensei = "0.3"
 getrandom = { version = "0.3", features = ["std"] }
 lightstack = { git = "https://github.com/oort-ai/lightstack", rev = "a1f5e7d37bd7f37ff913e24132d7849188b19cc0" }
 mio = { version = "1.2", features = ["net", "os-poll"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 unkernel-jit = { path = "../unkernel-jit", optional = true }
 unkernel-kernel = { path = "../unkernel-kernel" }
 unkernel-oci = { path = "../unkernel-oci" }
@@ -37,7 +37,13 @@ unkernel-oci = { path = "../unkernel-oci" }
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
 
 [dev-dependencies]
 flate2 = "1.1"

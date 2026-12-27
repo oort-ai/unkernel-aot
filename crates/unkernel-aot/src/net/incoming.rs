@@ -2,14 +2,14 @@
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
-use mio::net::{TcpListener, TcpStream};
+use mio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::{GATEWAY, is_own_net};
 use crate::{Error, Network};
 
-/// A socket of the host that listens for the guest.
-pub struct Published {
-    pub socket: TcpListener,
+/// A socket of the host that listens for the guest, of either kind.
+pub struct Published<S = TcpListener> {
+    pub socket: S,
     pub address: SocketAddr,
     pub guest_port: u16,
 }
@@ -17,21 +17,35 @@ pub struct Published {
 impl Published {
     /// Takes the ports of the host.
     pub fn listen(network: &Network) -> Result<Vec<Self>, Error> {
-        let listen = |&(address, guest_port): &(SocketAddr, u16)| {
-            if guest_port == 0 {
-                return Err(Error::Config("port 0 of the guest cannot be published".into()));
-            }
-            let listening = TcpListener::bind(address).and_then(|s| Ok((s.local_addr()?, s)));
-            match listening {
-                Ok((address, socket)) => Ok(Self { socket, address, guest_port }),
-                Err(e) => {
-                    let why = format!("cannot listen on {address}: {e}");
-                    Err(Error::Io(std::io::Error::new(e.kind(), why)))
-                }
-            }
-        };
-        network.published.iter().map(listen).collect()
+        take(&network.published, |address| TcpListener::bind(address).and_then(|s| Ok((s.local_addr()?, s))))
     }
+}
+
+impl Published<UdpSocket> {
+    pub fn listen_udp(network: &Network) -> Result<Vec<Self>, Error> {
+        take(&network.published_udp, |address| {
+            UdpSocket::bind(address).and_then(|s| Ok((s.local_addr()?, s)))
+        })
+    }
+}
+
+fn take<S>(
+    ports: &[(SocketAddr, u16)],
+    listen: impl Fn(SocketAddr) -> std::io::Result<(SocketAddr, S)>,
+) -> Result<Vec<Published<S>>, Error> {
+    let take = |&(address, guest_port): &(SocketAddr, u16)| {
+        if guest_port == 0 {
+            return Err(Error::Config("port 0 of the guest cannot be published".into()));
+        }
+        match listen(address) {
+            Ok((address, socket)) => Ok(Published { socket, address, guest_port }),
+            Err(e) => {
+                let why = format!("cannot listen on {address}: {e}");
+                Err(Error::Io(std::io::Error::new(e.kind(), why)))
+            }
+        }
+    };
+    ports.iter().map(take).collect()
 }
 
 /// Who the guest sees for a client. That is the client itself, if the guest's answer

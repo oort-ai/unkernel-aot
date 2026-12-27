@@ -122,7 +122,7 @@ command.network(Network::all())
 command.network(Network::new().allow("host.internal:8080"))
 ```
 
-Others can connect to the TCP ports that you publish, as with `docker run -p`:
+Others can connect to the ports that you publish, as with `docker run -p`:
 
 ```rust
 // Port 8080 of this host's 127.0.0.1 leads to port 80 of the guest.
@@ -131,13 +131,18 @@ command.network(Network::new().publish(8080, 80))
 command.network(Network::new().publish(0, 80))
 // For everybody who can reach this host.
 command.network(Network::new().publish_on(([0, 0, 0, 0], 8080), 80))
+// UDP.
+command.network(Network::new().publish_udp(5353, 53))
 ```
 
 The host listens from the start of the machine. Until the server in the guest does, too,
 connections are reset, so wait for it or try again. Publishing a port does not allow the
 guest to connect to anything.
 
-The network needs no privileges. It carries TCP and UDP over IPv4.
+The network needs no privileges. It carries TCP, UDP and pings. The guest's kernel has only
+IPv4, but if a name has only IPv6 addresses, and the host can reach them, then so can the
+guest. The host sends the pings, and has to let its users do that: most Linux distributions,
+macOS and Windows do.
 
 What a program changes in the files of its image is gone at the end, unless you give it a
 file to keep that in. Then what one installs, the next one has:
@@ -289,7 +294,8 @@ on x86-64 should work but are untested; Windows on AArch64 is
 
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
-- **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
+- **IPv6** in the guest. The kernel that `unkernel` ships is built without it, so programs
+  that insist on it fail, and one cannot connect to an IPv6 address, only to a name.
 - **Snapshots** of programs on a terminal, or with a layer.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.

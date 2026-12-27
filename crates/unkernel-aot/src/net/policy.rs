@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 use super::{GATEWAY, HOST_NAME, is_own_net};
 use crate::Error;
 
-/// What a guest may connect to, over TCP and UDP, and which of its ports can be
+/// What a guest may connect to, over TCP and UDP, or ping, and which of its ports can be
 /// reached from outside.
 ///
 /// By default a guest has no network at all. Name what it needs:
@@ -18,14 +18,18 @@ use crate::Error;
 /// or give it everything, with [`all`](Self::all).
 ///
 /// The host makes the guest's connections, with its own addresses, so they are
-/// subject to the host's routes and firewall. The guest has only IPv4. Nobody can
-/// connect to it, except to ports that you [`publish`](Self::publish).
+/// subject to the host's routes and firewall. Nobody can connect to it, except to ports that
+/// you [`publish`](Self::publish).
+///
+/// The guest's kernel has only IPv4. It can still connect to names that only have IPv6
+/// addresses, if the host can: it gets an address of 240.0.0.0/5 for them, which nobody has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Network {
     all: bool,
     rules: Vec<String>,
     /// Where the host listens, and the port of the guest.
     pub(super) published: Vec<(SocketAddr, u16)>,
+    pub(super) published_udp: Vec<(SocketAddr, u16)>,
 }
 
 impl Network {
@@ -39,12 +43,14 @@ impl Network {
     /// you can still [`allow`](Self::allow):
     ///
     /// - services on the host's own loopback interface;
-    /// - link-local addresses (169.254.0.0/16), where clouds hand out credentials.
+    /// - link-local addresses (169.254.0.0/16), and their like for IPv6, where clouds hand out
+    ///   credentials.
     pub fn all() -> Self {
         Self { all: true, ..Self::default() }
     }
 
-    /// Allows one destination, on all ports or, with `:PORT` at the end, on one:
+    /// Allows one destination, on all ports and for pings, or with `:PORT` at the end, on
+    /// one port:
     ///
     /// - `example.com`, a name;
     /// - `*.example.com`, all names below that, but not itself;
@@ -96,6 +102,22 @@ impl Network {
         self.published.push((host.into(), guest));
         self
     }
+
+    /// Like [`publish`](Self::publish), for a UDP port.
+    /// [`Child::published_udp`](crate::Child::published_udp) tells which one the system chose.
+    ///
+    /// The guest can answer a client for a minute after its last datagram. If nothing listens
+    /// in the guest, clients do not hear of it.
+    pub fn publish_udp(self, host: u16, guest: u16) -> Self {
+        self.publish_udp_on((Ipv4Addr::LOCALHOST, host), guest)
+    }
+
+    /// Like [`publish_on`](Self::publish_on), for a UDP port. **Who can reach that address can
+    /// send to the guest.**
+    pub fn publish_udp_on(mut self, host: impl Into<SocketAddr>, guest: u16) -> Self {
+        self.published_udp.push((host.into(), guest));
+        self
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,7 +142,9 @@ struct Rule {
 impl Rule {
     fn parse(text: &str) -> Result<Self, String> {
         let (target, port) = match text.rsplit_once(':') {
-            Some((target, _)) if target.contains(':') => return Err("IPv6 is not supported".into()),
+            Some((target, _)) if target.contains(':') => {
+                return Err("the guest has no IPv6, but can reach names with it".into());
+            }
             Some((target, port)) => match port.parse() {
                 Ok(port) if port > 0 => (target, Some(port)),
                 _ => return Err("the port is not a number".into()),
@@ -201,6 +225,8 @@ pub struct Policy {
     rules: Vec<Rule>,
     /// By address, the rules for the names that had it.
     resolved: BTreeMap<Ipv4Addr, Vec<usize>>,
+    /// The IPv6 addresses that the guest knows by one that we made up.
+    stand_ins: BTreeMap<Ipv4Addr, Ipv6Addr>,
 }
 
 impl Policy {
@@ -211,8 +237,14 @@ impl Policy {
                 .map_err(|why| Error::Config(format!("bad destination for the network, {text:?}: {why}")))
         });
         let rules = rules.collect::<Result<Vec<_>, _>>()?;
-        let some = network.all || !rules.is_empty() || !network.published.is_empty();
-        Ok(some.then(|| Self { all: network.all, rules, resolved: BTreeMap::new() }))
+        let is_published = !network.published.is_empty() || !network.published_udp.is_empty();
+        let some = network.all || !rules.is_empty() || is_published;
+        Ok(some.then(|| Self {
+            all: network.all,
+            rules,
+            resolved: BTreeMap::new(),
+            stand_ins: BTreeMap::new(),
+        }))
     }
 
     fn rules_for<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
@@ -239,28 +271,86 @@ impl Policy {
         }
     }
 
-    /// Remembers what an allowed name stands for.
-    pub fn resolved(&mut self, name: &str, addresses: &[Ipv4Addr]) {
+    /// Remembers what an allowed name stands for. Returns the addresses for the guest: only if
+    /// there are none of IPv4, it gets some for those of IPv6.
+    pub fn resolved(&mut self, name: &str, addresses: &[IpAddr]) -> Vec<Ipv4Addr> {
+        let v4 = addresses.iter().filter_map(|a| if let IpAddr::V4(a) = a { Some(*a) } else { None });
+        let mut out: Vec<_> = v4.collect();
+        if out.is_empty() {
+            for address in addresses {
+                if let IpAddr::V6(address) = address
+                    && is_for_guests(*address)
+                {
+                    out.extend(self.stand_in(*address));
+                }
+            }
+        }
         let rules: Vec<usize> = self.rules_for(name).collect();
-        for address in addresses {
+        for address in &out {
             if self.resolved.len() >= MAX_RESOLVED && !self.resolved.contains_key(address) {
-                return;
+                break;
             }
             let known = self.resolved.entry(*address).or_default();
             known.extend(rules.iter().filter(|r| !known.contains(r)).collect::<Vec<_>>());
         }
+        out
+    }
+
+    /// An address for this one, if there are not too many. It depends on that alone, almost
+    /// always, so that a guest that is restored from a snapshot can only know the right one.
+    pub(super) fn stand_in(&mut self, address: Ipv6Addr) -> Option<Ipv4Addr> {
+        // The finalizer of MurmurHash3, for each half.
+        let mix = |mut x: u64| {
+            x = (x ^ x >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x = (x ^ x >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ x >> 33
+        };
+        let bits = address.to_bits();
+        let start = mix(mix((bits >> 64) as u64) ^ bits as u64) as u32;
+        for i in 0..64 {
+            let candidate = Ipv4Addr::from_bits(STAND_INS | start.wrapping_add(i) & !STAND_INS_MASK);
+            match self.stand_ins.get(&candidate) {
+                Some(known) if *known == address => return Some(candidate),
+                Some(_) => {}
+                None if self.stand_ins.len() >= MAX_RESOLVED => return None,
+                None => {
+                    self.stand_ins.insert(candidate, address);
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
 
     /// Where the host has to connect to for the guest, if it may.
-    pub fn destination(&self, to: SocketAddrV4) -> Option<SocketAddrV4> {
-        let (address, port) = (*to.ip(), to.port());
-        let mut rules = self.rules.iter().filter(|r| r.has_port(port));
+    pub fn destination(&self, to: SocketAddrV4) -> Option<SocketAddr> {
+        let port = to.port();
         if port == 0 {
             return None;
         }
+        self.address(*to.ip(), Some(port)).map(|address| SocketAddr::new(address, port))
+    }
+
+    /// Whom the host has to ping for the guest, if it may. A rule for one port does not
+    /// allow that.
+    pub fn ping(&self, to: Ipv4Addr) -> Option<IpAddr> {
+        self.address(to, None)
+    }
+
+    fn address(&self, address: Ipv4Addr, port: Option<u16>) -> Option<IpAddr> {
+        let has_port = |r: &Rule| match port {
+            Some(port) => r.has_port(port),
+            None => r.port.is_none(),
+        };
+        let mut rules = self.rules.iter().filter(|r| has_port(r));
         if address == GATEWAY {
             let allowed = rules.any(|r| r.target == Target::Host);
-            return allowed.then_some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            return allowed.then_some(Ipv4Addr::LOCALHOST.into());
+        }
+        let resolved =
+            || self.resolved.get(&address).is_some_and(|r| r.iter().any(|i| has_port(&self.rules[*i])));
+        if let Some(known) = self.stand_ins.get(&address) {
+            return (self.all || resolved()).then_some((*known).into());
         }
         // 0.0.0.0 is the host itself, on some systems.
         let first = address.octets()[0];
@@ -269,15 +359,35 @@ impl Policy {
         }
         let bits = address.to_bits();
         if rules.any(|r| matches!(r.target, Target::Net { base, mask } if bits & mask == base)) {
-            return Some(to);
+            return Some(address.into());
         }
         // Not because of a name: whoever owns that decides on its address.
         if address.is_link_local() {
             return None;
         }
-        let resolved =
-            || self.resolved.get(&address).is_some_and(|r| r.iter().any(|i| self.rules[*i].has_port(port)));
-        (self.all || resolved()).then_some(to)
+        (self.all || resolved()).then_some(address.into())
+    }
+}
+
+/// Addresses that are reserved, and which no host has.
+const STAND_INS: u32 = 240 << 24;
+const STAND_INS_MASK: u32 = 0xf800_0000;
+
+/// Whether a name can lead a guest there: not to the host itself, or to where only the host
+/// should go.
+fn is_for_guests(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    match segments {
+        // How to reach IPv4 through a translator.
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+            let v4 = Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low));
+            let first = v4.octets()[0];
+            !v4.is_link_local() && !matches!(first, 0 | 127 | 224..)
+        }
+        // Where Amazon's and Google's clouds hand out credentials.
+        [0xfd00, 0xec2, ..] | [0xfd20, 0xce, ..] => false,
+        // Global addresses, and those of local networks.
+        [first, ..] => first >> 13 == 1 || first >> 9 == 0xfc >> 1,
     }
 }
 
@@ -314,7 +424,7 @@ mod tests {
         }
         assert!(!reaches(&p, "192.0.2.1:443"));
         let addresses = ["192.0.2.1", "169.254.169.254", "127.0.0.1"].map(|a| a.parse().unwrap());
-        p.resolved("a.example", &addresses);
+        assert_eq!(p.resolved("a.example", &addresses), addresses);
         assert!(reaches(&p, "192.0.2.1:443") && !reaches(&p, "192.0.2.1:80"));
         assert!(!reaches(&p, "169.254.169.254:443") && !reaches(&p, "127.0.0.1:443"));
         // Two names, one address.
@@ -344,6 +454,72 @@ mod tests {
         assert_eq!(p.destination("10.0.2.2:81".parse().unwrap()), Some("127.0.0.1:81".parse().unwrap()));
         assert!(!reaches(&p, "10.0.2.2:80"));
         assert_eq!(p.name("host.internal"), Name::Host);
+    }
+
+    #[test]
+    fn names_with_ipv6() {
+        let mut p = policy(Network::new().allow("a.example:443").allow("b.example"));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (one, two) = (ip("2001:db8::1"), ip("fd12::2"));
+        let guest = p.resolved("a.example", &[one, two]);
+        assert!(guest.len() == 2 && guest.iter().all(|a| (240..248).contains(&a.octets()[0])), "{guest:?}");
+        for (known, real) in guest.iter().zip([one, two]) {
+            let to = |port| p.destination(SocketAddrV4::new(*known, port));
+            assert_eq!((to(443), to(80)), (Some(SocketAddr::new(real, 443)), None));
+            assert_eq!(p.ping(*known), None);
+        }
+        // The same ones each time, in another machine as well.
+        assert_eq!(p.resolved("b.example", &[two]), guest[1..]);
+        assert_eq!(p.ping(guest[1]), Some(two));
+        assert_eq!(policy(Network::all()).resolved("c.example", &[two, one]), [guest[1], guest[0]]);
+        // Others lead nowhere, also with everything allowed.
+        let mut all = policy(Network::all());
+        assert!(!reaches(&all, &format!("{}:443", guest[0])));
+        // IPv4 is enough.
+        let v4 = Ipv4Addr::new(192, 0, 2, 1);
+        assert_eq!(p.resolved("a.example", &[one, v4.into()]), [v4]);
+
+        for not in [
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "fe80::1",
+            "ff02::1",
+            "fec0::1",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+        ] {
+            assert!(all.resolved("c.example", &[ip(not)]).is_empty(), "{not}");
+        }
+        assert_eq!(all.resolved("c.example", &[ip("64:ff9b::102:304")]).len(), 1);
+    }
+
+    #[test]
+    fn stand_ins_are_limited() {
+        let mut p = policy(Network::all());
+        let address = |i| Ipv6Addr::from_bits((0x2001 << 112) + i);
+        let known: std::collections::BTreeSet<_> =
+            (0..MAX_RESOLVED as u128).map(|i| p.stand_in(address(i)).unwrap()).collect();
+        assert_eq!(known.len(), MAX_RESOLVED);
+        assert_eq!(p.stand_in(address(1 << 20)), None);
+        assert!(p.stand_in(address(5)).is_some());
+    }
+
+    #[test]
+    fn pings() {
+        let p = policy(Network::new().allow("192.0.2.0/24").allow("198.51.100.7:53"));
+        let ping = |p: &Policy, to: &str| p.ping(to.parse().unwrap());
+        assert!(ping(&p, "192.0.2.9").is_some() && ping(&p, "198.51.100.7").is_none());
+        let p = policy(Network::all());
+        assert!(ping(&p, "1.1.1.1").is_some());
+        assert!(
+            ["169.254.169.254", "127.0.0.1", "10.0.2.9", "255.255.255.255"]
+                .iter()
+                .all(|a| ping(&p, a).is_none())
+        );
     }
 
     #[test]

@@ -336,7 +336,7 @@ impl Command {
 
     /// Has programs in the guest always use the same addresses (default: no). Compiled code
     /// is for some address, so many processes of one program, as shell scripts start them,
-    /// can then share it: such scripts take up to half the time, with [`jit`](Self::jit).
+    /// can then share it: such scripts take up to half the time, with `jit`.
     /// Others are as fast as before.
     ///
     /// Linux makes addresses random so that bugs of a program are harder to exploit. Leave that

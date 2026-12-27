@@ -16,7 +16,7 @@ pub struct Query {
     /// The message, up to the end of its question.
     message: Vec<u8>,
     pub name: String,
-    /// Whether it is about IPv4 addresses. We know of nothing else.
+    /// Whether it is about IPv4 addresses. The guest has no others.
     pub for_address: bool,
 }
 

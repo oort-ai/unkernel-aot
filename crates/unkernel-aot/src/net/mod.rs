@@ -4,6 +4,7 @@
 
 mod dns;
 mod incoming;
+mod ping;
 mod policy;
 mod stack;
 

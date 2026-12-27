@@ -239,6 +239,67 @@ fn published_port_of_nobody() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+#[test]
+fn published_udp_port() {
+    // Each of these serves one client.
+    let script = "for i in 1 2; do nc -u -l -p 53 -e cat & done; wait";
+    let child = sh(script, Network::new().publish_udp(0, 53)).spawn().unwrap();
+    let address = child.published_udp(53).unwrap();
+    assert!(address.ip().is_loopback() && child.published(53).is_none());
+    let client = || {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        socket
+    };
+    let ask = |client: &UdpSocket, question: &[u8]| {
+        let (start, mut buf) = (Instant::now(), [0; 9000]);
+        // Until something listens in the guest. What was asked before can be answered late.
+        while start.elapsed() < LIMIT {
+            client.send(question).unwrap();
+            while let Ok(n) = client.recv(&mut buf) {
+                if buf[..n] == *question {
+                    return;
+                }
+            }
+        }
+        panic!("no answer");
+    };
+    let clients = [client(), client()];
+    ask(&clients[0], b"one");
+    ask(&clients[1], b"two");
+    ask(&clients[0], b"three");
+    ask(&clients[1], &[7; 1000]);
+
+    // The port is somebody else's, but only for UDP.
+    let taken = sh("true", Network::new().publish_udp(address.port(), 53)).spawn().err().unwrap();
+    assert!(taken.to_string().contains(&address.to_string()), "{taken}");
+}
+
+#[test]
+fn pings() {
+    // Finds the address of this host, and sends nothing.
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let own = socket.connect("192.0.2.1:9").and_then(|()| socket.local_addr()).ok().map(|a| a.ip());
+    let ping = |to: &str, seconds: u32, network| {
+        let out =
+            sh(&format!("ping -c 1 -W {seconds} {to} > /tmp/out; echo $?; cat /tmp/out"), network).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    assert!(ping("10.0.2.2", 9, Network::all()).starts_with("0\n"));
+    assert!(ping("192.0.2.1", 1, Network::new().allow("192.0.2.1:80")).starts_with("1\n"));
+    let Some(own) = own.filter(|a| !a.is_loopback()) else { return };
+    // Linux has a setting for who may.
+    let kind = (socket2::Domain::IPV4, socket2::Protocol::ICMPV4);
+    let may = cfg!(windows)
+        || [socket2::Type::DGRAM, socket2::Type::RAW]
+            .iter()
+            .any(|t| socket2::Socket::new(kind.0, *t, Some(kind.1)).is_ok());
+    let out = ping(&own.to_string(), if may { 9 } else { 1 }, Network::all());
+    assert!(out.starts_with(if may { "0\n" } else { "1\n" }), "{out}");
+    println!("{own}: {out}");
+}
+
 /// Publishing a port allows nothing else.
 #[test]
 fn published_port_is_all() {
