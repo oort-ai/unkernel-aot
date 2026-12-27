@@ -1,2 +1,5 @@
 /target
 /artifacts
+/benchmarks/unkernel-js/node_modules
+/benchmarks/unkernel-rs/target
+/benchmarks/go-linux/bench-go

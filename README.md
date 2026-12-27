@@ -340,6 +340,19 @@ on x86-64 should work but are untested; Windows on AArch64 is
 
 [docs/design.md](docs/design.md) has the reasons and the measurements.
 
+## Benchmarks
+
+Medians on Linux x86-64 (AMD Ryzen 5 5600G, 256 MiB guest RAM; every run includes a fresh boot). See [benchmarks/README.md](benchmarks/README.md) for interpreter-only numbers, methodology, and scripts to reproduce (`python3 benchmarks/run.py`).
+
+| Workload (includes boot) | unkernel-aot (`jit-direct`) | unkernel-aot (`jit`) | [unkernel](https://github.com/pithings/unkernel) (Node.js, JIT) | [go-linux](https://github.com/goccy/go-linux) (`BasicBlockJIT`) | [unkernel-rs](https://github.com/NJannasch/unkernel-rs) (Wasmtime, JIT) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| boot, run `true`, power off | **39.5 ms** | 44.0 ms | 62.6 ms | 284.7 ms | 417.7 ms |
+| 200 times `/bin/true` | **123.1 ms** | 130.8 ms | 134.2 ms | 347.0 ms | 797.9 ms |
+| shell loop, 20k turns | **540.5 ms** | 1583.1 ms | 1372.0 ms | 560.1 ms | 2750.6 ms |
+| awk loop, 20k turns | **198.6 ms** | 443.3 ms | 352.5 ms | 372.2 ms | 1038.0 ms |
+| `sha256sum` of 8 MiB | **225.3 ms** | 418.8 ms | 437.5 ms | 544.2 ms | 1079.4 ms |
+| `seq 20000 \| sort -r \| gzip` | **267.6 ms** | 671.3 ms | 664.1 ms | 483.9 ms | 1853.6 ms |
+
 ## What is missing
 
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;

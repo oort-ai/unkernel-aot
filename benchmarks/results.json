@@ -1,0 +1,384 @@
+{
+  "env": {
+    "date": "2026-12-27",
+    "os": "Linux 7.3.8-zen1-1-zen (x86_64)",
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "cpus": 12,
+    "rustc": "rustc 1.103.0-nightly (33686a574 2026-12-24)",
+    "node": "v26.15.1",
+    "go": "go version go1.27.5-X:nodwarf5 linux/amd64"
+  },
+  "reports": [
+    {
+      "impl": "unkernel-aot (interp)",
+      "results": [
+        {
+          "best_ms": 38.80047,
+          "median_ms": 39.697050999999995,
+          "name": "boot, run `true`, power off",
+          "runs": 20
+        },
+        {
+          "best_ms": 118.44260600000001,
+          "median_ms": 119.207797,
+          "name": "200 times /bin/true",
+          "runs": 5
+        },
+        {
+          "best_ms": 2195.961407,
+          "median_ms": 2210.884258,
+          "name": "shell loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 858.744546,
+          "median_ms": 863.6392910000001,
+          "name": "awk loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 2019.285445,
+          "median_ms": 2022.9285840000002,
+          "name": "sha256sum of 8 MiB",
+          "runs": 5
+        },
+        {
+          "best_ms": 1124.922301,
+          "median_ms": 1137.074517,
+          "name": "seq | sort -r | gzip",
+          "runs": 5
+        }
+      ]
+    },
+    {
+      "impl": "unkernel-aot (jit)",
+      "results": [
+        {
+          "best_ms": 42.600753,
+          "median_ms": 44.037871,
+          "name": "boot, run `true`, power off",
+          "runs": 20
+        },
+        {
+          "best_ms": 130.128818,
+          "median_ms": 130.767856,
+          "name": "200 times /bin/true",
+          "runs": 5
+        },
+        {
+          "best_ms": 1542.299399,
+          "median_ms": 1583.05936,
+          "name": "shell loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 438.778565,
+          "median_ms": 443.333501,
+          "name": "awk loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 417.89132,
+          "median_ms": 418.76471,
+          "name": "sha256sum of 8 MiB",
+          "runs": 5
+        },
+        {
+          "best_ms": 664.256706,
+          "median_ms": 671.264815,
+          "name": "seq | sort -r | gzip",
+          "runs": 5
+        }
+      ]
+    },
+    {
+      "impl": "unkernel-aot (jit-direct)",
+      "results": [
+        {
+          "best_ms": 38.471872999999995,
+          "median_ms": 39.460944999999995,
+          "name": "boot, run `true`, power off",
+          "runs": 20
+        },
+        {
+          "best_ms": 121.303624,
+          "median_ms": 123.08200699999999,
+          "name": "200 times /bin/true",
+          "runs": 5
+        },
+        {
+          "best_ms": 530.4716900000001,
+          "median_ms": 540.471768,
+          "name": "shell loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 195.96525300000002,
+          "median_ms": 198.595337,
+          "name": "awk loop, 20k turns",
+          "runs": 5
+        },
+        {
+          "best_ms": 222.318252,
+          "median_ms": 225.284459,
+          "name": "sha256sum of 8 MiB",
+          "runs": 5
+        },
+        {
+          "best_ms": 264.783357,
+          "median_ms": 267.617343,
+          "name": "seq | sort -r | gzip",
+          "runs": 5
+        }
+      ]
+    },
+    {
+      "impl": "unkernel (Node.js, interp)",
+      "module_compile_ms": 1081.6658819999998,
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 57.98024400000031,
+          "best_ms": 55.20467800000006
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 132.02768500000002,
+          "best_ms": 131.67812099999992
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 2316.1864369999985,
+          "best_ms": 2300.043895999999
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 670.2271539999965,
+          "best_ms": 658.1020059999992
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 2223.077899,
+          "best_ms": 2208.7935279999983
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 1196.719570000001,
+          "best_ms": 1191.9110819999987
+        }
+      ]
+    },
+    {
+      "impl": "unkernel (Node.js, JIT)",
+      "module_compile_ms": 23.758507,
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 62.550070000000005,
+          "best_ms": 58.30284400000005
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 134.15197599999988,
+          "best_ms": 131.37288000000012
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 1371.9979150000004,
+          "best_ms": 1317.5833389999998
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 352.4718679999987,
+          "best_ms": 350.7159449999999
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 437.47644299999956,
+          "best_ms": 435.0439609999994
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 664.1384429999998,
+          "best_ms": 646.6874199999984
+        }
+      ]
+    },
+    {
+      "impl": "unkernel-rs (Wasmtime, interp)",
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 368.820711,
+          "best_ms": 361.486996
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 731.208109,
+          "best_ms": 729.790476
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 3793.32613,
+          "best_ms": 3770.828995
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 1567.736699,
+          "best_ms": 1538.3006099999998
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 5334.095209,
+          "best_ms": 5321.560597000001
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 2322.2580700000003,
+          "best_ms": 2301.541625
+        }
+      ]
+    },
+    {
+      "impl": "unkernel-rs (Wasmtime, JIT)",
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 417.721752,
+          "best_ms": 386.924286
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 797.915912,
+          "best_ms": 770.790007
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 2750.5975249999997,
+          "best_ms": 2732.4545220000005
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 1038.0077800000001,
+          "best_ms": 1028.7919109999998
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 1079.4022969999999,
+          "best_ms": 1060.787758
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 1853.6453769999998,
+          "best_ms": 1828.286996
+        }
+      ]
+    },
+    {
+      "impl": "go-linux (interp)",
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 60.220349,
+          "best_ms": 57.734377
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 151.38606,
+          "best_ms": 149.375353
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 2570.328063,
+          "best_ms": 2557.807931
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 863.81515,
+          "best_ms": 834.902971
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 2434.059253,
+          "best_ms": 2422.24861
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 1437.124708,
+          "best_ms": 1416.582912
+        }
+      ]
+    },
+    {
+      "impl": "go-linux (BasicBlockJIT)",
+      "results": [
+        {
+          "name": "boot, run `true`, power off",
+          "runs": 20,
+          "median_ms": 284.721623,
+          "best_ms": 276.794148
+        },
+        {
+          "name": "200 times /bin/true",
+          "runs": 5,
+          "median_ms": 347.029269,
+          "best_ms": 346.121798
+        },
+        {
+          "name": "shell loop, 20k turns",
+          "runs": 5,
+          "median_ms": 560.14734,
+          "best_ms": 553.414858
+        },
+        {
+          "name": "awk loop, 20k turns",
+          "runs": 5,
+          "median_ms": 372.194688,
+          "best_ms": 368.992566
+        },
+        {
+          "name": "sha256sum of 8 MiB",
+          "runs": 5,
+          "median_ms": 544.190931,
+          "best_ms": 539.951924
+        },
+        {
+          "name": "seq | sort -r | gzip",
+          "runs": 5,
+          "median_ms": 483.885217,
+          "best_ms": 470.347065
+        }
+      ]
+    }
+  ]
+}
