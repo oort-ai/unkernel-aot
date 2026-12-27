@@ -60,7 +60,7 @@ fn compile(memory: &[u8], region: u32) -> Result<usize, Refusal> {
     let env = Env { memory: memory.as_ptr() as usize, size: memory.len() as u64, call, links };
     let first = read32(memory, REGION + layout::region::MEMBERS).unwrap();
     let block = CPU + layout::cpu::BLOCKS + first % 32768 * layout::block::SIZE;
-    let request = Request { cpu: CPU, block, region, interpret: 1 };
+    let request = Request { cpu: CPU, block, region, interpret: 1, regs: 0 };
     Compiler::new(env).unwrap().compile_direct(memory, &request).map(|(_, _, length)| length)
 }
 
@@ -74,7 +74,7 @@ fn any_instructions_compile() {
         let memory = guest(&mut random, members, length, |random| {
             loop {
                 let raw = random.next() as u32;
-                if decode(raw, 0) != Inst::Vector {
+                if decode(raw, 0) != Inst::Unknown {
                     return raw;
                 }
             }
@@ -90,8 +90,8 @@ fn any_instructions_compile() {
 
 #[test]
 fn vectors_are_refused() {
-    let memory = guest(&mut Random(1), 1, 3, |_| 0x4e01_0c20);
-    assert!(matches!(compile(&memory, REGION), Err(Refusal::Instruction(0x4e01_0c20))));
+    let memory = guest(&mut Random(1), 1, 3, |_| 0x4e28_4820);
+    assert!(matches!(compile(&memory, REGION), Err(Refusal::Instruction(0x4e28_4820))));
 }
 
 /// Nothing in the guest's memory makes this fail in other ways.

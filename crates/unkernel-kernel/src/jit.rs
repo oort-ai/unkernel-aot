@@ -77,6 +77,9 @@ pub struct Blocks {
     pub region: u32,
     /// See [`INTERPRET`].
     pub interpret: u32,
+    /// The registers of the program that ran last, or 0. It is probably the one that this
+    /// is for, but that is not certain.
+    pub regs: u32,
 }
 
 /// What a compiler can do beyond the instructions that kwemu always uses. It makes
@@ -146,6 +149,8 @@ pub(crate) struct Jit {
     slots: Box<[Option<Box<Slot>>; COUNT]>,
     /// Made before kwemu says where it goes.
     pending: Option<Code>,
+    /// The registers of what ran last.
+    regs: u32,
     /// Out of use, but some call has not returned, or had not when we last looked.
     /// They are freed at the latest with the kernel, after all tasks: a task that is
     /// abandoned in a call never returns from it.
@@ -155,7 +160,13 @@ pub(crate) struct Jit {
 
 impl Default for Jit {
     fn default() -> Self {
-        Self { compiler: None, slots: Box::new([const { None }; COUNT]), pending: None, retired: Vec::new() }
+        Self {
+            compiler: None,
+            slots: Box::new([const { None }; COUNT]),
+            pending: None,
+            regs: 0,
+            retired: Vec::new(),
+        }
     }
 }
 
@@ -235,28 +246,35 @@ impl Host {
     /// Instead of kwemu's `emitModule`: whether it is done. If so, `result` is the size of
     /// the module, and that there was no error.
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
+        self.jit.pending = None;
+        self.jit.pending = self.jit_directly(result, [cpu, block, region], limit);
+        self.jit.pending.is_some()
+    }
+
+    fn jit_directly(&mut self, result: i64, blocks: [i64; 3], limit: i64) -> Option<Code> {
         // kwemu uses this to tell how large a region may grow. It is about what a module
         // has, of at most 32 KiB.
         const SIZE: usize = 40;
-        self.jit.pending = None;
-        let mut code = || {
-            let [cpu, block, region] = [cpu, block, region].map(u32::try_from);
-            let blocks =
-                Blocks { cpu: cpu.ok()?, block: block.ok()?, region: region.ok()?, interpret: INTERPRET };
-            let compiler = self.jit.compiler.as_mut()?.as_mut()?;
-            let (code, length) = compiler.compile_directly(&self.memory, blocks)?;
-            // The operations of the block, all of which are compiled.
-            let ops = *self.memory.get(blocks.block as usize + 36..)?.first_chunk::<2>()?;
-            let ops = u64::from(u16::from_le_bytes(ops));
-            let size = (length * SIZE).min(32 << 10) as u64;
-            for (at, value) in [(limit, ops), (result, size)] {
-                *self.memory.get_mut(at as u32 as usize..)?.first_chunk_mut()? = value.to_le_bytes();
-            }
-            *self.memory.get_mut(result as u32 as usize + 8..)?.first_chunk_mut()? = 0u16.to_le_bytes();
-            Some(code)
-        };
-        self.jit.pending = code();
-        self.jit.pending.is_some()
+        let [cpu, block, region] = blocks.map(u32::try_from);
+        let regs = self.jit.regs;
+        let blocks =
+            Blocks { cpu: cpu.ok()?, block: block.ok()?, region: region.ok()?, interpret: INTERPRET, regs };
+        let compiler = self.jit.compiler.as_mut()?.as_mut()?;
+        let (code, length) = compiler.compile_directly(&self.memory, blocks)?;
+        // The operations of the block, all of which are compiled.
+        let ops = *self.memory.get(blocks.block as usize + 36..)?.first_chunk::<2>()?;
+        let ops = u64::from(u16::from_le_bytes(ops));
+        let size = (length * SIZE).min(32 << 10) as u64;
+        for (at, value) in [(limit, ops), (result, size)] {
+            *self.memory.get_mut(at as u32 as usize..)?.first_chunk_mut()? = value.to_le_bytes();
+        }
+        *self.memory.get_mut(result as u32 as usize + 8..)?.first_chunk_mut()? = 0u16.to_le_bytes();
+        Some(code)
+    }
+
+    #[inline(always)]
+    pub(crate) fn jit_entered(&mut self, regs: i64) {
+        self.jit.regs = regs as u32;
     }
 
     pub(crate) fn jit_free(&mut self, slot: i32) {

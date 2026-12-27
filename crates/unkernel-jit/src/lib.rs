@@ -225,6 +225,15 @@ impl Compiler {
         use direct::{Refusal, layout};
         let blocks = direct::read_blocks(memory, request)?;
         let irq = direct::irq_pending(memory, request.cpu)?;
+        let uses =
+            |f: fn(&direct::decode::Inst) -> bool| blocks.iter().any(|b| b.code.iter().any(|at| f(&at.inst)));
+        let vectors = self.compiler.features();
+        if uses(|inst| inst.is_vector()) && !(vectors.vectors && vectors.multiply_add) {
+            return Err(Refusal::Host);
+        }
+        if uses(|inst| inst.is_float()) && direct::is_unusual(memory, request.regs) {
+            return Err(Refusal::Request);
+        }
         let direct = match &mut self.direct {
             Some(direct) => direct,
             None => {
@@ -237,11 +246,11 @@ impl Compiler {
                     return Err(Refusal::Request);
                 }
                 let mut asm = arch::Asm::new(features);
-                arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
+                let tables = arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
                 let code = asm.finish().map_err(|_| Refusal::Host)?;
                 let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;
                 let enter = region.start() as usize;
-                let shared = arch::direct::Shared { enter, cpu: request.cpu, irq };
+                let shared = arch::direct::Shared { enter, tables: enter + tables, cpu: request.cpu, irq };
                 self.direct.insert(Direct { asm, shared, _code: region })
             }
         };

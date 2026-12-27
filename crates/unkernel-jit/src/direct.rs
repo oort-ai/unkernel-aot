@@ -63,6 +63,10 @@ pub mod layout {
     pub mod regs {
         pub const PC: i32 = 256;
         pub const FLAGS: i32 = 264;
+        pub const FPCR: i32 = 268;
+        /// Rounding other than to the nearest, and to 0 what is too small.
+        pub const FPCR_UNUSUAL: u32 = 1 << 24 | 3 << 22;
+        pub const FPSR: i32 = 272;
         pub const THREAD: i32 = 280;
         pub const VECTORS: i32 = 288;
         pub const END: u32 = 288 + 32 * 16;
@@ -95,6 +99,8 @@ pub struct Request {
     pub region: u32,
     /// The index in the kernel's table of a function that interprets an instruction.
     pub interpret: u32,
+    /// Of the program that ran last, or 0: this only decides whether it is worth it.
+    pub regs: u32,
 }
 
 /// An instruction and where it is.
@@ -167,7 +173,7 @@ fn read_block(memory: &[u8], cpu: u32, address: u32) -> Result<Block, Refusal> {
     for i in 0..length {
         let raw = u32::from_le_bytes(read(memory, copy + 4 * i as u64)?);
         let inst = decode::decode(raw, pc);
-        if inst == Inst::Vector {
+        if inst == Inst::Unknown {
             return Err(Refusal::Instruction(raw));
         }
         code.push(At { inst, raw, pc });
@@ -206,6 +212,13 @@ pub fn read_blocks(memory: &[u8], request: &Request) -> Result<Vec<Block>, Refus
 pub fn irq_pending(memory: &[u8], cpu: u32) -> Result<u32, Refusal> {
     let pointer = read64(memory, cpu.checked_add(layout::cpu::IRQ_PENDING).ok_or(Refusal::Request)?)?;
     u32::try_from(pointer).ok().filter(|p| *p != 0).ok_or(Refusal::Request)
+}
+
+/// Whether the program with these registers has floats that behave in another way than
+/// the code here expects.
+pub fn is_unusual(memory: &[u8], regs: u32) -> bool {
+    let fpcr = regs.checked_add(layout::regs::FPCR as u32).map(|at| read32(memory, at));
+    regs != 0 && matches!(fpcr, Some(Ok(fpcr)) if fpcr & layout::regs::FPCR_UNUSUAL != 0)
 }
 
 impl Block {

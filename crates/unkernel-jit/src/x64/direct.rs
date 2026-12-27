@@ -6,10 +6,15 @@
 //!
 //! The guest's flags are in the host's as long as nothing changes these. Before that,
 //! they are saved in the frame, if they matter, the way that `lahf` and `seto` put
-//! them.
+//! them. Those from comparing floats are in the frame as well, unless only the next
+//! instruction needs them.
+
+#[path = "direct_vectors.rs"]
+mod vectors;
 
 use super::{
-    Asm, NONE, Place, R8, R9, R10, R11, R12, R13, R14, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, Reg, cc,
+    Asm, FloatReg, NONE, Place, R8, R9, R10, R11, R12, R13, R14, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, Reg,
+    cc,
 };
 use crate::direct::decode::{
     self, Access, Address, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
@@ -35,6 +40,9 @@ mod frame {
     pub const FLAGS: i32 = 24;
     /// A bit for each member that is known to be valid.
     pub const CHECKED: i32 = 28;
+    /// What `mxcsr` usually is, and a place for it.
+    pub const MXCSR: i32 = 32;
+    pub const TEMP: i32 = 36;
     pub const SIZE: i32 = 40;
 }
 
@@ -52,6 +60,8 @@ enum Carry {
 pub struct Shared {
     /// The only one that code cannot get from its frame.
     pub enter: usize,
+    /// What the flags are after comparing floats.
+    pub tables: usize,
     pub cpu: u32,
     pub irq: u32,
 }
@@ -70,6 +80,16 @@ enum Exit {
     Leave(u64, u32, usize),
 }
 
+/// An instruction that kwemu may have to do after all.
+struct Slow {
+    label: Label,
+    /// Where it goes on after that.
+    done: Label,
+    at: At,
+    member: usize,
+    index: usize,
+}
+
 /// Makes code of blocks.
 pub struct Direct<'a> {
     asm: &'a mut Asm,
@@ -79,10 +99,17 @@ pub struct Direct<'a> {
     /// Those of the guest's registers.
     places: [Option<Reg>; 32],
     written: u32,
+    vectors: [Option<FloatReg>; 32],
+    vectors_written: u32,
+    /// Whether there may be exceptions of floats.
+    floats: bool,
     entries: Vec<Label>,
     again: Vec<Label>,
     leave: Label,
     stubs: Vec<Stub>,
+    slows: Vec<Slow>,
+    /// How far the frame is from `rsp`.
+    deeper: i32,
 
     /// The member, and the instruction.
     member: usize,
@@ -93,6 +120,11 @@ pub struct Direct<'a> {
     saved: bool,
     /// What is in the frame, if that is known.
     saved_carry: Option<Carry>,
+    compared: Option<vectors::Compared>,
+    /// How many bytes of the vector registers may not be 0.
+    known: [u8; 32],
+    /// If this instruction has such a case.
+    slow: Option<Label>,
 }
 
 fn mem(base: Reg, offset: i32) -> Place {
@@ -197,8 +229,8 @@ impl Asm {
 }
 
 /// The code that all others share: how to enter them, and how to go on from one to the
-/// next.
-pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) {
+/// next. Returns where the tables are.
+pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> usize {
     use layout::{block, cpu as c, regs};
     let slot = |offset: u32| mem(RDI, (c::BLOCKS + offset) as i32);
     asm.clear();
@@ -218,6 +250,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) {
     asm.with_imm(true, SUB, Place::Reg(RSP), frame::SIZE);
     asm.store64(mem(RSP, frame::CONTEXT), RDI);
     asm.store64(mem(RSP, frame::BUDGET), R8);
+    asm.store_imm(false, mem(RSP, frame::MXCSR), 0x1f80);
     asm.constant(R11, env.memory as u64);
     asm.lea(true, REGS, sum(R11, RSI, 1, 128));
     asm.lea(true, CPU, sum(R11, RDX, 1, 0));
@@ -365,6 +398,10 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) {
     asm.arith(true, OR, RAX, Place::Reg(RDX));
     restore(asm);
     asm.code.push(0xc3);
+    asm.code.resize(asm.len().next_multiple_of(16), 0xcc);
+    let tables = asm.len();
+    asm.code.extend(vectors::flag_tables());
+    tables
 }
 
 /// From the frame to the guest's registers. Only changes `r8`, `r9` and `r10`.
@@ -413,28 +450,37 @@ impl<'a> Direct<'a> {
             blocks,
             places: [None; 32],
             written: 0,
+            vectors: [None; 32],
+            vectors_written: 0,
+            floats: blocks.iter().flat_map(|b| &b.code).any(|at| at.inst.is_float()),
             entries,
             again,
             leave,
             stubs: Vec::new(),
+            slows: Vec::new(),
+            deeper: 0,
             member: 0,
             index: 0,
             host: None,
             saved: true,
             saved_carry: None,
+            compared: None,
+            known: [16; 32],
+            slow: None,
         };
         this.place_registers();
         let fast = this.enter(&bodies);
         for (i, body) in bodies.iter().enumerate() {
             this.block(i, *body, interpret);
         }
-        this.finish();
+        this.finish(interpret);
         Ok(fast)
     }
 
     /// Gives host registers to those that are used the most.
     fn place_registers(&mut self) {
         let mut weights = [0u32; 32];
+        let mut vectors = [0u32; 32];
         for block in self.blocks {
             let weight = if block.is_loop() { 8 } else { 1 };
             for at in &block.code {
@@ -444,12 +490,22 @@ impl<'a> Direct<'a> {
                         self.written |= u32::from(written) << reg;
                     }
                 });
+                at.inst.vectors(|reg, written| {
+                    vectors[reg as usize & 31] += weight;
+                    self.vectors_written |= u32::from(written) << (reg & 31);
+                });
             }
         }
         let mut order: Vec<usize> = (0..32).filter(|r| weights[*r] > 0).collect();
         order.sort_by_key(|r| std::cmp::Reverse(weights[*r]));
         for (reg, host) in order.into_iter().zip(GUEST) {
             self.places[reg] = Some(host);
+        }
+        // Those that are used once gain nothing.
+        let mut order: Vec<usize> = (0..32).filter(|r| vectors[*r] > 1).collect();
+        order.sort_by_key(|r| std::cmp::Reverse(vectors[*r]));
+        for (reg, host) in order.into_iter().zip(vectors::GUEST) {
+            self.vectors[reg] = Some(host);
         }
     }
 
@@ -476,6 +532,13 @@ impl<'a> Direct<'a> {
             self.asm.store_imm(false, mem(RSP, frame::CHECKED), 1);
         }
         self.load_registers();
+        let unusual = self.asm.label();
+        if self.floats {
+            // `test`
+            self.asm.op(NONE, false, 0xf7, 0, guest_reg(layout::regs::FPCR), false);
+            self.asm.i32(layout::regs::FPCR_UNUSUAL as i32);
+            self.asm.jump_on(cc::NE, unusual);
+        }
         if self.blocks.len() > 1 {
             let table = self.asm.label();
             self.asm.code.extend([0x48, 0x8d, 0x15]); // lea rdx, [rip + table]
@@ -487,6 +550,19 @@ impl<'a> Direct<'a> {
         } else {
             self.asm.jump(bodies[0]);
         }
+        if self.floats {
+            // The interpreter does all of it.
+            self.asm.bind(unusual);
+            for (i, block) in self.blocks.iter().enumerate() {
+                let start = self.stub(0, Exit::Leave(block.pc, 0, i));
+                self.asm.with_imm(false, CMP, Place::Reg(RCX), i as i32);
+                if i + 1 < self.blocks.len() {
+                    self.asm.jump_on(cc::E, start);
+                } else {
+                    self.asm.jump(start);
+                }
+            }
+        }
         start
     }
 
@@ -496,8 +572,10 @@ impl<'a> Direct<'a> {
                 self.asm.load64(place, guest_reg(reg as i32 * 8));
             }
         }
+        self.load_vectors();
     }
 
+    /// Changes `r8` and `r9`.
     fn store_registers(&mut self) {
         for (reg, place) in self.places.into_iter().enumerate() {
             if let Some(place) = place
@@ -506,9 +584,72 @@ impl<'a> Direct<'a> {
                 self.asm.store64(guest_reg(reg as i32 * 8), place);
             }
         }
+        self.store_vectors();
     }
 
-    fn finish(&mut self) {
+    /// The instructions that kwemu does after all.
+    fn finish_slow(&mut self, function: Interpret) {
+        let call = self.asm.label();
+        let slows = std::mem::take(&mut self.slows);
+        if slows.is_empty() {
+            return;
+        }
+        for Slow { label, done, at, member, index } in slows {
+            self.asm.bind(label);
+            self.asm.constant(RCX, at.raw.into());
+            self.asm.constant(RAX, at.pc);
+            self.asm.code.push(0xe8); // call
+            self.asm.distance(call);
+            self.asm.test(false, RAX);
+            self.asm.jump_on(cc::E, done);
+            // It did not, or is not to go on: neither is what floats do.
+            let refund = self.blocks[member].code.len() - index - 1;
+            let changed = self.stub(refund, Exit::Leave(at.pc.wrapping_add(4), code::DONE_SIDE, member));
+            let back = self.stub(0, Exit::Leave(at.pc, index as u32, member));
+            self.asm.with_imm(false, CMP, Place::Reg(RAX), 1);
+            self.asm.jump_on(cc::A, changed);
+            self.asm.jump(back);
+        }
+        // With the instruction in `ecx`, and where it is in `rax`.
+        self.asm.bind(call);
+        self.asm.with_imm(true, SUB, Place::Reg(RSP), 8);
+        self.deeper = 16;
+        self.store_registers();
+        self.asm.copy(false, R8, Place::Reg(RCX));
+        self.asm.copy(true, R9, Place::Reg(RAX));
+        self.call_interpreter(function);
+        self.asm.with_imm(true, ADD, Place::Reg(RSP), 8);
+        self.deeper = 0;
+        self.asm.code.push(0xc3);
+    }
+
+    /// Calls it with the instruction in `r8`, and where that is in `r9`. All of the
+    /// guest's registers are where it looks for them, and then loaded again.
+    fn call_interpreter(&mut self, function: Interpret) {
+        self.asm.lea(true, RDX, mem(REGS, -128));
+        self.asm.constant(RAX, self.env.memory as u64);
+        self.asm.arith(true, SUB, RDX, Place::Reg(RAX));
+        self.asm.constant(RCX, self.shared.cpu.into());
+        self.asm.constant(RSI, function.into());
+        self.asm.load64(RDI, mem(RSP, frame::CONTEXT + self.deeper));
+        self.asm.constant(RAX, self.env.call as usize as u64);
+        self.asm.call_or_jump(2, Place::Reg(RAX));
+        // A trap ends it all.
+        self.asm.load64(RCX, mem(RSP, frame::CONTEXT + self.deeper));
+        self.asm.with_imm(false, CMP, mem(RCX, 0), 0);
+        let alive = self.asm.label();
+        self.asm.jump_on(cc::E, alive);
+        if self.deeper != 0 {
+            self.asm.with_imm(true, ADD, Place::Reg(RSP), self.deeper);
+        }
+        restore(self.asm);
+        self.asm.code.push(0xc3);
+        self.asm.bind(alive);
+        self.load_registers();
+    }
+
+    fn finish(&mut self, interpret: Interpret) {
+        self.finish_slow(interpret);
         for stub in std::mem::take(&mut self.stubs) {
             self.asm.bind(stub.label);
             if stub.refund != 0 {
@@ -567,6 +708,8 @@ impl<'a> Direct<'a> {
         self.host = None;
         self.saved = true;
         self.saved_carry = None;
+        self.compared = None;
+        self.known = [16; 32];
         let length = block.code.len() as i32;
 
         // From other members. The first time, it may not be valid any more.
@@ -690,6 +833,9 @@ impl<'a> Direct<'a> {
 
     /// The host's condition for one of the guest's. May change `rax`.
     fn condition(&mut self, cond: u8) -> u8 {
+        if let Some(code) = self.compared_condition(cond) {
+            return code;
+        }
         let mut carry = self.load_flags();
         if cond >> 1 == 4 && carry == Carry::Same {
             // Higher, or not: there is only one for the other kind of carry.
@@ -1324,6 +1470,7 @@ impl<'a> Direct<'a> {
                     self.asm.lea(true, RAX, sum(base, RCX, 1, 0));
                 }
             }
+            Address::AfterBy(base, _) => self.read_to(true, RAX, base),
             Address::At(pc) => self.asm.constant(RAX, pc),
         }
     }
@@ -1358,6 +1505,13 @@ impl<'a> Direct<'a> {
     }
 
     fn write_back(&mut self, address: Address) {
+        if let Address::AfterBy(base, index) = address {
+            let index = self.read(index, RCX);
+            let from = self.read(base, RAX);
+            let to = self.destination(base);
+            self.asm.lea(true, to, sum(from, index, 1, 0));
+            return self.write(base, to);
+        }
         let (Address::Before(base, offset) | Address::After(base, offset)) = address else { return };
         let to = self.destination(base);
         let from = self.read(base, RAX);
@@ -1423,34 +1577,7 @@ impl<'a> Direct<'a> {
     fn vector_access(&mut self, bytes: u8, store: bool, rt: u8, rt2: Option<u8>, address: Address) {
         let count = 1 + i32::from(rt2.is_some());
         let place = self.translate(address, i32::from(bytes) * count, store, false);
-        let Place::Mem { base, index, scale, offset } = place else { unreachable!() };
-        for (i, reg) in [Some(rt), rt2].into_iter().flatten().enumerate() {
-            let there = Place::Mem { base, index, scale, offset: offset + i as i32 * i32::from(bytes) };
-            let here = layout::regs::VECTORS + i32::from(reg & 31) * 16;
-            match (bytes, store) {
-                (16, true) => {
-                    self.asm.op(NONE, false, 0x0f10, 0, guest_reg(here), false);
-                    self.asm.op(NONE, false, 0x0f11, 0, there, false);
-                }
-                (16, false) => {
-                    self.asm.op(NONE, false, 0x0f10, 0, there, false);
-                    self.asm.op(NONE, false, 0x0f11, 0, guest_reg(here), false);
-                }
-                (_, true) => {
-                    self.asm.load64(RCX, guest_reg(here));
-                    match bytes {
-                        1 => self.asm.op(NONE, false, 0x88, RCX.0, there, true),
-                        2 => self.asm.op(0x66, false, 0x89, RCX.0, there, false),
-                        _ => self.asm.op(NONE, bytes == 8, 0x89, RCX.0, there, false),
-                    }
-                }
-                (_, false) => {
-                    self.load(bytes, Access::Load, RCX, there);
-                    self.asm.store64(guest_reg(here), RCX);
-                    self.asm.store_imm(true, guest_reg(here + 8), 0);
-                }
-            }
-        }
+        self.transfer(bytes, store, [Some(rt), rt2].into_iter().flatten(), place);
         self.write_back(address);
     }
 
@@ -1459,29 +1586,14 @@ impl<'a> Direct<'a> {
         self.clobber();
         let back = self.hand_back();
         // It can use the guest's flags, and they are not where it looks for them.
-        if matches!(at.raw & 0xffdf_ffe0, 0xd51b_4200) {
+        if at.raw & 0xffdf_ffe0 == 0xd51b_4200 {
             return self.asm.jump(back);
         }
         self.store_registers();
-        self.asm.lea(true, RDX, mem(REGS, -128));
-        self.asm.constant(RAX, self.env.memory as u64);
-        self.asm.arith(true, SUB, RDX, Place::Reg(RAX));
-        self.asm.constant(RCX, self.shared.cpu.into());
         self.asm.constant(R8, at.raw.into());
         self.asm.constant(R9, at.pc);
-        self.asm.constant(RSI, function.into());
-        self.asm.load64(RDI, mem(RSP, frame::CONTEXT));
-        self.asm.constant(RAX, self.env.call as usize as u64);
-        self.asm.call_or_jump(2, Place::Reg(RAX));
-        // A trap ends it all.
-        self.asm.load64(RCX, mem(RSP, frame::CONTEXT));
-        self.asm.with_imm(false, CMP, mem(RCX, 0), 0);
-        let alive = self.asm.label();
-        self.asm.jump_on(cc::E, alive);
-        restore(self.asm);
-        self.asm.code.push(0xc3);
-        self.asm.bind(alive);
-        self.load_registers();
+        self.call_interpreter(function);
+        self.known = [16; 32];
         // 1: not done. 2: done, but the code may have changed.
         let changed = self.stub(refund, Exit::Leave(at.pc.wrapping_add(4), code::DONE_SIDE, self.member));
         self.asm.with_imm(false, CMP, Place::Reg(RAX), 1);
@@ -1497,6 +1609,23 @@ impl<'a> Direct<'a> {
                 self.preserve(self.index);
                 let target = self.target(target, refund);
                 return self.asm.jump(target);
+            }
+            Test::Cond(cond) if self.compared_equal(cond) => {
+                // Not if one is not a number: that sets this flag, too.
+                let (target, end) = (self.target(target, refund), self.target(end, 0));
+                let unequal = if cond == 0 { end } else { target };
+                if cond == 0 && !ends {
+                    let next = self.asm.label();
+                    self.asm.jump_on(cc::P, next);
+                    self.asm.jump_on(cc::E, target);
+                    return self.asm.bind(next);
+                }
+                self.asm.jump_on(cc::P, unequal);
+                self.asm.jump_on(if cond == 0 { cc::E } else { cc::NE }, target);
+                if ends {
+                    self.asm.jump(end);
+                }
+                return;
             }
             Test::Cond(cond) => {
                 // Saving comes first, as the condition can change the carry.
@@ -1679,6 +1808,28 @@ impl<'a> Direct<'a> {
             Inst::VectorAccess { bytes, store, rt, rt2, address } => {
                 self.vector_access(bytes, store, rt, rt2, address)
             }
+            Inst::FloatMode { store: false, rt } => {
+                let to = self.destination(rt);
+                self.asm.load32(to, guest_reg(layout::regs::FPCR));
+                self.write(rt, to);
+            }
+            Inst::FloatMode { store: true, rt } => {
+                self.clobber();
+                // Mostly, it is what there was, or 0. kwemu does the others, as this code may
+                // not be right after that.
+                let there = guest_reg(layout::regs::FPCR);
+                let from = self.read(rt, RAX);
+                let [done, zero] = [(); 2].map(|()| self.asm.label());
+                self.asm.arith(false, CMP, from, there);
+                self.asm.jump_on(cc::E, done);
+                self.asm.test(false, from);
+                self.asm.jump_on(cc::E, zero);
+                let back = self.hand_back();
+                self.asm.jump(back);
+                self.asm.bind(zero);
+                self.asm.store_imm(false, there, 0);
+                self.asm.bind(done);
+            }
             Inst::ThreadPointer { store, rt } => {
                 let there = guest_reg(layout::regs::THREAD);
                 if store {
@@ -1705,7 +1856,14 @@ impl<'a> Direct<'a> {
                 self.asm.constant(RAX, next);
                 self.leave_with(code::SYSCALL, self.member);
             }
-            Inst::Other | Inst::Vector => self.interpret(at, refund, interpret),
+            Inst::Floats(float) => self.floats(float),
+            Inst::Vectors(vector) => self.vector_instruction(vector),
+            Inst::Other | Inst::Unknown => self.interpret(at, refund, interpret),
+        }
+        if let Some(label) = self.slow.take() {
+            let done = self.asm.label();
+            self.asm.bind(done);
+            self.slows.push(Slow { label, done, at: *at, member: self.member, index: self.index });
         }
     }
 }

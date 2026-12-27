@@ -74,8 +74,8 @@ impl Compiler for Jit {
 
     #[cfg(all(feature = "jit-direct", target_arch = "x86_64", not(windows)))]
     fn compile_directly(&mut self, memory: &[u8], blocks: jit::Blocks) -> Option<(jit::Code, usize)> {
-        let jit::Blocks { cpu, block, region, interpret } = blocks;
-        let request = unkernel_jit::direct::Request { cpu, block, region, interpret };
+        let jit::Blocks { cpu, block, region, interpret, regs } = blocks;
+        let request = unkernel_jit::direct::Request { cpu, block, region, interpret, regs };
         // If it has instructions that this does not know, kwemu may know them.
         let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile_direct(memory, &request)));
         let (code, fast, length) = code.ok()?.ok()?;

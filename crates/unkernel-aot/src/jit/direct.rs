@@ -52,6 +52,75 @@ const PLAIN: &[(u32, u32)] = &[
     (0x1f00_0000, 0x1000_0000), // adr, adrp
 ];
 
+/// Floats and vectors.
+const VECTORS: &[(u32, u32)] = &[
+    (0xff20_0c00, 0x1e20_0800), // fadd and its like
+    (0xff20_0c00, 0x1e20_0c00), // fcsel
+    (0xff20_0c00, 0x1e20_0400), // fccmp
+    (0xff20_7c00, 0x1e20_4000), // fabs, fcvt, frintm
+    (0xff20_fc07, 0x1e20_2000), // fcmp
+    (0xff20_1fe0, 0x1e20_1000), // fmov with a constant
+    (0x7f20_fc00, 0x1e20_0000), // from and to integers
+    (0xff00_0000, 0x1f00_0000), // fmadd and its like
+    (0x9f20_0400, 0x0e20_0400), // two operands
+    (0x9f20_0400, 0x0e20_0400),
+    (0x9f20_8400, 0x0e20_0400),
+    (0x9f20_c400, 0x0e20_c400), // of floats
+    (0x9f20_0c00, 0x0e20_0000), // longer, narrower
+    (0x9f3e_0c00, 0x0e20_0800), // one operand
+    (0x9f3e_0c00, 0x0e30_0800), // across
+    (0x9f80_0400, 0x0f00_0400), // shifts
+    (0x9ff8_0c00, 0x0f00_0400), // constants
+    (0x9f00_0400, 0x0f00_0000), // by a lane
+    (0x9fe0_8400, 0x0e00_0400), // dup, ins, umov, smov
+    (0xbf20_8c00, 0x0e00_0800), // zip, uzp, trn
+    (0xbfe0_8400, 0x2e00_0000), // ext
+    (0xbfe0_8c00, 0x0e00_0000), // tbl, tbx
+    // One lane.
+    (0xdf20_0400, 0x5e20_0400),
+    (0xdf3e_0c00, 0x5e20_0800),
+    (0xdf3e_0c00, 0x5e30_0800),
+    (0xdf80_0400, 0x5f00_0400),
+    (0xdf00_0400, 0x5f00_0000),
+    (0xffe0_fc00, 0x5e00_0400),
+];
+
+/// Values where something is special.
+const FLOATS: &[u64] = &[
+    0,
+    1 << 63,
+    0x7ff0_0000_0000_0000,
+    0xfff0_0000_0000_0000,
+    0x7ff8_0000_0000_1234,
+    0x7ff0_0000_0000_0001,
+    0x0010_0000_0000_0000,
+    0x001f_ffff_ffff_ffff,
+    0x000f_ffff_ffff_ffff,
+    0x7fef_ffff_ffff_ffff,
+    0x380f_ffff_ffff_ffff, // just less than a normal `f32`
+    0x43e0_0000_0000_0000, // 2^63
+    0x41ef_ffff_ffff_ffff,
+    0xc1e0_0000_0010_0000,
+    0x3fdf_ffff_ffff_ffff,
+    0xbfe8_0000_0000_0000,
+    0x4330_0000_0000_0001,
+    // Two of `f32`.
+    0x7f80_0000_ff80_0000,
+    0x7fc0_4321_ffa0_0001,
+    0x0080_0000_807f_ffff,
+    0x7f7f_ffff_8000_0000,
+    // Half of these is rounded to the smallest normal number.
+    0x00ff_ffff_4000_0000,
+    0x4000_0000_00ff_ffff,
+    0x3f00_0000_3f00_0000,
+    0x4000_0000_0000_0000,
+    0x3fe0_0000_0000_0000,
+    0xfff8_0000_0000_0000,
+    0x4f00_0000_cf00_0001,
+    0x4f80_0000_3f00_0000,
+    0x4b00_0001_bf00_0000,
+];
+
 /// The base is `x21`, and an index `x22`.
 const MEMORY: &[(u32, u32)] = &[
     (0x3f20_0400, 0x3800_0400), // before, after
@@ -67,11 +136,22 @@ const MEMORY: &[(u32, u32)] = &[
     (0x3f3c_0000, 0x3d00_0000),
     (0x3f20_0c00, 0x3c20_0800),
     (0x3b80_0000, 0x2d00_0000),
+    (0xbfff_0000, 0x0c40_0000), // ld1
+    (0xbfff_0000, 0x0c00_0000), // st1
+    (0xbfa0_0000, 0x0c80_0000), // and then the base goes on
+    (0xbfbf_0000, 0x0d00_0000), // of a lane
+    (0xbfa0_0000, 0x0d80_0000),
 ];
 
 struct Program {
     random: Random,
     code: Vec<u32>,
+    /// Whether it has floats and vectors.
+    vectors: bool,
+    /// If so, whether each has two or three special values, and nothing hides what it does.
+    alone: bool,
+    /// How many tests kwemu does without us.
+    unusual: usize,
 }
 
 impl Program {
@@ -107,10 +187,90 @@ impl Program {
             // The stack pointer would have to be aligned, in some.
             let mut stack = false;
             inst.registers(|r, _| stack |= r == 31);
-            if !matches!(inst, Inst::Other | Inst::Vector) && !stack {
+            if !matches!(inst, Inst::Other | Inst::Unknown) && !stack {
                 return raw;
             }
         }
+    }
+
+    /// One with floats or vectors. Most are of `v0` to `v7`.
+    fn vector(&mut self) -> u32 {
+        loop {
+            let (mask, value) = VECTORS[self.random.below(VECTORS.len() as u32) as usize];
+            let mut raw = self.random.next() & !mask | value;
+            for at in [0, 5, 16] {
+                if mask >> at & 31 == 0 && self.random.below(8) != 0 {
+                    raw &= !(24 << at);
+                }
+            }
+            if self.alone {
+                for (at, from, count) in [(0, 3, 5), (5, 0, 3), (16, 0, 3)] {
+                    if mask >> at & 31 == 0 {
+                        raw = raw & !(31 << at) | (from + self.random.below(count)) << at;
+                    }
+                }
+                if value == 0x1f00_0000 {
+                    raw = raw & !(31 << 10) | self.random.below(3) << 10;
+                }
+            }
+            if mask & 0x0f80_0400 == 0x0f80_0400 && mask >> 16 & 15 == 0 && self.random.below(6) == 0 {
+                // By as many bits as there are, or none.
+                raw = raw & !(0x7f << 16) | 8 << self.random.below(4) << 16;
+            }
+            let inst = decode(raw, self.pc());
+            let mut other = false;
+            inst.registers(|r, _| other |= (18..32).contains(&r));
+            if matches!(inst, Inst::Floats(_) | Inst::Vectors(_)) && !other {
+                return raw;
+            }
+        }
+    }
+
+    /// `fcmp`, and then something that uses it. They are often equal.
+    fn comparison(&mut self) {
+        let (rn, rm) = (self.random.below(3), self.random.below(3));
+        let kind = self.random.next() & 0x0040_0018;
+        // With 0, there is no other register.
+        let rm = if kind & 8 != 0 { 0 } else { rm };
+        self.code.push(0x1e20_2000 | kind | rm << 16 | rn << 5);
+        let cond = if self.random.below(3) == 0 { self.random.below(2) } else { self.random.below(14) };
+        let (rd, rn, rm) = (self.random.below(18), self.random.below(18), self.random.below(18));
+        match self.random.below(5) {
+            // b.cond over one, or two
+            0 => {
+                self.code.push(0x5400_0040 | cond);
+                self.code.push(0x9100_0400 | rn << 5 | rd); // add ..., #1
+            }
+            1 => {
+                self.code.push(0x5400_0060 | cond);
+                self.code.push(0x9100_0400 | rn << 5 | rd);
+                self.code.push(0x1400_0002);
+                self.code.push(0xd100_0400 | rm << 5 | rd); // sub ..., #1
+            }
+            2 => {
+                // ccmp
+                let flags = self.random.below(16);
+                self.code.push(0xfa40_0000 | rm << 16 | cond << 12 | rn << 5 | flags);
+            }
+            3 => self.code.push(0x9a80_0400 | cond << 12 | rm << 16 | rn << 5 | rd), // csinc
+            _ => {
+                let registers = (rm & 7) << 16 | (rn & 7) << 5 | rd & 7;
+                self.code.push(0x1e20_0c00 | kind & 1 << 22 | cond << 12 | registers); // fcsel
+            }
+        }
+        if self.random.below(2) == 0 {
+            // And once more: `cset x23, ...; eor x28, x23, x28, ror #7`
+            let cond = self.random.below(14);
+            self.code.extend([0x9a9f_07f7 | cond << 12, 0xcadc_1efc]);
+        }
+    }
+
+    /// Adds the exceptions so far to the result, and forgets them.
+    fn exceptions(&mut self) {
+        // `mrs x23, fpsr; eor x28, x23, x28, ror #7; msr fpsr, xzr`
+        self.code.extend([0xd53b_4437, 0xcadc_1efc, 0xd51b_443f]);
+        // And the mode: `mrs x23, fpcr; eor x28, x23, x28, ror #7`
+        self.code.extend([0xd53b_4417, 0xcadc_1efc]);
     }
 
     fn memory(&mut self) {
@@ -129,12 +289,16 @@ impl Program {
             }
             let (rt, rt2) = (self.register(), self.register());
             raw = raw & !31 | rt;
+            if value & 0xbe80_0000 == 0x0c80_0000 {
+                let index = if self.random.below(2) == 0 { 31 } else { 22 };
+                raw = raw & !(31 << 16) | index << 16;
+            }
             let is_pair = value & 0x3a00_0000 == 0x2800_0000;
             if is_pair {
                 raw = raw & !(31 << 10) | rt2 << 10;
             }
             let atomic = value == 0xb820_0000;
-            let known = !matches!(decode(raw, 0), Inst::Other | Inst::Vector);
+            let known = !matches!(decode(raw, 0), Inst::Other | Inst::Unknown);
             // Both parts of a pair in the same register: nothing says what that does.
             if (known || atomic) && !(is_pair && rt == rt2) {
                 break raw;
@@ -146,6 +310,16 @@ impl Program {
     }
 
     fn some(&mut self) {
+        if self.vectors && self.random.below(4) != 0 {
+            if self.random.below(12) == 0 {
+                return self.exceptions();
+            }
+            if self.random.below(8) == 0 {
+                return self.comparison();
+            }
+            let raw = self.vector();
+            return self.code.push(raw);
+        }
         match self.random.below(4) {
             0 => self.memory(),
             _ => {
@@ -199,7 +373,57 @@ impl Program {
             self.constant(register, value >> shift);
         }
         self.constant(20, TURNS.into());
+        self.constant(28, 0);
+        // How it rounds, and what it does with small numbers and NaNs.
+        let mode = match self.random.below(16) {
+            _ if !self.vectors => 0,
+            0 => 1 << 24,
+            1 => (1 + self.random.below(3)) << 22,
+            2 => 1 << 25,
+            _ => 0,
+        };
+        self.unusual += usize::from(mode & (1 << 24 | 3 << 22) != 0);
+        self.constant(27, mode.into());
+        let on_the_way = mode != 0 && self.random.below(2) == 0;
+        // `msr fpcr, x27`, or `xzr`, and `msr fpsr, xzr`
+        self.code.extend([if on_the_way { 0xd51b_441f } else { 0xd51b_441b }, 0xd51b_443f]);
         let start = self.code.len();
+        if self.vectors {
+            // Other values each time: `ubfiz x26, x20, #4, #6; add x26, x26, x25`
+            self.code.extend([0xd37c_169a, 0x8b19_035a]);
+            for register in if self.alone { 3..8 } else { 0..8 } {
+                // `ldr q..., [x26, #...]`
+                let at = self.random.below(64);
+                self.code.push(0x3dc0_0000 | at << 10 | 26 << 5 | register);
+            }
+            if self.alone {
+                self.code.push(0x9120_033a); // add x26, x25, #2048
+                for (register, from) in [(0, 0), (1, 6), (2, 3)] {
+                    // `ubfx x23, x20, ..., #6; ldr q..., [x26, x23, lsl #4]`, or `d...`, `lsl #3`
+                    self.code.push(0xd340_0297 | from << 16 | (from + 5) << 10);
+                    let load = if register == 2 { 0xfc77_7b40 } else { 0x3cf7_7b40 };
+                    self.code.push(load | register);
+                }
+            }
+            if on_the_way {
+                for fpcr in [0xd51b_441b, 0xd51b_441f] {
+                    for _ in 0..4 {
+                        let raw = self.vector();
+                        self.code.push(raw);
+                    }
+                    self.code.push(fpcr);
+                }
+            }
+        }
+        while self.alone && self.code.len() < start + length {
+            if self.random.below(6) == 0 {
+                self.comparison();
+                continue;
+            }
+            self.exceptions();
+            let raw = self.vector();
+            self.code.push(raw);
+        }
         while self.code.len() < start + length {
             if self.random.below(6) == 0 { self.jump() } else { self.some() }
         }
@@ -208,12 +432,27 @@ impl Program {
             self.code.push(0x9a9f_07f7 | cond << 12);
             self.code.push(0x8b17_0000 | (i as u32) << 10);
         }
+        if self.vectors {
+            self.exceptions();
+            for register in 0..8 {
+                // `umov x23, v....d[...]; eor x28, x23, x28, ror #7`
+                for lane in [0x4e08_3c17, 0x4e18_3c17] {
+                    self.code.extend([lane | register << 5, 0xcadc_1efc]);
+                }
+            }
+        }
         // `sub x20, x20, #1; cbnz x20, start`
         self.code.push(0xd100_0694);
         let back = (start as i32 - self.code.len() as i32) as u32 & 0x7ffff;
         self.code.push(0xb500_0000 | back << 5 | 20);
         for register in 0..18 {
             self.code.push(0xf800_8700 | register); // str ..., [x24], #8
+        }
+        self.code.push(0xf800_871c); // x28, and an empty one
+        self.code.push(0xf800_871f);
+        for register in (0..32).step_by(2) {
+            // `stp q..., q..., [x24], #32`
+            self.code.push(0xac81_0300 | (register + 1) << 10 | register);
         }
     }
 }
@@ -235,7 +474,7 @@ fn elf(code: &[u32]) -> Vec<u8> {
         file.extend(value.to_le_bytes());
     }
     for (flags, offset, address, size, memory) in
-        [(5u32, 0x1000u64, CODE, size, size), (6, 0, DATA, 0, 2 * DATA_SIZE + 0x1_0000)]
+        [(5u32, 0x1000u64, CODE, size, size), (6, 0, DATA, 0, 2 * DATA_SIZE + 0x2_0000)]
     {
         file.extend(1u32.to_le_bytes());
         file.extend(flags.to_le_bytes());
@@ -248,8 +487,45 @@ fn elf(code: &[u32]) -> Vec<u8> {
     file
 }
 
-fn compare(seed: u64, tests: usize, length: usize) {
-    let mut program = Program { random: Random(seed), code: Vec::new() };
+/// How many registers a test writes, of 8 bytes.
+const REGISTERS: usize = 20 + 64;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Integers,
+    Vectors,
+    /// See `Program::alone`.
+    Alone,
+}
+
+fn compare(seed: u64, tests: usize, length: usize, kind: Kind) {
+    let mut program = Program {
+        random: Random(seed),
+        code: Vec::new(),
+        vectors: kind != Kind::Integers,
+        alone: kind == Kind::Alone,
+        unusual: 0,
+    };
+    // What the vectors start with, after a jump: 128 of them, and
+    // then 64 that are all special.
+    program.code.push(0x1400_0000 | (1 + 4 * 192));
+    for i in 0..2 * 128 {
+        let random = &mut program.random;
+        let float = f64::from(random.next() as i32) / f64::from(1 << random.below(32));
+        let any = u64::from(random.next()) << 32 | u64::from(random.next());
+        let value = match random.below(if i % 128 < 64 { 6 } else { 4 }) {
+            0 | 1 => float.to_bits(),
+            2 => u64::from((float as f32).to_bits()) << 32 | u64::from(((float * 0.37) as f32).to_bits()),
+            3 => any,
+            _ => FLOATS[random.below(FLOATS.len() as u32) as usize],
+        };
+        program.code.extend([value as u32, (value >> 32) as u32]);
+    }
+    for i in 0..2 * 64 {
+        let value = FLOATS[if i % 2 == 0 { i / 2 } else { i / 2 * 7 + 1 } % FLOATS.len()];
+        program.code.extend([value as u32, (value >> 32) as u32]);
+    }
+    program.constant(25, CODE + 4);
     program.constant(19, DATA + DATA_SIZE / 2);
     program.constant(24, DATA + 2 * DATA_SIZE);
     // Uses the pages in this order, so that they are not in a row for the kernel, either.
@@ -275,14 +551,14 @@ fn compare(seed: u64, tests: usize, length: usize) {
         let counts = child.machine.shared.jit.clone();
         let output = child.wait_with_output().unwrap();
         assert!(output.success(), "{output:?}");
-        assert_eq!(output.stdout.len() as u64, 2 * DATA_SIZE + 18 * 8 * tests as u64);
+        assert_eq!(output.stdout.len() as u64, 2 * DATA_SIZE + (REGISTERS * 8 * tests) as u64);
         (output.stdout, counts.direct.load(Ordering::Relaxed))
     };
     let (expected, none) = run(false);
     let (found, direct) = run(true);
     assert_eq!(none, 0);
-    assert!(direct >= tests, "only {direct} blocks");
-    let registers = |all: &[u8]| -> Vec<[u64; 18]> {
+    assert!(direct >= tests - program.unusual, "only {direct} blocks");
+    let registers = |all: &[u8]| -> Vec<[u64; REGISTERS]> {
         let words: Vec<u64> =
             all[2 * DATA_SIZE as usize..].as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
         words.as_chunks().0.to_vec()
@@ -295,15 +571,30 @@ fn compare(seed: u64, tests: usize, length: usize) {
 
 #[test]
 fn short_blocks() {
-    compare(1, 60, 12);
+    compare(1, 60, 12, Kind::Integers);
 }
 
 #[test]
 fn long_blocks() {
-    compare(2, 40, 60);
+    compare(2, 40, 60, Kind::Integers);
 }
 
 #[test]
 fn many_blocks() {
-    compare(3, 20, 250);
+    compare(3, 20, 250, Kind::Integers);
+}
+
+#[test]
+fn short_blocks_of_floats() {
+    compare(4, 100, 12, Kind::Vectors);
+}
+
+#[test]
+fn long_blocks_of_floats() {
+    compare(5, 60, 60, Kind::Vectors);
+}
+
+#[test]
+fn special_floats() {
+    compare(6, 100, 80, Kind::Alone);
 }

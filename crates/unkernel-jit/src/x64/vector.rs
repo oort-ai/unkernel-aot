@@ -14,7 +14,7 @@ use Size::{B1, B2, B4, B8};
 
 /// The last operand of an instruction.
 #[derive(Clone, Copy)]
-enum Source {
+pub(super) enum Source {
     Float(FloatReg),
     Place(Place),
     /// A constant, that is put after the code.
@@ -25,30 +25,30 @@ use Source::{Const, Float};
 /// An instruction: a byte that would come before it, the map that the opcode is in, and
 /// the opcode.
 #[derive(Clone, Copy)]
-struct Code(u8, u8, u8);
+pub(super) struct Code(pub u8, pub u8, pub u8);
 
 /// Of `0x0f`, `0x0f38` and `0x0f3a`, with the usual prefix.
-const fn a(opcode: u8) -> Code {
+pub(super) const fn a(opcode: u8) -> Code {
     Code(0x66, 1, opcode)
 }
-const fn b(opcode: u8) -> Code {
+pub(super) const fn b(opcode: u8) -> Code {
     Code(0x66, 2, opcode)
 }
-const fn c(opcode: u8) -> Code {
+pub(super) const fn c(opcode: u8) -> Code {
     Code(0x66, 3, opcode)
 }
 
-const AND: Code = a(0xdb);
+pub(super) const AND: Code = a(0xdb);
 /// Of the second one, and what is not in the first one.
-const NOT_AND: Code = a(0xdf);
-const OR: Code = a(0xeb);
-const XOR: Code = a(0xef);
-const SHUFFLE: Code = b(0x00);
-const UNPACK_LOW: Code = a(0x60);
-const UNPACK_HIGH: Code = a(0x68);
+pub(super) const NOT_AND: Code = a(0xdf);
+pub(super) const OR: Code = a(0xeb);
+pub(super) const XOR: Code = a(0xef);
+pub(super) const SHUFFLE: Code = b(0x00);
+pub(super) const UNPACK_LOW: Code = a(0x60);
+pub(super) const UNPACK_HIGH: Code = a(0x68);
 
 /// The same in each lane.
-fn repeat<const N: usize>(lane: [u8; N]) -> Source {
+pub(super) fn repeat<const N: usize>(lane: [u8; N]) -> Source {
     Const(std::array::from_fn(|i| lane[i % N]))
 }
 
@@ -57,29 +57,29 @@ fn of(size: Size, opcodes: [Code; 4]) -> Code {
     opcodes[size as usize]
 }
 
-fn add(size: Size) -> Code {
+pub(super) fn add(size: Size) -> Code {
     of(size, [a(0xfc), a(0xfd), a(0xfe), a(0xd4)])
 }
 
-fn sub(size: Size) -> Code {
+pub(super) fn sub(size: Size) -> Code {
     of(size, [a(0xf8), a(0xf9), a(0xfa), a(0xfb)])
 }
 
-fn equal(size: Size) -> Code {
+pub(super) fn equal(size: Size) -> Code {
     of(size, [a(0x74), a(0x75), a(0x76), b(0x29)])
 }
 
-fn greater(size: Size) -> Code {
+pub(super) fn greater(size: Size) -> Code {
     of(size, [a(0x64), a(0x65), a(0x66), b(0x37)])
 }
 
 /// Not of 8 bytes.
-fn min(size: Size, signed: bool) -> Code {
+pub(super) fn min(size: Size, signed: bool) -> Code {
     let codes = if signed { [b(0x38), a(0xea), b(0x39)] } else { [a(0xda), b(0x3a), b(0x3b)] };
     codes[size as usize]
 }
 
-fn max(size: Size, signed: bool) -> Code {
+pub(super) fn max(size: Size, signed: bool) -> Code {
     let codes = if signed { [b(0x3c), a(0xee), b(0x3d)] } else { [a(0xde), b(0x3e), b(0x3f)] };
     codes[size as usize]
 }
@@ -89,12 +89,12 @@ fn extend(from: Size, signed: bool) -> Code {
     b([0x20, 0x23, 0x25][from as usize] + if signed { 0 } else { 0x10 })
 }
 
-fn float(opcode: u8, width: Width) -> Code {
+pub(super) fn float(opcode: u8, width: Width) -> Code {
     Code(if width == W64 { 0x66 } else { NONE }, 1, opcode)
 }
 
 /// The size of `f32` or `f64`.
-fn width_of(size: Size) -> Width {
+pub(super) fn width_of(size: Size) -> Width {
     if size == B8 { W64 } else { W32 }
 }
 
@@ -108,7 +108,7 @@ impl Asm {
 
     /// `opcode reg, x, y`, with 128 bits. `after` is how many bytes of the instruction
     /// will follow.
-    fn vex(&mut self, code: Code, wide: bool, reg: u8, x: u8, y: Source, after: u8) {
+    pub(super) fn vex(&mut self, code: Code, wide: bool, reg: u8, x: u8, y: Source, after: u8) {
         let Code(prefix, map, opcode) = code;
         let prefix = match prefix {
             NONE => 0,
@@ -144,22 +144,22 @@ impl Asm {
     }
 
     /// `to = x op y`
-    fn vvv(&mut self, code: Code, to: FloatReg, x: FloatReg, y: Source) {
+    pub(super) fn vvv(&mut self, code: Code, to: FloatReg, x: FloatReg, y: Source) {
         self.vex(code, false, to.0, x.0, y, 0);
     }
 
     /// With a constant operand at the end.
-    fn vvi(&mut self, code: Code, to: FloatReg, x: FloatReg, y: Source, imm: u8) {
+    pub(super) fn vvi(&mut self, code: Code, to: FloatReg, x: FloatReg, y: Source, imm: u8) {
         self.vex(code, false, to.0, x.0, y, 1);
         self.code.push(imm);
     }
 
     /// `to = op y`
-    fn vv(&mut self, code: Code, to: FloatReg, y: Source) {
+    pub(super) fn vv(&mut self, code: Code, to: FloatReg, y: Source) {
         self.vex(code, false, to.0, 0, y, 0);
     }
 
-    fn zero(&mut self, to: FloatReg) {
+    pub(super) fn zero(&mut self, to: FloatReg) {
         self.vvv(XOR, to, to, Float(to));
     }
 
@@ -226,7 +226,7 @@ impl Asm {
     }
 
     /// `vpbroadcast`
-    fn broadcast(&mut self, size: Size, to: FloatReg, from: Source) {
+    pub(super) fn broadcast(&mut self, size: Size, to: FloatReg, from: Source) {
         self.vv(of(size, [b(0x78), b(0x79), b(0x58), b(0x59)]), to, from);
     }
 
@@ -240,7 +240,7 @@ impl Asm {
     }
 
     /// `vpextr`
-    fn extract_to(&mut self, size: Size, lane: u8, from: FloatReg, to: Place) {
+    pub(super) fn extract_to(&mut self, size: Size, lane: u8, from: FloatReg, to: Place) {
         let code = of(size, [c(0x14), c(0x15), c(0x16), c(0x16)]);
         self.vex(code, size == B8, from.0, 0, Source::Place(to), 1);
         self.code.push(lane);
@@ -272,7 +272,7 @@ impl Asm {
     }
 
     /// `vpinsr`
-    fn insert(&mut self, size: Size, lane: u8, x: FloatReg, from: Place) {
+    pub(super) fn insert(&mut self, size: Size, lane: u8, x: FloatReg, from: Place) {
         let code = of(size, [c(0x20), a(0xc4), c(0x22), c(0x22)]);
         self.vex(code, size == B8, x.0, x.0, Source::Place(from), 1);
         self.code.push(lane);
@@ -425,7 +425,7 @@ impl Asm {
         }
     }
 
-    fn extend(&mut self, from: Size, signed: bool, high: bool, to: FloatReg, x: FloatReg) {
+    pub(super) fn extend(&mut self, from: Size, signed: bool, high: bool, to: FloatReg, x: FloatReg) {
         let mut x = x;
         if high {
             // `vpshufd`, the upper half to the lower one.
@@ -620,7 +620,7 @@ impl Asm {
 
     /// By less than the lanes have bits, and not of bytes. Not to the right with a sign, of
     /// 8 bytes.
-    fn shift_by(&mut self, op: Shift, size: Size, to: FloatReg, x: FloatReg, count: u8) {
+    pub(super) fn shift_by(&mut self, op: Shift, size: Size, to: FloatReg, x: FloatReg, count: u8) {
         let number = match op {
             Shift::Left => 6,
             Shift::RightSigned => 4,

@@ -1,6 +1,10 @@
 //! AArch64 instructions, as far as `direct` compiles them. From the Arm Architecture
 //! Reference Manual.
 
+pub mod vector;
+
+use vector::{Float, Vector};
+
 /// Registers, by number: 0 to 30, and these two, which share the number 31 in
 /// instructions.
 pub type Reg = u8;
@@ -56,6 +60,8 @@ pub enum Address {
     Before(Reg, i64),
     /// `base`, which then goes up.
     After(Reg, i64),
+    /// The same, by another register.
+    AfterBy(Reg, Reg),
     Index(Reg, Reg, Extend),
     /// Of the literal.
     At(u64),
@@ -210,6 +216,11 @@ pub enum Inst {
         rt2: Option<u8>,
         address: Address,
     },
+    /// `fpcr`
+    FloatMode {
+        store: bool,
+        rt: Reg,
+    },
     /// `tpidr_el0`
     ThreadPointer {
         store: bool,
@@ -230,8 +241,11 @@ pub enum Inst {
     Syscall,
     /// Integers and the system, for the interpreter.
     Other,
-    /// Floats and vectors.
-    Vector,
+    /// Floats.
+    Floats(Float),
+    Vectors(Vector),
+    /// Floats and vectors that are not in the above. kwemu may have code for them.
+    Unknown,
 }
 
 /// The value of an instruction's bits `lsb..lsb + n`.
@@ -358,7 +372,7 @@ pub fn decode(raw: u32, pc: u64) -> Inst {
         0b0100 | 0b0110 | 0b1100 | 0b1110 => access(raw, relative, sp, zr),
         // Data processing with registers.
         0b0101 | 0b1101 => register(raw, wide, size, sp, zr),
-        0b0111 | 0b1111 => Inst::Vector,
+        0b0111 | 0b1111 => vector::decode(raw).unwrap_or(Inst::Unknown),
         _ => Inst::Other,
     }
 }
@@ -410,6 +424,8 @@ fn branch(raw: u32, relative: impl Fn(u32, u32) -> u64, zr: impl Fn(u32) -> Reg)
         return Inst::Nop;
     }
     match raw & 0xffff_ffe0 {
+        0xd53b_4400 => Inst::FloatMode { store: false, rt: zr(0) },
+        0xd51b_4400 => Inst::FloatMode { store: true, rt: zr(0) },
         0xd53b_d040 => Inst::ThreadPointer { store: false, rt: zr(0) },
         0xd51b_d040 => Inst::ThreadPointer { store: true, rt: zr(0) },
         _ => Inst::Other,
@@ -533,7 +549,7 @@ fn access(
     let (size, vector, opc) = (bits(raw, 30, 2), bit(26), bits(raw, 22, 2));
     let (base, rt, rt2) = (sp(5), zr(0), zr(10));
     let (vt, vt2) = (bits(raw, 0, 5) as u8, bits(raw, 10, 5) as u8);
-    let other = if vector { Inst::Vector } else { Inst::Other };
+    let other = if vector { Inst::Unknown } else { Inst::Other };
     match bits(raw, 27, 3) {
         // Literals.
         0b011 if !bit(24) => {
@@ -615,6 +631,7 @@ fn access(
                 None => other,
             }
         }
+        0b001 if vector => vector::lanes(raw).map_or(other, Inst::Vectors),
         // `ldar`, `stlr`
         0b001 if raw & 0x3fbf_fc00 == 0x089f_fc00 => Inst::Access {
             bytes: 1 << size,
@@ -633,6 +650,7 @@ impl Inst {
         match self {
             Inst::Add { carry, .. } => *carry,
             Inst::CompareIf { .. } | Inst::Select { .. } | Inst::Other => true,
+            Inst::Floats(Float::CompareIf { .. } | Float::Select { .. }) => true,
             Inst::BranchIf { test: Test::Cond(_), .. } => true,
             _ => false,
         }
@@ -643,6 +661,7 @@ impl Inst {
         match self {
             Inst::Add { flags, .. } | Inst::Logic { flags, .. } => *flags,
             Inst::CompareIf { .. } => true,
+            Inst::Floats(Float::Compare { .. } | Float::CompareIf { .. }) => true,
             _ => false,
         }
     }
@@ -650,6 +669,7 @@ impl Inst {
     /// Whether the code can end here, so that others see the state.
     pub fn can_leave(&self) -> bool {
         use Inst::*;
+        // kwemu does what the code cannot, but those on floats always succeed.
         matches!(
             self,
             Access { .. }
@@ -659,9 +679,10 @@ impl Inst {
                 | BranchIf { .. }
                 | BranchTo { .. }
                 | Syscall
+                | FloatMode { store: true, .. }
                 | Other
-                | Vector
-        )
+                | Unknown
+        ) || matches!(self, Vectors(v) if v.address().is_some())
     }
 
     /// Calls `f` for each register that it uses, and whether it is written.
@@ -676,6 +697,11 @@ impl Inst {
                 f(*base, false);
                 f(*base, true);
             }
+            Address::AfterBy(base, index) => {
+                f(*base, false);
+                f(*index, false);
+                f(*base, true);
+            }
             Address::Index(base, index, _) => {
                 f(*base, false);
                 f(*index, false);
@@ -683,7 +709,14 @@ impl Inst {
             Address::At(_) => {}
         };
         match self {
-            Inst::Nop | Inst::Syscall | Inst::Other | Inst::Vector => {}
+            Inst::Nop | Inst::Syscall | Inst::Other | Inst::Unknown => {}
+            Inst::Floats(float) => float.registers(&mut f),
+            Inst::Vectors(vector) => {
+                if let Some(a) = vector.address() {
+                    address(&a, &mut f);
+                }
+                vector.registers(&mut f);
+            }
             Inst::Const { rd, .. } => f(*rd, true),
             Inst::Insert { rd, .. } => {
                 f(*rd, false);
@@ -734,7 +767,7 @@ impl Inst {
                 f(*rt2, *access != Access::Store);
             }
             Inst::VectorAccess { address: a, .. } => address(a, &mut f),
-            Inst::ThreadPointer { store, rt } => f(*rt, !store),
+            Inst::ThreadPointer { store, rt } | Inst::FloatMode { store, rt } => f(*rt, !store),
             Inst::Branch { link, .. } => {
                 if *link {
                     f(30, true);
@@ -750,6 +783,35 @@ impl Inst {
                     f(30, true);
                 }
             }
+        }
+    }
+
+    /// The same for vector registers.
+    pub fn vectors(&self, mut f: impl FnMut(vector::V, bool)) {
+        match self {
+            Inst::VectorAccess { store, rt, rt2, .. } => {
+                f(*rt, !store);
+                if let Some(rt2) = rt2 {
+                    f(*rt2, !store);
+                }
+            }
+            Inst::Floats(float) => float.vectors(&mut f),
+            Inst::Vectors(vector) => vector.vectors(&mut f),
+            _ => {}
+        }
+    }
+
+    /// Whether it uses vector registers, or floats.
+    pub fn is_vector(&self) -> bool {
+        matches!(self, Inst::VectorAccess { .. } | Inst::Floats(_) | Inst::Vectors(_))
+    }
+
+    /// Whether it does something with floats that can have exceptions.
+    pub fn is_float(&self) -> bool {
+        match self {
+            Inst::Floats(_) => true,
+            Inst::Vectors(vector) => vector.is_float(),
+            _ => false,
         }
     }
 }

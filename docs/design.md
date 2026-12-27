@@ -197,16 +197,24 @@ is not there: the host uses its code instead. The kernel itself is the same.
   look up an address, when to stop for an interrupt or at the end of a budget, and what to check
   before going on in another block. This only holds for one kernel. `build.rs` compares its hash,
   and leaves others alone. The translator itself is written from Arm's manual.
-- **Integers only.** If one of the blocks has other instructions on floats or vectors than loads
-  and stores, all of them become a module, as before. Both kinds of code go on in each other.
-  For atomics and system registers, the code calls kwemu's interpreter.
+- **Not all instructions.** If one of the blocks has one that is not known, all of them become a
+  module, as before. Both kinds of code go on in each other. These are the cryptographic ones,
+  those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For atomics and
+  system registers, the code calls kwemu's interpreter.
+- **Floats are exact**, down to the bits of a NaN and the flags of exceptions. x86 has most of
+  that, but not all. After an operation, the code compares: if the result is not a number, or is
+  the smallest normal one (where Arm and x86 do not agree on what underflow is), kwemu does it
+  again. The flags are in `mxcsr` meanwhile. If the guest rounds in another way, or wants 0 for
+  tiny numbers, the code does not run.
 - **Flags stay in the host's** until something changes these. They are only saved if they can
   still matter.
-- **Ten of the guest's registers have registers**, those with the most uses in the blocks.
+- **Ten of the guest's registers have registers**, and eleven of its vector registers: those with
+  the most uses in the blocks.
   The others are used in memory.
 - **What it reads is not trusted**, like the modules. Every access to the guest's memory has a
   bounds check after kwemu's own lookup of the address.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
+  Some of the programs are all about infinities, NaNs and what is close to a limit.
 
 | With a boot (medians of 16 to 18 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |
@@ -225,6 +233,17 @@ is not there: the host uses its code instead. The kernel itself is the same.
 | A loop with floats | 28.8 ms | 18.4 ms | −37% |
 | `bytes.find` | 1.6 ms | 1.6 ms | |
 | All, with a boot | 3.18 s | 2.53 s | −20% |
+
+Both tables are from before the code knew floats and vectors. `awk` now takes some 10% to 30% less
+than there, and `bytes.find` 40% less. These are with them:
+
+| C, built for vectors (medians of 15) | `jit` | `jit-direct` | |
+| --- | --- | --- | --- |
+| Five bodies and gravity, `f64` | 82.6 ms | 15.8 ms | −81% |
+| Mandelbrot set, `f64` | 51.0 ms | 11.6 ms | −77% |
+| Product of matrices, `f32` | 21.2 ms | 11.9 ms | −44% |
+| `sin`, `exp` and `log` | 77.8 ms | 34.5 ms | −56% |
+| Differences of bytes | 15.5 ms | 11.7 ms | −25% |
 
 ## Host calls
 

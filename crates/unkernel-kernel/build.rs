@@ -204,12 +204,14 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
          self.{name}(f, a0, a1, a2, a3)\n    }}\n\n    \
          pub fn {name}{signature}        \
          if let Some(code) = self.imports.compiled(f) {{\n            \
+         self.imports.entered(a0);\n            \
          return crate::jit::enter(self, code, [a0, a1, a2, a3]);\n        }}\n{after}"
     );
     hooked.replacen(
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
-         fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n",
+         fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n    \
+         fn entered(&mut self, regs: i64);\n",
         1,
     )
 }
@@ -407,6 +409,9 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
     if jit == JIT_ON {
         out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
         out.push_str("    fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool { self.jit_direct(result, cpu, block, region, limit) }\n");
+        out.push_str(
+            "    #[inline(always)]\n    fn entered(&mut self, regs: i64) { self.jit_entered(regs) }\n",
+        );
     }
     out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
     out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");
