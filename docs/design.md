@@ -182,6 +182,12 @@ BusyBox's `awk` gets about 8% faster, and we measured nothing beyond the noise f
 shell loops and `sha256sum`. Vectors stay in the frame, except on the way from one instruction to
 the next.
 
+kwemu compiles a block when 131,072 instructions have run in it, which suits V8. This costs far
+less, so `build.rs` puts a call at the start of `kw_run`, that writes other numbers to kwemu's
+state: 65,536, or 16,384 [without the modules](#without-the-modules). The tables above are
+from before that. It takes 10% off the shell loops with modules, and up to 37% without.
+With still less, short programs got slower, and the others no faster.
+
 ### Without the modules
 
 The feature `jit-direct` is an experiment. On x86-64, but not on Windows, `unkernel-jit` then
@@ -189,7 +195,7 @@ compiles the guest's AArch64 instructions themselves (`src/direct.rs`). It has t
 `jit` elsewhere.
 
 kwemu still finds what runs often, chooses the blocks that belong together, and notices when
-their code changes. `build.rs` puts a call to the host at the start of its `emitModule`. If the
+their code changes. `build.rs` puts another call to the host at the start of its `emitModule`. If the
 host has code for the blocks, kwemu emits nothing, and later asks to put a module in a slot that
 is not there: the host uses its code instead. The kernel itself is the same.
 
@@ -216,26 +222,24 @@ is not there: the host uses its code instead. The kernel itself is the same.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
   Some of the programs are all about infinities, NaNs and what is close to a limit.
 
-| With a boot (medians of 16 to 18 pairs) | `jit` | `jit-direct` | |
+| With a boot (medians of 22 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |
-| `sha256sum` of 16 MiB | 624 ms | 370 ms | −41% |
-| Shell loop, 20,000 turns | 874 ms | 562 ms | −36% |
-| `awk`, 60,000 turns | 811 ms | 536 ms | −34% |
-| `seq 20000 \| sort -r \| gzip` | 474 ms | 268 ms | −44% |
-| `seq`, `grep`, `sed` | 720 ms | 454 ms | −37% |
-| 200 times `/bin/true` | 108 ms | 107 ms | |
+| `sha256sum` of 16 MiB | 670 ms | 395 ms | −41% |
+| Shell loop, 20,000 turns | 867 ms | 367 ms | −58% |
+| Shell loop with functions, 9,000 turns | 775 ms | 324 ms | −58% |
+| `awk`, 60,000 turns | 912 ms | 405 ms | −56% |
+| `seq 20000 \| sort -r \| gzip` | 494 ms | 229 ms | −54% |
+| `seq`, `grep`, `sed` | 785 ms | 337 ms | −57% |
+| 200 times `/bin/true` | 121 ms | 114 ms | −5% |
 
-| In `python:3.13-slim` (medians of 20 pairs) | `jit` | `jit-direct` | |
+| In `python:3.13-slim` (medians of 28 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |
-| Calls of a function | 4.7 ms | 2.2 ms | −53% |
-| Sorting | 15.8 ms | 7.1 ms | −55% |
-| `json` | 40.2 ms | 24.9 ms | −39% |
-| A loop with floats | 28.8 ms | 18.4 ms | −37% |
-| `bytes.find` | 1.6 ms | 1.6 ms | |
-| All, with a boot | 3.18 s | 2.53 s | −20% |
-
-Both tables are from before the code knew floats and vectors. `awk` now takes some 10% to 30% less
-than there, and `bytes.find` 40% less. These are with them:
+| Calls of a function | 5.1 ms | 2.5 ms | −51% |
+| Sorting | 17.5 ms | 6.8 ms | −62% |
+| `json` | 42.0 ms | 16.9 ms | −60% |
+| A loop with floats | 31.6 ms | 18.1 ms | −43% |
+| `bytes.find` | 1.8 ms | 1.0 ms | −44% |
+| All, with a boot | 3.41 s | 2.27 s | −32% |
 
 | C, built for vectors (medians of 15) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |

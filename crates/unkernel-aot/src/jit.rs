@@ -90,7 +90,9 @@ impl Compiler for Jit {
 
     fn features(&self) -> jit::Features {
         let unkernel_jit::Features { vectors, multiply_add } = self.compiler.features();
-        jit::Features { vectors, multiply_add }
+        // Hosts with those have all that it needs.
+        let direct = multiply_add && cfg!(all(feature = "jit-direct", target_arch = "x86_64", not(windows)));
+        jit::Features { vectors, multiply_add, direct }
     }
 }
 

@@ -90,6 +90,8 @@ pub struct Features {
     pub vectors: bool,
     /// `relaxed_madd` and `relaxed_nmadd`, if they round once.
     pub multiply_add: bool,
+    /// [`Compiler::compile_directly`] takes most code, so compiling costs little.
+    pub direct: bool,
 }
 
 /// The code of a module.
@@ -151,11 +153,30 @@ pub(crate) struct Jit {
     pending: Option<Code>,
     /// The registers of what ran last.
     regs: u32,
+    /// When to compile.
+    hot: Hot,
     /// Out of use, but some call has not returned, or had not when we last looked.
     /// They are freed at the latest with the kernel, after all tasks: a task that is
     /// abandoned in a call never returns from it.
     #[allow(clippy::vec_box)] // They must not move.
     retired: Vec<Box<Slot>>,
+}
+
+/// What a block has to do before it is compiled. kwemu's own numbers are for engines
+/// like V8, where a module costs far more than it does here.
+#[derive(Clone, Copy)]
+struct Hot {
+    /// How many instructions run in it.
+    instructions: u32,
+    /// How often another region goes on in it, for each KiB of that one's module, before
+    /// it becomes a part of that, too.
+    exits: u32,
+}
+
+impl Hot {
+    const KWEMU: u32 = 1 << 17;
+    const MODULES: Self = Self { instructions: 1 << 16, exits: 1 << 14 };
+    const DIRECT: Self = Self { instructions: 1 << 14, exits: 1 << 13 };
 }
 
 impl Default for Jit {
@@ -165,6 +186,7 @@ impl Default for Jit {
             slots: Box::new([const { None }; COUNT]),
             pending: None,
             regs: 0,
+            hot: Hot::MODULES,
             retired: Vec::new(),
         }
     }
@@ -206,7 +228,8 @@ impl Host {
         let calls = &mut self.calls;
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
         let Some(compiler) = compiler else { return 0 };
-        let Features { vectors, multiply_add } = compiler.features();
+        let Features { vectors, multiply_add, direct } = compiler.features();
+        self.jit.hot = if direct { Hot::DIRECT } else { Hot::MODULES };
         let mut caps = AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS;
         if vectors {
             caps |= VECTORS;
@@ -217,10 +240,9 @@ impl Host {
         caps
     }
 
-    /// Returns how slow compiling is, from 0 to 2, or -1 if there will be no code.
-    /// kwemu tries more or less hot blocks accordingly.
+    /// Returns -1 if there will be no code. A positive number would say how slow compiling
+    /// is, for kwemu to change what [`jit_run`](Self::jit_run) wrote.
     pub(crate) fn jit_compile(&mut self, module: i64, len: i64, slot: i32) -> i32 {
-        const NORMAL: i32 = 1;
         let pending = self.jit.pending.take();
         let code = || {
             if let Some(code) = pending {
@@ -237,7 +259,7 @@ impl Host {
                     index,
                     Some(Box::new(Slot { entry, direct, calls: Cell::new(0), _owner: owner })),
                 );
-                NORMAL
+                0
             }
             None => -1,
         }
@@ -275,6 +297,25 @@ impl Host {
     #[inline(always)]
     pub(crate) fn jit_entered(&mut self, regs: i64) {
         self.jit.regs = regs as u32;
+    }
+
+    /// Before kwemu runs a program: says how hot blocks have to be, if it has just
+    /// started, or a snapshot did.
+    #[inline(always)]
+    pub(crate) fn jit_run(&mut self, cpu: i64) {
+        // Where these are in its state. There is no other way to change them.
+        const INSTRUCTIONS: usize = 9_292_116;
+        const EXITS: usize = 9_292_140;
+        let at = |offset| cpu as u32 as usize + offset;
+        let word = |offset| self.memory.get(at(offset)..)?.first_chunk();
+        if word(INSTRUCTIONS) == Some(&Hot::KWEMU.to_le_bytes()) {
+            let Hot { instructions, exits } = self.jit.hot;
+            for (offset, value) in [(INSTRUCTIONS, instructions), (EXITS, exits)] {
+                if let Some(word) = self.memory.get_mut(at(offset)..).and_then(<[u8]>::first_chunk_mut) {
+                    *word = value.to_le_bytes();
+                }
+            }
+        }
     }
 
     pub(crate) fn jit_free(&mut self, slot: i32) {

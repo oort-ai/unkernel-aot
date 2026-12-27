@@ -86,6 +86,8 @@ const SLOT: &str = ".Lemu.jitcore.Stub(";
 /// What emits a module for some blocks, and what interprets an instruction for one.
 const EMIT: &str = ".Lemu.jitcore.Jit(a64.jit.emit).emitModule";
 const INTERPRET: &str = ".La64.opexec.jitGeneric";
+/// What runs the guest, until something happens.
+const RUN: &str = "kw_run";
 
 /// The kernel that `unkernel-jit` knows where things are in, when it compiles the guest's
 /// code itself (`direct::layout`). Others always emit modules.
@@ -136,7 +138,7 @@ fn main() {
 
     let generated = fs::read_to_string(dir.join("lib.rs")).unwrap();
     let accessors = accessors(&generated);
-    let mut emits = 0;
+    let mut hooks = 0;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.file_name().unwrap().to_str().unwrap().starts_with("funcs_") {
@@ -145,12 +147,15 @@ fn main() {
             assert!(!source.contains("memory_grow"), "the kernel grows its memory");
             let mut source = cache_memory(&source, &accessors);
             if jit && is_known {
-                emits += usize::from(hook_emit(&mut source, module.emit));
+                // Lets the host compile the guest's code before kwemu emits a module for it.
+                let emit = "if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }";
+                hooks += usize::from(hook(&mut source, module.emit, emit));
+                hooks += usize::from(hook(&mut source, module.run, "__inst.imports.run(l0);"));
             }
             fs::write(&path, source).unwrap();
         }
     }
-    assert_eq!(emits, usize::from(jit && is_known), "the kernel has another JIT");
+    assert_eq!(hooks, if jit && is_known { 2 } else { 0 }, "the kernel has another JIT");
     let with_cached = generated.replacen(
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn cached(&self) -> crate::Memory;\n",
@@ -211,17 +216,17 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
          fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n    \
-         fn entered(&mut self, regs: i64);\n",
+         fn entered(&mut self, regs: i64);\n    \
+         fn run(&mut self, cpu: i64);\n",
         1,
     )
 }
 
-/// Lets the host compile the guest's code before kwemu emits a module for it. Returns
-/// whether the function is in this file.
-fn hook_emit(source: &mut String, function: u32) -> bool {
+/// Puts something at the start of a function. Returns whether that is in this file.
+fn hook(source: &mut String, function: u32, first: &str) -> bool {
     let Some(start) = source.find(&format!("pub fn func{function}<")) else { return false };
     let body = start + source[start..].find("{\n").unwrap() + 2;
-    source.insert_str(body, "    if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }\n");
+    source.insert_str(body, &format!("    {first}\n"));
     true
 }
 
@@ -236,8 +241,9 @@ struct Module {
     core: Vec<u8>,
     /// The indices of the functions that `SLOT` names.
     slots: BTreeSet<u32>,
-    /// Those of `EMIT` and `INTERPRET`.
+    /// Those of `EMIT`, `RUN` and `INTERPRET`.
     emit: u32,
+    run: u32,
     interpret: u32,
     initrd: Vec<u8>,
     cmdline: Vec<u8>,
@@ -250,6 +256,7 @@ fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
         core: wasm[..8].to_vec(),
         slots: BTreeSet::new(),
         emit: 0,
+        run: 0,
         interpret: 0,
         initrd: Vec::new(),
         cmdline: Vec::new(),
@@ -278,6 +285,8 @@ fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
                                 m.slots.insert(name.index);
                             } else if name.name == EMIT {
                                 m.emit = name.index;
+                            } else if name.name == RUN {
+                                m.run = name.index;
                             } else if name.name == INTERPRET {
                                 m.interpret = name.index;
                             }
@@ -412,6 +421,7 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
         out.push_str(
             "    #[inline(always)]\n    fn entered(&mut self, regs: i64) { self.jit_entered(regs) }\n",
         );
+        out.push_str("    #[inline(always)]\n    fn run(&mut self, cpu: i64) { self.jit_run(cpu) }\n");
     }
     out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
     out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");
