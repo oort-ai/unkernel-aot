@@ -54,6 +54,13 @@ jobs:
         run: cargo test --locked -p unkernel-jit
       - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-run
       - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-fail-fast -- --test-threads=2
+      # Where a test was that ended with a signal.
+      - if: failure() && runner.os == 'macOS'
+        run: |
+          sleep 20
+          for report in ~/Library/Logs/DiagnosticReports/*.ips; do
+            [ -f "$report" ] && python3 .github/crash.py "$report"
+          done
 
   lint:
     runs-on: ubuntu-latest
