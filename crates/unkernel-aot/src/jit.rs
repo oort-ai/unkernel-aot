@@ -16,6 +16,8 @@ use unkernel_kernel::jit::{self, Compiler, Env, Fingerprint};
 use crate::JitProfile;
 use crate::profile::Profiler;
 
+const _: () = assert!(jit::MAX_MODULE == unkernel_jit::MAX_MODULE);
+
 /// Makes a machine's code.
 pub struct Jit {
     compiler: unkernel_jit::Compiler,
@@ -303,6 +305,30 @@ mod tests {
             Some(Box::new(Fake(entry)))
         });
         assert_eq!(exit, Exit::Trap("out of bounds table access".into()));
+    }
+
+    /// Compiled code can call itself, without any of the kernel's own functions in between.
+    #[test]
+    fn code_that_calls_itself_is_a_trap() {
+        static LINKS: OnceLock<(Call, u32)> = OnceLock::new();
+        /// Calls every slot, and so itself.
+        unsafe extern "C" fn entry(context: *mut u32, a: i64, b: i64, c: i64, d: i64) -> i64 {
+            let (call, first) = *LINKS.get().unwrap();
+            for slot in first..first + 1024 {
+                // SAFETY: the kernel gave us these.
+                unsafe { call(context, slot, a, b, c, d) };
+                // SAFETY: it points to the `u32` of the context.
+                if unsafe { *context } != 0 {
+                    break;
+                }
+            }
+            0
+        }
+        let exit = exit_with(|env, _, _| {
+            let _ = LINKS.set((env.call, env.links.first));
+            Some(Box::new(Fake(entry)))
+        });
+        assert_eq!(exit, Exit::Trap("call stack exhausted".into()));
     }
 
     /// kwemu interprets a block whose code leaves the budget as it was: what code

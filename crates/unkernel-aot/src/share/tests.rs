@@ -280,6 +280,39 @@ fn what_a_guest_can_hold_is_limited() {
     c.ok(TCLUNK, &[W(1)]);
     c.ok(TLOPEN, &[W(9999), W(0)]);
 
+    // As many names as the protocol allows, and one more.
+    c.0.fids.retain(|fid, _| *fid == 0);
+    assert_eq!(c.walk(1, &["."; 17]), Err(Errno::INVAL));
+    // Each name is short, and so is each request, but not what they lead to.
+    let name = "n".repeat(200);
+    let mut depth = 0;
+    let error = loop {
+        // The fid `depth` is of the deepest directory of the chain, which moves into a new one.
+        c.ok(TMKDIR, &[W(0), S(b"outer"), W(0o755), W(0)]);
+        let to = c.walk(5000, &["outer"]).and_then(|_| {
+            let inner = [S(name.as_bytes()), W(5000), S(name.as_bytes())];
+            if depth == 0 {
+                c.ok(TMKDIR, &[W(5000), S(name.as_bytes()), W(0o755), W(0)]);
+                c.walk(1, &["outer", &name]).map(drop)
+            } else {
+                c.call(TRENAMEAT, &[W(0), inner[0], inner[1], inner[2]]).map(drop)
+            }
+        });
+        if let Err(e) = to {
+            break e;
+        }
+        c.ok(TCLUNK, &[W(5000)]);
+        // The new one takes the place of what is in it.
+        if let Err(e) = c.call(TRENAMEAT, &[W(0), S(b"outer"), W(0), S(name.as_bytes())]) {
+            break e;
+        }
+        depth += 1;
+        assert!(depth < 100);
+    };
+    assert_eq!((error, depth > 10), (Errno::NAMETOOLONG, true));
+    assert!(c.0.fids.values().all(|fid| fid.path.as_os_str().len() <= MAX_PATH));
+    c.ok(TGETATTR, &[W(1), D(0)]);
+
     let error = (10_000..).find_map(|fid| c.walk(fid, &[]).err());
     assert_eq!((error, c.0.fids.len()), (Some(Errno::NFILE), MAX_FIDS));
     drop(c);

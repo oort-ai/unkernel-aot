@@ -196,8 +196,9 @@ Programs can also export files without a name (`memfd_create`), by the ioctl of
 `/dev/kwshm`, which gives them a number for `shm.open_id`.
 
 The guest can reach what you give it and nothing else. Its memory is one buffer,
-and every access to it is bounds-checked; a kernel that goes wrong ends as
-`Exit::Trap`.
+and every access to it is bounds-checked; a kernel that goes wrong, or calls itself
+without an end, ends as `Exit::Trap`. That takes a program that unwinds: with
+`panic = "abort"`, a trap ends the whole process.
 
 ### Snapshots
 
@@ -348,10 +349,12 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Snapshots** of programs on a terminal.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.
-- **A native stack overflow in the kernel ends the host process.** Each kernel
-  task has 1 MiB of native stack (16 on macOS) with a guard page. Linux bounds its own stack
-  use, but nothing here proves that a hostile guest cannot reach the guard, so
-  do not treat this as a hardened sandbox yet.
+- **Proof as a sandbox.** What a guest can do to the host is
+  [limited, and tested](docs/design.md#what-a-hostile-guest-can-do), but nobody else has
+  looked for holes yet. A kernel that a guest has taken over can also keep a processor busy
+  so that `stop`, a timeout, and dropping the `Machine` wait for it without an end. For
+  guests that you do not trust, use a process that you can kill, with limits of its own,
+  and leave `jit` out.
 
 ## Licence
 

@@ -320,8 +320,9 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-/// The part of `mem` that is a map of `bits` bits.
+/// The part of `mem` that is a map of `bits` bits, of which there is one for each page.
 pub(crate) fn free_map(mem: Guest<'_>, at: u64, bits: u64) -> Result<Vec<u8>, Fault> {
+    let bits = bits.min((mem.len() / PAGE) as u64);
     mem.read_vec(at as usize, (bits / 8) as usize)
 }
 

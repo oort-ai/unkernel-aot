@@ -102,6 +102,125 @@ fn any_instructions_compile() {
     }
 }
 
+/// Code finds the guest's memory by way of a table that is in there, too, and so can say
+/// anything. Here that is what is close to the end of the memory, on both sides.
+#[test]
+fn any_table_stays_in_the_memory() {
+    const AROUND: usize = 4096;
+    const NOTHING: [u8; AROUND] = [0x5a; AROUND];
+    const REGS: u32 = SIZE as u32 - 0x1000;
+    const PAGES: u32 = layout::cpu::TLB_MASK / 16 + 1;
+
+    /// Does the instruction, does not, or says something else.
+    unsafe extern "C" fn call(context: *mut u32, index: u32, regs: i64, cpu: i64, _: i64, pc: i64) -> i64 {
+        // SAFETY: the context is the one below.
+        unsafe { *context.add(4) += 1 };
+        assert_eq!((index, regs, cpu), (1, i64::from(REGS), i64::from(CPU)));
+        [0, 0, 0, 1, 2, -1][(pc >> 2) as usize % 6]
+    }
+
+    let mut random = Random(5);
+    let host = Features::detect();
+    let links = vec![0u64; 1024];
+    let (mut whole, mut stored) = (0, 0);
+    for turn in 0..200 {
+        let mut memory = guest(&mut random, 4, 16, |random| {
+            loop {
+                let raw = random.next() as u32;
+                let inst = decode(raw, 0);
+                // Stores, for the most part, and often of many bytes. The guest's registers
+                // stay as they are, so that the next ones find something, too.
+                match random.next() % 16 {
+                    // `st1` to `st4` of four registers, and `dc zva`
+                    0..=2 => return 0x4c00_0000 | raw & 0xfff | [0x2000, 0][raw as usize >> 31],
+                    3 => return 0xd50b_7420 | raw & 31,
+                    // `str` and `stp` of vectors, `str`, and `stp`
+                    4..=5 => return 0x3d80_0000 | raw & 0xfff,
+                    6..=7 => return 0xad00_0000 | raw & 0x3_ffff,
+                    8..=9 => return 0xf900_0000 | raw & 0xfff,
+                    10..=11 => return 0xa900_0000 | raw & 0x3_ffff,
+                    _ if inst != Inst::Unknown && host.has(&inst) && raw >> 25 & 5 == 4 => return raw,
+                    _ => {}
+                }
+            }
+        });
+        for table in [layout::cpu::TLB_READ, layout::cpu::TLB_WRITE] {
+            for page in 0..PAGES {
+                let r = random.next();
+                let near = (r >> 8) as u32 % 96;
+                let there = match r % 64 {
+                    0 => near.wrapping_sub(48),
+                    1 => (r >> 32) as u32,
+                    // The code stops at the first one that it cannot do.
+                    2..=8 => SIZE as u32 - near,
+                    _ => SIZE as u32 - 64 - near,
+                };
+                // What the registers have is in the middle of a page.
+                let add = there.wrapping_sub(page << 12 | 0x800);
+                let entry = CPU + table + 16 * page;
+                put(&mut memory, entry, &u64::from(page).to_le_bytes());
+                put(&mut memory, entry + 8, &u64::from(add).to_le_bytes());
+            }
+        }
+        for i in 0..32 {
+            let address = (random.next() % u64::from(PAGES)) << 12 | 0x800;
+            put(&mut memory, REGS + 8 * i, &address.to_le_bytes());
+        }
+        let mut all = vec![0x5a; AROUND];
+        all.extend_from_slice(&memory);
+        all.resize(AROUND + SIZE + AROUND, 0x5a);
+        let links = Links { code: links.as_ptr() as usize, first: 0, count: 1024 };
+        let at = all[AROUND..].as_mut_ptr() as usize;
+        let env = Env { memory: at, size: SIZE as u64, threads: turn % 2 == 0, call, links };
+        let first = read32(&reader(&memory), REGION + layout::region::MEMBERS).unwrap();
+        let block = CPU + layout::cpu::BLOCKS + first * layout::block::SIZE;
+        let request = Request { cpu: CPU, block, region: REGION, interpret: 1, regs: REGS };
+        let mut compiler = Compiler::new(env).unwrap();
+        let code = match compiler.compile_direct(&reader(&memory), &request) {
+            Ok((code, ..)) => code,
+            Err(Refusal::Host) => return,
+            Err(e) => panic!("{e:?}"),
+        };
+        let run = |regs: i64, cpu: i64, irq: i64, budget: i64| {
+            let mut context = [0u64; 4];
+            // SAFETY: it is there, with all that is in `env`. The memory is not used
+            // otherwise while this runs.
+            let result = unsafe { code.entry()(context.as_mut_ptr().cast(), regs, cpu, irq, budget) };
+            assert_eq!(context[0], 0);
+            (result, context[2])
+        };
+        // Each of the members, which goes on in others, or where it cannot.
+        for member in 0..4u32 {
+            let at = AROUND + (CPU + layout::cpu::CURRENT) as usize;
+            all[at..at + 4].copy_from_slice(&block.to_le_bytes());
+            let at = AROUND + (block + layout::block::STATE) as usize;
+            all[at..at + 4].copy_from_slice(&(member << 16).to_le_bytes());
+            let end = AROUND + SIZE - 256..AROUND + SIZE;
+            let before = all[end.clone()].to_vec();
+            let (result, _) = run(REGS.into(), CPU.into(), 0x800, 1000);
+            whole += u32::from(result & 0xff >= 64);
+            stored += u32::from(all[end] != before);
+        }
+        // With what it was not made for, it does nothing.
+        let end = i64::from(SIZE as u32 - layout::regs::END);
+        let (regs, cpu) = (i64::from(REGS), i64::from(CPU));
+        for (regs, cpu, irq) in [
+            (end + 1, cpu, 0x800),
+            (-1, cpu, 0x800),
+            (i64::MIN, cpu, 0x800),
+            (regs | 1 << 32, cpu, 0x800),
+            (regs, cpu + 8, 0x800),
+            (regs, cpu | 1 << 32, 0x800),
+            (regs, cpu, 0x808),
+            (regs, cpu, -1),
+        ] {
+            assert_eq!(run(regs, cpu, irq, 77), (77 << 8, 0));
+        }
+        assert!(all[..AROUND] == NOTHING && all[AROUND + SIZE..] == NOTHING, "turn {turn}");
+    }
+    assert!(whole > 10 && stored > 200, "{whole} {stored}");
+}
+
 #[test]
 fn unknown_vectors_are_refused() {
     let memory = guest(&mut Random(1), 1, 3, |_| 0x0e20_e020);
