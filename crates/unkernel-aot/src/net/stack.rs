@@ -583,7 +583,11 @@ impl Tcp {
     /// Unless the guest has sent all it wanted to, the host's side must not take what it
     /// got for everything.
     fn reset_if_cut_off(&self) {
-        if !self.wrote_all {
+        // On macOS, a reset can get lost if the other side was slow to read, probably
+        // because its number is outside of the window. That side would wait forever, so
+        // the connection just ends there.
+        let may_get_lost = cfg!(target_vendor = "apple") && self.connected;
+        if !self.wrote_all && !may_get_lost {
             reset_on_drop(&self.stream);
         }
     }

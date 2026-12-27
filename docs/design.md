@@ -283,8 +283,9 @@ and is the same on all three systems.
   by an ARP packet, or for a second. It drops what it gets before, and would hear of
   them again after a second.
 - **A connection that breaks is reset** on the other side as well, also when the machine
-  is stopped, so that nobody takes half an answer for a whole one. What the guest sends
-  just before it powers off is still delivered.
+  is stopped, so that nobody takes half an answer for a whole one. Not on macOS, where
+  such a reset did not always arrive, and the client waited: there it is a normal end.
+  What the guest sends just before it powers off is still delivered.
 - **UDP** gets a host socket for each pair of guest port and destination, until it
   has been idle for a minute. Large datagrams are taken apart and put together.
 - **Pings** are answered by the gateway and the DNS server. Others get no answer,

@@ -195,7 +195,8 @@ fn published_port() {
     let publish = || Network::new().publish(0, 80);
     let connect = |child: &Child| {
         let stream = TcpStream::connect(child.published(80).unwrap()).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // macOS refuses this if there was a reset already.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         stream
     };
     let ask = |mut stream: TcpStream| {

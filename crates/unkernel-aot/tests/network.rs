@@ -128,9 +128,9 @@ fn guest_goes_away() {
     let port = listener.local_addr().unwrap().port();
     let child = sh(&format!("nc host.internal {port} < /dev/zero"), host(port)).spawn().unwrap();
     let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
     stream.read_exact(&mut [0; 1000]).unwrap();
     drop(child);
-    stream.set_read_timeout(Some(LIMIT)).unwrap();
     match std::io::copy(&mut stream, &mut std::io::sink()) {
         Ok(_) => {}
         Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset),
@@ -168,7 +168,8 @@ fn publish() -> Network {
 /// Sends something to a published port and reads the answer to its end.
 fn try_ask(address: SocketAddr, question: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut stream = TcpStream::connect(address)?;
-    stream.set_read_timeout(Some(LIMIT))?;
+    // macOS refuses this if there was a reset already.
+    let _ = stream.set_read_timeout(Some(LIMIT));
     stream.write_all(question)?;
     // Fails if there was a reset already. Reading tells that better.
     let _ = stream.shutdown(Shutdown::Write);
@@ -264,6 +265,8 @@ fn killed_while_it_answers() {
     let start = Instant::now();
     let mut stream = loop {
         let mut stream = TcpStream::connect(child.published(80).unwrap()).unwrap();
+        // macOS refuses this if there was a reset already.
+        let _ = stream.set_read_timeout(Some(LIMIT));
         match stream.read_exact(&mut [0; 1000]) {
             Ok(()) => break stream,
             Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
@@ -271,9 +274,11 @@ fn killed_while_it_answers() {
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(child);
-    stream.set_read_timeout(Some(LIMIT)).unwrap();
-    let error = std::io::copy(&mut stream, &mut std::io::sink()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+    match std::io::copy(&mut stream, &mut std::io::sink()) {
+        // There it cannot, but does not wait either.
+        Ok(_) => assert!(cfg!(target_vendor = "apple")),
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset),
+    }
 }
 
 /// The bundled initramfs on its own, which uses DHCP.
