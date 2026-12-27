@@ -55,6 +55,20 @@ pub trait Compiler {
     /// Takes a module that kwemu emitted. It comes from the guest's memory: do not
     /// trust it. `None` refuses it, and kwemu then goes on without, for a while.
     fn compile(&mut self, module: &[u8]) -> Option<Code>;
+
+    fn features(&self) -> Features {
+        Features::default()
+    }
+}
+
+/// What a compiler can do beyond the instructions that kwemu always uses. It makes
+/// better code with these.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Features {
+    /// Vectors of 128 bits.
+    pub vectors: bool,
+    /// `relaxed_madd` and `relaxed_nmadd`, if they round once.
+    pub multiply_add: bool,
 }
 
 /// The code of a module.
@@ -140,17 +154,28 @@ impl Host {
         // The memory has 32-bit addresses. That is not a wish: the kernel is built so.
         const MEMORY32: i32 = 2;
         const TABLE: i32 = 16;
+        const VECTORS: i32 = 32;
+        const MULTIPLY_ADD: i32 = 64;
         const TAIL_CALLS: i32 = 128;
         // Blocks jump to others, with those.
         const CHAINS: i32 = 512;
-        // Not SIMD, and some more, which make better code.
+        // There are some more, which we do not have.
 
         let links = Links { code: self.jit.slots.as_ptr() as usize, first: FIRST_SLOT, count: COUNT as u32 };
         let env =
             Env { memory: self.memory.as_ptr() as usize, size: self.memory.len(), call: call::<Host>, links };
         let calls = &mut self.calls;
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
-        if compiler.is_some() { AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS } else { 0 }
+        let Some(compiler) = compiler else { return 0 };
+        let Features { vectors, multiply_add } = compiler.features();
+        let mut caps = AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS;
+        if vectors {
+            caps |= VECTORS;
+        }
+        if vectors && multiply_add {
+            caps |= MULTIPLY_ADD;
+        }
+        caps
     }
 
     /// Returns how slow compiling is, from 0 to 2, or -1 if there will be no code.

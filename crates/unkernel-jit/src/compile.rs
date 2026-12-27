@@ -13,7 +13,8 @@ use crate::arch::{
 };
 use crate::ops::{
     Address, Alu, Cond, Count, FloatBinary, FloatCond, FloatUnary, Frame, Label, Op, Shift, Size,
-    Type::{self, I32, I64},
+    Type::{self, I32, I64, V128},
+    VectorBinary, VectorTernary, VectorUnary,
     Width::{W32, W64},
 };
 use crate::{Env, Error, Links, Trap};
@@ -58,6 +59,10 @@ pub struct Scan {
     /// Of all [`Op::BrTable`].
     pub targets: Vec<u32>,
     locals: Vec<Use>,
+    /// Of `Op::VectorConst` and `Op::Shuffle`.
+    vectors: Vec<[u8; 16]>,
+    /// As locals, or only on the stack.
+    pub has_vectors: bool,
     frames: Vec<Scope>,
     /// What each instruction with a local added to its weight, while the frame that it
     /// is in is open.
@@ -88,13 +93,22 @@ impl Scan {
         self.frames.clear();
         self.weights.clear();
         self.defined.clear();
+        self.vectors.clear();
+        self.has_vectors = false;
         self.open(false, false);
         self.declare(PARAMS as u32, I64);
     }
 
     pub fn declare(&mut self, count: u32, ty: Type) {
+        self.has_vectors |= ty == V128;
         let local = Use { ty, weight: 0, read: false, assigned: NEVER, is_defined: false, needs_zero: false };
         self.locals.resize(self.locals.len() + count as usize, local);
+    }
+
+    /// An index for a constant.
+    pub fn vector(&mut self, bytes: [u8; 16]) -> u32 {
+        self.vectors.push(bytes);
+        self.vectors.len() as u32 - 1
     }
 
     /// The next instruction.
@@ -289,6 +303,8 @@ pub struct Compiler {
     settled: usize,
     /// The slot of the first entry.
     stack_slot: u32,
+    /// How many slots each entry has: enough for a vector if there are any.
+    stride: u32,
     /// How many slots there are.
     slots: u32,
     context: u32,
@@ -323,6 +339,7 @@ impl Compiler {
             stack: Vec::new(),
             settled: 0,
             stack_slot: 0,
+            stride: 1,
             slots: 0,
             context: 0,
             free: [true; TEMPS.len()],
@@ -338,6 +355,10 @@ impl Compiler {
             links: Links { code: 0, first: 0, count: 0 },
             work: 0,
         }
+    }
+
+    pub fn features(&self) -> crate::Features {
+        self.asm.features()
     }
 
     /// Compiles what `scan` saw. Returns the code, and where it starts.
@@ -358,6 +379,9 @@ impl Compiler {
         self.callee = env.call as usize;
         self.links = env.links;
         self.work = 0;
+        if self.scan.has_vectors && !self.features().vectors {
+            return Err(Error::Unsupported("vectors, on this processor".into()));
+        }
         let mut frame = self.place_locals()?;
 
         let start = self.asm.label();
@@ -416,20 +440,26 @@ impl Compiler {
         for (i, local) in locals.iter().enumerate() {
             let home = &mut self.homes[i];
             if local.read && home.is_none() {
+                let size = if local.ty == V128 { 2 } else { 1 };
+                self.slots = self.slots.next_multiple_of(size);
                 *home = Some(Operand::Slot(self.slots));
-                self.slots += 1;
+                self.slots += size;
             }
             let Some(home) = home else { continue };
             if i < PARAMS {
                 frame.params[i] = Some(*home);
             } else if local.needs_zero {
                 frame.zero.push(*home);
+                if let (V128, Operand::Slot(slot)) = (local.ty, *home) {
+                    frame.zero.push(Operand::Slot(slot + 1));
+                }
             }
         }
         if self.slots as usize > MAX_SLOTS {
             return Err(Error::Unsupported("a function with this many locals".into()));
         }
-        self.stack_slot = self.slots;
+        self.stride = if self.scan.has_vectors { 2 } else { 1 };
+        self.stack_slot = self.slots.next_multiple_of(self.stride);
         self.known.clear();
         self.known.resize(locals.len(), NOTHING);
         for (i, known) in self.known[..BASES].iter_mut().enumerate() {
@@ -552,13 +582,16 @@ impl Compiler {
     /// Writes this entry of the stack to its slot. Does not change flags.
     fn spill(&mut self, index: usize) {
         let value = self.stack[index];
-        let slot = self.stack_slot + index as u32;
-        self.slots = self.slots.max(slot + 1);
+        let slot = self.stack_slot + index as u32 * self.stride;
+        self.slots = self.slots.max(slot + self.stride);
         match value.place {
-            Place::Float(reg) => self.asm.float_store_slot(slot, reg),
+            Place::Float(reg) => self.store_float(value.ty, slot, reg),
             Place::Local(local) => {
                 self.copies[local as usize] -= 1;
-                self.asm.store_slot(slot, self.operand(&value));
+                match self.operand(&value) {
+                    Operand::Slot(from) if value.ty == V128 => self.asm.vector_copy_slot(slot, from),
+                    from => self.asm.store_slot(slot, from),
+                }
             }
             _ => self.asm.store_slot(slot, self.operand(&value)),
         }
@@ -690,11 +723,33 @@ impl Compiler {
         }
         let reg = self.alloc_float();
         match self.operand(value) {
-            Operand::Slot(slot) => self.asm.float_load_slot(reg, slot),
+            Operand::Slot(slot) => self.load_float(value.ty, reg, slot),
             operand => self.asm.float_from_bits(reg, operand),
         }
         self.release(value);
         reg
+    }
+
+    /// From a slot.
+    fn load_float(&mut self, ty: Type, to: FloatReg, slot: u32) {
+        match ty {
+            V128 => self.asm.vector_load_slot(to, slot),
+            _ => self.asm.float_load_slot(to, slot),
+        }
+    }
+
+    fn store_float(&mut self, ty: Type, slot: u32, from: FloatReg) {
+        match ty {
+            V128 => self.asm.vector_store_slot(slot, from),
+            _ => self.asm.float_store_slot(slot, from),
+        }
+    }
+
+    fn move_float(&mut self, ty: Type, to: FloatReg, from: FloatReg) {
+        match ty {
+            V128 => self.asm.vector_mov(to, from),
+            _ => self.asm.float_mov(to, from),
+        }
     }
 
     fn release_float(&mut self, reg: FloatReg) {
@@ -769,11 +824,14 @@ impl Compiler {
             };
             self.asm.zero_extend(to, from);
         }
+        if ty == V128 && value.place != Place::Local(local) {
+            value.place = Place::Float(self.in_float(&value));
+        }
         match (home, value.place) {
             (_, Place::Local(from)) if from == local => {}
             (Operand::Slot(slot), Place::Float(reg)) => {
                 self.forget_register(local);
-                self.asm.float_store_slot(slot, reg);
+                self.store_float(ty, slot, reg);
             }
             (Operand::Slot(slot), Place::Imm(_)) => {
                 self.forget_register(local);
@@ -825,9 +883,9 @@ impl Compiler {
     fn move_result(&mut self, value: &Value) {
         if value.ty.is_float() {
             match value.place {
-                Place::Float(reg) => self.asm.float_mov(FLOAT_TEMPS[0], reg),
+                Place::Float(reg) => self.move_float(value.ty, FLOAT_TEMPS[0], reg),
                 _ => match self.operand(value) {
-                    Operand::Slot(slot) => self.asm.float_load_slot(FLOAT_TEMPS[0], slot),
+                    Operand::Slot(slot) => self.load_float(value.ty, FLOAT_TEMPS[0], slot),
                     operand => self.asm.float_from_bits(FLOAT_TEMPS[0], operand),
                 },
             }
@@ -1101,7 +1159,10 @@ impl Compiler {
         if ty.is_float() {
             self.release(&address);
             let to = self.alloc_float();
-            self.asm.float_load(ty.width(), to, from);
+            match ty {
+                V128 => self.asm.vector_load(to, from),
+                _ => self.asm.float_load(ty.width(), to, from),
+            }
             return self.push_float(to, ty);
         }
         let to = self.target(&[address], next);
@@ -1123,6 +1184,7 @@ impl Compiler {
         }
         let (to, address) = self.access(offset, size.bytes());
         match value.place {
+            Place::Float(from) if value.ty == V128 => self.asm.vector_store(from, to),
             Place::Float(from) => self.asm.float_store(value.ty.width(), from, to),
             _ => self.asm.store(size, self.operand(&value), to),
         }
@@ -1256,7 +1318,7 @@ impl Compiler {
             let cond = self.condition();
             let done = self.asm.label();
             self.asm.jump_if(cond, done);
-            self.asm.float_mov(to, other);
+            self.move_float(x.ty, to, other);
             self.asm.bind(done);
             self.release_float(other);
             return self.push_float(to, x.ty);
@@ -1369,6 +1431,139 @@ impl Compiler {
         self.push(x);
     }
 
+    // Vectors.
+
+    /// Goes to the register of the first operand, which the assembler changes.
+    fn vector_unary(&mut self, op: VectorUnary) {
+        let x = self.pop();
+        let x = self.in_float(&x);
+        self.asm.vector_unary(op, x);
+        self.push_float(x, V128);
+    }
+
+    fn vector_binary(&mut self, op: VectorBinary) {
+        let (x, y) = self.pop2();
+        let (x, y) = (self.in_float(&x), self.in_float(&y));
+        self.asm.vector_binary(op, x, y);
+        self.release_float(y);
+        self.push_float(x, V128);
+    }
+
+    fn vector_ternary(&mut self, op: VectorTernary) -> Result<(), Error> {
+        let z = self.pop();
+        let (x, y) = self.pop2();
+        let [x, y, z] = [x, y, z].map(|value| self.in_float(&value));
+        self.asm.vector_ternary(op, x, y, z)?;
+        self.release_float(y);
+        self.release_float(z);
+        self.push_float(x, V128);
+        Ok(())
+    }
+
+    fn shuffle(&mut self, places: [u8; 16]) {
+        let (x, y) = self.pop2();
+        let (x, y) = (self.in_float(&x), self.in_float(&y));
+        self.asm.shuffle(places, x, y);
+        self.release_float(y);
+        self.push_float(x, V128);
+    }
+
+    fn vector_shift(&mut self, op: Shift, size: Size) {
+        let (x, count) = self.pop2();
+        let x = self.in_float(&x);
+        self.asm.vector_shift(op, size, x, self.operand(&count));
+        self.release(&count);
+        self.push_float(x, V128);
+    }
+
+    fn vector_test(&mut self, op: Op, next: Option<Op>) {
+        let x = self.pop();
+        let x = self.in_float(&x);
+        let cond = match op {
+            Op::AllTrue(size) => self.asm.all_true(size, x),
+            _ => self.asm.any_true(x),
+        };
+        self.release_float(x);
+        self.push_flags(cond, next);
+    }
+
+    fn splat(&mut self, ty: Type, size: Size) {
+        let x = self.pop();
+        let to = if ty.is_float() {
+            let x = self.in_float(&x);
+            self.asm.splat_float(size, x);
+            x
+        } else {
+            let to = self.alloc_float();
+            self.asm.splat(size, to, self.operand(&x));
+            self.release(&x);
+            to
+        };
+        self.push_float(to, V128);
+    }
+
+    fn extract(&mut self, ty: Type, size: Size, signed: bool, lane: u8, next: Option<Op>) {
+        let x = self.pop();
+        let x = self.in_float(&x);
+        if ty.is_float() {
+            self.asm.extract_float(size, lane, x);
+            return self.push_float(x, ty);
+        }
+        let to = self.target(&[], next);
+        self.asm.extract(size, signed, lane, to.reg, x);
+        self.release_float(x);
+        let max = match size {
+            Size::B1 if !signed => 0xff,
+            Size::B2 if !signed => 0xffff,
+            _ => Self::max_of(ty),
+        };
+        self.push_reg(to, ty, false, Range::AtMost(max));
+    }
+
+    fn replace(&mut self, ty: Type, size: Size, lane: u8) {
+        let (x, value) = self.pop2();
+        let x = self.in_float(&x);
+        if ty.is_float() {
+            let value = self.in_float(&value);
+            self.asm.replace_float(size, lane, x, value);
+            self.release_float(value);
+        } else {
+            self.asm.replace(size, lane, x, self.operand(&value));
+            self.release(&value);
+        }
+        self.push_float(x, V128);
+    }
+
+    /// `Op::LoadSplat` or `Op::LoadZero`.
+    fn load_to_vector(&mut self, op: Op, offset: u32, size: Size) {
+        let (from, address) = self.access(offset, size.bytes());
+        self.release(&address);
+        let to = self.alloc_float();
+        match op {
+            Op::LoadSplat { .. } => self.asm.load_splat(size, to, from),
+            _ => self.asm.load_zero(size, to, from),
+        }
+        self.push_float(to, V128);
+    }
+
+    fn load_lane(&mut self, offset: u32, size: Size, lane: u8) {
+        let x = self.pop();
+        let x = self.in_float(&x);
+        let (from, address) = self.access(offset, size.bytes());
+        self.asm.load_lane(size, lane, x, from);
+        self.release(&address);
+        self.push_float(x, V128);
+    }
+
+    fn store_lane(&mut self, offset: u32, size: Size, lane: u8) {
+        let x = self.pop();
+        let x = self.in_float(&x);
+        let (to, address) = self.access(offset, size.bytes());
+        self.asm.store_lane(size, lane, x, to);
+        self.release(&address);
+        self.release_float(x);
+    }
+
     /// Returns whether the next instruction can be reached.
     fn instruction(&mut self, op: Op, next: Option<Op>, index: u32) -> Result<bool, Error> {
         match op {
@@ -1470,6 +1665,25 @@ impl Compiler {
                 self.float_to_int(ty, int, signed, next);
             }
             Op::Reinterpret(ty) => self.reinterpret(ty, next),
+            Op::VectorConst(index) => {
+                let to = self.alloc_float();
+                self.asm.vector_const(to, self.scan.vectors[index as usize]);
+                self.push_float(to, V128);
+            }
+            Op::Shuffle(index) => self.shuffle(self.scan.vectors[index as usize]),
+            Op::VectorUnary(op) => self.vector_unary(op),
+            Op::VectorBinary(op) => self.vector_binary(op),
+            Op::VectorTernary(op) => self.vector_ternary(op)?,
+            Op::VectorShift(op, size) => self.vector_shift(op, size),
+            Op::AnyTrue | Op::AllTrue(_) => self.vector_test(op, next),
+            Op::Splat(ty, size) => self.splat(ty, size),
+            Op::Extract { ty, size, signed, lane } => self.extract(ty, size, signed, lane, next),
+            Op::Replace { ty, size, lane } => self.replace(ty, size, lane),
+            Op::LoadSplat { size, offset } | Op::LoadZero { size, offset } => {
+                self.load_to_vector(op, offset, size);
+            }
+            Op::LoadLane { size, lane, offset } => self.load_lane(offset, size, lane),
+            Op::StoreLane { size, lane, offset } => self.store_lane(offset, size, lane),
         }
         Ok(true)
     }

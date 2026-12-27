@@ -68,6 +68,11 @@ impl Compiler for Jit {
         // the kernel's thread.
         Some(unsafe { jit::Code::new(entry, Box::new(code)) })
     }
+
+    fn features(&self) -> jit::Features {
+        let unkernel_jit::Features { vectors, multiply_add } = self.compiler.features();
+        jit::Features { vectors, multiply_add }
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +107,18 @@ mod tests {
     fn is_used() {
         let (console, counts) = run(LOOP, true);
         assert!(console.contains("turns: 20000"), "{console}");
+        assert!(counts.compiled.load(Ordering::Relaxed) > 20, "{counts:?}");
+        assert_eq!(counts.failed.load(Ordering::Relaxed), 0, "{counts:?}");
+    }
+
+    /// kwemu uses vectors for these, if we say that we can. There must be none that we
+    /// cannot.
+    #[test]
+    fn floats_are_compiled() {
+        let script = "awk 'BEGIN { for (i = 1; i < 20000; i++) s += sin(i) * sqrt(i) / 7; printf \"sum: %.6f\\n\", s }'";
+        let expected = (1..20000).map(f64::from).fold(0.0, |s, i| s + i.sin() * i.sqrt() / 7.0);
+        let (console, counts) = run(script, true);
+        assert!(console.contains(&format!("sum: {expected:.6}")), "{console}");
         assert!(counts.compiled.load(Ordering::Relaxed) > 20, "{counts:?}");
         assert_eq!(counts.failed.load(Ordering::Relaxed), 0, "{counts:?}");
     }

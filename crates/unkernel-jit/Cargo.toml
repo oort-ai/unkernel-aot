@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -24,5 +24,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch", "simd"] }
 wat = "1"

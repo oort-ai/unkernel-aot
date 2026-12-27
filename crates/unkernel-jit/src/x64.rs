@@ -3,6 +3,9 @@
 //! `rax`, `rcx`, `rdx`, `xmm0` and `xmm1` are for the assembler: any method may
 //! change them. All others can have the same register as source and destination.
 
+#[path = "x64/vector.rs"]
+mod vector;
+
 use std::arch::is_x86_feature_detected;
 
 use crate::ops::{
@@ -101,6 +104,8 @@ pub struct Features {
     pub lzcnt: bool,
     pub popcnt: bool,
     pub sse41: bool,
+    pub avx2: bool,
+    pub fma: bool,
 }
 
 impl Features {
@@ -111,12 +116,14 @@ impl Features {
             lzcnt: is_x86_feature_detected!("lzcnt"),
             popcnt: is_x86_feature_detected!("popcnt"),
             sse41: is_x86_feature_detected!("sse4.1"),
+            avx2: is_x86_feature_detected!("avx2"),
+            fma: is_x86_feature_detected!("fma"),
         }
     }
 
     #[cfg(test)]
     pub fn least() -> Self {
-        Self { bmi1: false, bmi2: false, lzcnt: false, popcnt: false, sse41: false }
+        Self { bmi1: false, bmi2: false, lzcnt: false, popcnt: false, sse41: false, avx2: false, fma: false }
     }
 }
 
@@ -148,11 +155,21 @@ pub struct Asm {
     jumps: Vec<(u32, Label)>,
     /// Each starts at a label, and has distances from there.
     tables: Vec<(Label, Vec<Label>)>,
+    /// Those of vectors, with the places of 32-bit distances to them. The bytes that
+    /// follow these belong to the instruction, too.
+    constants: Vec<(u32, u8, [u8; 16])>,
 }
 
 impl Asm {
     pub fn new(features: Features) -> Self {
-        Self { code: Vec::new(), features, labels: Vec::new(), jumps: Vec::new(), tables: Vec::new() }
+        Self {
+            code: Vec::new(),
+            features,
+            labels: Vec::new(),
+            jumps: Vec::new(),
+            tables: Vec::new(),
+            constants: Vec::new(),
+        }
     }
 
     /// Forgets everything but the memory it uses.
@@ -161,6 +178,7 @@ impl Asm {
         self.labels.clear();
         self.jumps.clear();
         self.tables.clear();
+        self.constants.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -186,6 +204,7 @@ impl Asm {
                 self.i32(self.labels[target.0 as usize].wrapping_sub(start) as i32);
             }
         }
+        self.place_constants();
         for (at, label) in &self.jumps {
             let target = self.labels[label.0 as usize];
             debug_assert_ne!(target, UNBOUND);
@@ -680,6 +699,7 @@ impl Asm {
             (Size::B4, true) if width == W64 => (0x63, true),
             (Size::B4, _) => (0x8b, false),
             (Size::B8, _) => (0x8b, true),
+            (Size::B16, _) => unreachable!("a vector"),
         };
         self.op(NONE, wide, opcode, to.0, from, false);
     }
@@ -701,6 +721,7 @@ impl Asm {
             Size::B2 => self.op(0x66, false, 0x89, from.0, to, false),
             Size::B4 => self.op(NONE, false, 0x89, from.0, to, false),
             Size::B8 => self.op(NONE, true, 0x89, from.0, to, false),
+            Size::B16 => unreachable!("a vector"),
         }
     }
 

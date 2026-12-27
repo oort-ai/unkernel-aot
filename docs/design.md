@@ -95,7 +95,8 @@ and to what a hostile guest can attack.
 
 kwemu does half of the work. It emits a small WebAssembly module per hot block, and
 asks the host to put it in one of 1024 slots of its function table. The modules use
-one function, about 80 kinds of instructions, the memory and the table. So it takes
+one function, about 80 kinds of instructions and 200 more for vectors, the memory and
+the table. So it takes
 no engine to run them, but a translator for those instructions. That is `unkernel-jit`,
 which knows nothing of the kernel, and uses `wasmparser` for validation only.
 
@@ -161,7 +162,25 @@ runs), where there are many short blocks. We measured no difference beyond the n
 `sha256sum`, `awk`, `grep` and starting programs. More is not to be had from this alone:
 kwemu's code for looking up the next block takes about 100 instructions.
 
-kwemu can also emit SIMD. That needs more of the translator, and we do not offer it yet.
+It is also from before vectors. kwemu keeps the guest's floating-point and vector
+registers in them if the host says that it can: every AArch64 can, and x86-64 with AVX2.
+With FMA3, the guest's `fmadd` is one instruction, too. The others get the same code as
+before. A snapshot can go from one to the other, as the kernel asks again.
+
+Programs that use the C library of Debian gain most, because that looks for bytes and copies
+them with vectors. `python:3.13-slim` (medians of 11 runs each):
+
+| In Python | Without | With vectors | And FMA |
+| --- | --- | --- | --- |
+| `bytes.find` in 300 kB, 30 times | 70.6 ms | 1.8 ms | 1.8 ms |
+| A loop with floats | 42.9 ms | 35.5 ms | 31.8 ms |
+| `json` | 50.1 ms | 45.9 ms | 45.0 ms |
+| Calls of a function | 5.3 ms | 5.2 ms | 5.3 ms |
+| All, with a boot | 4.05 s | 3.68 s | 3.58 s |
+
+BusyBox's `awk` gets about 8% faster, and we measured nothing beyond the noise for the
+shell loops and `sha256sum`. Vectors stay in the frame, except on the way from one instruction to
+the next.
 
 ## Host calls
 

@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 
 use super::*;
 
+mod vectors;
+
 const PAGE: usize = 65536;
 
 const NO_LINKS: Links = Links { code: 0, first: 0, count: 0 };
@@ -787,7 +789,7 @@ impl Random {
             };
         }
         let depth = depth - 1;
-        match self.below(12) {
+        match self.below(13) {
             0..=4 => {
                 let op = self.of(&[
                     "add", "add", "and", "and", "sub", "mul", "or", "xor", "shl", "shr_u", "shr_s", "rotr",
@@ -815,9 +817,74 @@ impl Random {
                 let value = format!("(f64.{op} (f64.convert_i64_s {a}) (f64.reinterpret_i64 {b}))");
                 bits("f64", &value)
             }
+            10 => {
+                let vector = self.vector(depth);
+                match self.below(4) {
+                    0 => format!("(i64.extend_i32_u (i8x16.extract_lane_s {} {vector}))", self.below(16)),
+                    1 => format!("(i64.extend_i32_u (v128.any_true {vector}))"),
+                    _ => format!("(i64x2.extract_lane {} {vector})", self.below(2)),
+                }
+            }
             _ => {
                 let op = self.of(&["load", "load32_u", "load32_s", "load16_u", "load8_u", "load8_s"]);
                 format!("(i64.{op} offset={} {})", self.below(600), self.address(depth))
+            }
+        }
+    }
+
+    fn vector(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return match self.below(4) {
+                0 => format!("(v128.const i64x2 {} {})", self.below(1 << 30), self.below(3)),
+                _ => format!("(local.get $v{})", self.below(3)),
+            };
+        }
+        let depth = depth - 1;
+        match self.below(9) {
+            0..=3 => {
+                let op = self.of(&[
+                    "v128.xor",
+                    "v128.andnot",
+                    "i8x16.add",
+                    "i16x8.sub",
+                    "i32x4.mul",
+                    "i64x2.gt_s",
+                    "i8x16.min_u",
+                    "i16x8.narrow_i32x4_s",
+                    "i64x2.extmul_high_i32x4_s",
+                    "i8x16.swizzle",
+                    "f64x2.gt",
+                    "i8x16.shuffle 0 17 2 19 4 21 6 23 31 9 30 11 0 0 14 15",
+                ]);
+                format!("({op} {} {})", self.vector(depth), self.vector(depth))
+            }
+            4 => {
+                let op = self.of(&["v128.not", "i32x4.abs", "i8x16.popcnt", "i32x4.extend_low_i16x8_s"]);
+                format!("({op} {})", self.vector(depth))
+            }
+            5 => {
+                let op = self.of(&["i8x16.shl", "i16x8.shr_s", "i32x4.shr_u", "i64x2.shr_s"]);
+                format!("({op} {} (i32.wrap_i64 {}))", self.vector(depth), self.int(depth))
+            }
+            6 => match self.below(3) {
+                0 => format!("(i64x2.splat {})", self.int(depth)),
+                1 => format!("(i64x2.replace_lane 1 {} {})", self.vector(depth), self.int(depth)),
+                _ => format!(
+                    "(i16x8.replace_lane 5 {} (i32.wrap_i64 {}))",
+                    self.vector(depth),
+                    self.int(depth)
+                ),
+            },
+            7 => format!("(select {} {} {})", self.vector(depth), self.vector(depth), self.condition(depth)),
+            _ => {
+                let op = self.of(&["load", "load", "load64_zero", "load8_splat", "load16_lane"]);
+                let (offset, address) = (self.below(600), self.address(depth));
+                match op {
+                    "load16_lane" => {
+                        format!("(v128.{op} offset={offset} 3 {address} {})", self.vector(depth))
+                    }
+                    _ => format!("(v128.{op} offset={offset} {address})"),
+                }
             }
         }
     }
@@ -835,7 +902,7 @@ impl Random {
     fn statements(&mut self, depth: u32, assignable: u64) -> String {
         let mut out = String::new();
         for _ in 0..1 + self.below(4) {
-            match self.below(if depth == 0 { 4 } else { 10 }) {
+            match self.below(if depth == 0 { 6 } else { 12 }) {
                 0 | 1 => {
                     let local = assignable + self.below(7 - assignable);
                     write!(out, "(local.set {local} {})", self.int(2))
@@ -844,35 +911,45 @@ impl Random {
                     let op = self.of(&["store", "store32", "store16", "store8"]);
                     write!(out, "(i64.{op} offset={} {} {})", self.below(600), self.address(1), self.int(2))
                 }
-                4 => write!(
+                4 => {
+                    let local = self.below(3);
+                    write!(out, "(local.set $v{local} {})", self.vector(2))
+                }
+                5 => {
+                    let op = self.of(&["store", "store", "store32_lane"]);
+                    let lane = if op == "store" { "" } else { "2" };
+                    let offset = self.below(600);
+                    write!(out, "(v128.{op} offset={offset} {lane} {} {})", self.address(1), self.vector(2))
+                }
+                6 => write!(
                     out,
                     "(if {} (then {}) (else {}))",
                     self.condition(1),
                     self.statements(depth - 1, assignable),
                     self.statements(depth - 1, assignable)
                 ),
-                5 => write!(
+                7 => write!(
                     out,
                     "(block (br_if 0 {}) {})",
                     self.condition(1),
                     self.statements(depth - 1, assignable)
                 ),
                 // `$n` bounds the turns of all loops together.
-                6 => write!(
+                8 => write!(
                     out,
                     "(loop {} (br_if 0 (i32.and {} (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 1)))
                      (i32.const 0)))))",
                     self.statements(depth - 1, assignable),
                     self.condition(1)
                 ),
-                7 => write!(
+                9 => write!(
                     out,
                     "(block (block (block (br_table 0 1 2 (i32.wrap_i64 {}))) {}) {})",
                     self.int(1),
                     self.statements(depth - 1, assignable),
                     self.statements(depth - 1, assignable)
                 ),
-                8 => write!(
+                10 => write!(
                     out,
                     "(if {} (then (return_call_indirect (type 0) {} {} (i64.and {} (i64.const 31)) {} (i32.const {}))))",
                     self.condition(1),
@@ -907,7 +984,8 @@ fn random_programs() {
         let assignable = if i % 4 == 0 { 0 } else { 4 };
         let (locals, uses) = if i % 2 == 0 { crowd(9) } else { Default::default() };
         let body = format!(
-            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local{locals}) (local.set $n (i32.const 40))
+            "(local i64 i64 i64) (local $n i32) (local $f64 f64) (local{locals})
+             (local $v0 v128) (local $v1 v128) (local $v2 v128) (local.set $n (i32.const 40))
              {uses} {} {}",
             random.statements(3, assignable),
             random.int(3)
@@ -954,6 +1032,12 @@ fn compiling_is_bounded() {
         format!("(block (block (br_table {} (i32.const 0)))) {zero}", "0 1 ".repeat(30_000)),
         format!("(local{}) (local.get 40000)", " i64".repeat(49_000)),
         format!("{} {blocks} {} {zero}", "local.get 0 i64.popcnt ".repeat(2000), "drop ".repeat(2000)),
+        format!("(i64x2.splat (local.get 0)) {} (drop) {zero}", "(i8x16.popcnt)".repeat(30_000)),
+        // All constants are different.
+        format!(
+            "(i64x2.splat (local.get 0)) {} (drop) {zero}",
+            (0..3_000).map(|i| format!("(v128.const i32x4 1 2 3 {i}) (i32x4.add)")).collect::<String>()
+        ),
         format!(
             "(local i64) {deep_stack} {} {} {zero}",
             "local.get 4 local.set 4 ".repeat(5000),
@@ -968,6 +1052,7 @@ fn compiling_is_bounded() {
         // They would need too much of the stack.
         format!("{many} {zero}"),
         format!("{} {} {zero}", "local.get 0 i64.popcnt ".repeat(12_000), "drop ".repeat(12_000)),
+        format!("{} {} {zero}", "local.get 0 i64x2.splat ".repeat(5_000), "drop ".repeat(5_000)),
     ];
     for body in fine {
         let started = std::time::Instant::now();

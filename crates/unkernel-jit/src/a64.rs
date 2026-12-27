@@ -4,6 +4,9 @@
 //! them. All others can have the same register as source and destination. `x18` is
 //! never used, as some systems have it for themselves.
 
+#[path = "a64/vector.rs"]
+mod vector;
+
 use crate::ops::Operand::{Imm, Slot};
 use crate::ops::{
     Address, Alu, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
@@ -127,7 +130,8 @@ enum Jump {
     Always,
     /// `b.cond`
     If,
-    /// `adr`. It counts bytes, the lowest two bits of which are elsewhere, and 0.
+    /// `adr`. It counts bytes, the lowest two bits of which are elsewhere, and 0. Also
+    /// `ldr`, which counts words.
     Address,
 }
 
@@ -140,6 +144,8 @@ pub struct Asm {
     jumps: Vec<(u32, Jump, Label)>,
     /// Each starts at a label, and has distances from there.
     tables: Vec<(Label, Vec<Label>)>,
+    /// Those of vectors.
+    constants: Vec<(Label, [u8; 16])>,
     bytes: Vec<u8>,
 }
 
@@ -193,6 +199,7 @@ impl Asm {
             labels: Vec::new(),
             jumps: Vec::new(),
             tables: Vec::new(),
+            constants: Vec::new(),
             bytes: Vec::new(),
         }
     }
@@ -203,6 +210,7 @@ impl Asm {
         self.labels.clear();
         self.jumps.clear();
         self.tables.clear();
+        self.constants.clear();
         self.bytes.clear();
     }
 
@@ -228,6 +236,7 @@ impl Asm {
                 self.code.push(self.labels[target.0 as usize].wrapping_sub(start).wrapping_mul(4));
             }
         }
+        self.place_constants();
         for (at, jump, label) in &self.jumps {
             let target = self.labels[label.0 as usize];
             debug_assert_ne!(target, UNBOUND);

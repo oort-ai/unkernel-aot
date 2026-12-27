@@ -42,8 +42,9 @@ pub const MAX_MODULE: usize = 64 << 10;
 
 /// The signature of compiled code: a context, and the arguments of `f`.
 ///
-/// The context starts with a `u32` that the caller sets to 0. If it is not 0 afterwards, the code trapped, and the result means
-/// nothing. It is then a [`Trap`], or what [`Env::call`] put there.
+/// The context starts with a `u32` that the caller sets to 0. If it is not 0 afterwards,
+/// the code trapped, and the result means nothing. It is then a [`Trap`], or what
+/// [`Env::call`] put there.
 ///
 /// Code that needs the memory at a bounded distance from its first two arguments
 /// checks this once. If they are too close to the end, it does nothing, and
@@ -155,6 +156,16 @@ impl Code {
     }
 }
 
+/// What modules can use beyond the instructions that every processor can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features {
+    /// Vectors of 128 bits. On x86-64 that takes AVX2.
+    pub vectors: bool,
+    /// Vectors that are multiplied and added, and rounded once: `relaxed_madd` and
+    /// `relaxed_nmadd`.
+    pub multiply_add: bool,
+}
+
 /// Compiles modules, one after the other.
 pub struct Compiler {
     env: Env,
@@ -170,6 +181,11 @@ impl Compiler {
         let arena = Arena::new(MAX_CODE).map_err(Error::Host)?;
         let compiler = compile::Compiler::new(arch::Features::detect());
         Ok(Self { env, arena, reader: module::Reader::default(), compiler })
+    }
+
+    /// What this processor has. Modules that need more are [`Error::Unsupported`].
+    pub fn features(&self) -> Features {
+        self.compiler.features()
     }
 
     pub fn compile(&mut self, module: &[u8]) -> Result<Code, Error> {

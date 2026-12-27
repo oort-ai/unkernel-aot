@@ -35,13 +35,15 @@ pub struct Address<R> {
     pub offset: u64,
 }
 
-/// Of an access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Of an access, or of the lanes of a vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Size {
     B1,
     B2,
     B4,
     B8,
+    /// Only of vectors.
+    B16,
 }
 
 impl Size {
@@ -161,15 +163,20 @@ pub enum Type {
     I64,
     F32,
     F64,
+    /// 16 bytes, in little endian order.
+    V128,
 }
 
 impl Type {
+    /// Not of vectors.
     pub fn width(self) -> Width {
+        debug_assert_ne!(self, Type::V128);
         if matches!(self, Type::I32 | Type::F32) { Width::W32 } else { Width::W64 }
     }
 
+    /// Whether it goes to the registers for floats.
     pub fn is_float(self) -> bool {
-        matches!(self, Type::F32 | Type::F64)
+        matches!(self, Type::F32 | Type::F64 | Type::V128)
     }
 }
 
@@ -178,6 +185,103 @@ pub enum Count {
     Leading,
     Trailing,
     Ones,
+}
+
+/// What changes a vector. A [`Size`] is that of the lanes, which are integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorUnary {
+    Abs(Size),
+    Neg(Size),
+    Not,
+    /// In each byte.
+    CountOnes,
+    /// Of neighbours, to lanes of twice the size.
+    PairwiseAdd {
+        from: Size,
+        signed: bool,
+    },
+    /// Half of the lanes, to twice their size.
+    Extend {
+        from: Size,
+        signed: bool,
+        high: bool,
+    },
+    Float(FloatUnary, Width),
+    /// From `i32` to `f32`, and back to the nearest one towards zero.
+    FromInt {
+        signed: bool,
+    },
+    ToInt {
+        signed: bool,
+    },
+    /// From two `f64` to `f32`, and 0. The other way, from the lower half.
+    Demote,
+    Promote,
+}
+
+/// What makes one vector of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorBinary {
+    Add(Size),
+    Sub(Size),
+    /// Not of 1 or 8 bytes.
+    Mul(Size),
+    /// These two stop at the least and the largest integer, and are not of 4 or 8 bytes.
+    AddSaturated {
+        size: Size,
+        signed: bool,
+    },
+    SubSaturated {
+        size: Size,
+        signed: bool,
+    },
+    /// Not of 8 bytes.
+    Min {
+        size: Size,
+        signed: bool,
+    },
+    Max {
+        size: Size,
+        signed: bool,
+    },
+    /// Rounded up, of 1 or 2 bytes without a sign.
+    Average(Size),
+    /// All ones if it holds. Of 8 bytes, only with a sign.
+    Compare(Cond, Size),
+    /// The rounded upper half of twice the product, of 2 bytes.
+    MulHigh,
+    /// Products of 2 bytes, and the sum of neighbours.
+    Dot,
+    /// Both, to the nearest integers of half the size.
+    Narrow {
+        from: Size,
+        signed: bool,
+    },
+    /// Products of twice the size.
+    MulWide {
+        from: Size,
+        signed: bool,
+        high: bool,
+    },
+    /// The bytes of the first one that the second one names, or 0.
+    Swizzle,
+    And,
+    Or,
+    Xor,
+    AndNot,
+    /// Not `CopySign`.
+    Float(FloatBinary, Width),
+    FloatCompare(FloatCond, Width),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorTernary {
+    /// The bits of the first one where the third one has a 1, and of the second one
+    /// elsewhere.
+    Select,
+    /// The third one, plus the product of the others, or minus that. It is rounded once.
+    MulAdd(Width),
+    MulSub(Width),
 }
 
 /// An instruction of WebAssembly that is supported. `wasmparser` has a type for this,
@@ -257,4 +361,47 @@ pub enum Op {
         traps: bool,
     },
     Reinterpret(Type),
+    /// Its index in a list.
+    VectorConst(u32),
+    /// The bytes at these places of both operands: an index in the same list.
+    Shuffle(u32),
+    VectorUnary(VectorUnary),
+    VectorBinary(VectorBinary),
+    VectorTernary(VectorTernary),
+    VectorShift(Shift, Size),
+    /// Whether any bit is 1, or no lane is 0.
+    AnyTrue,
+    AllTrue(Size),
+    /// Lanes of this type, or integers of less.
+    Splat(Type, Size),
+    Extract {
+        ty: Type,
+        size: Size,
+        signed: bool,
+        lane: u8,
+    },
+    Replace {
+        ty: Type,
+        size: Size,
+        lane: u8,
+    },
+    /// The same for all lanes, or for one, or for the first one, with 0 in the others.
+    LoadSplat {
+        size: Size,
+        offset: u32,
+    },
+    LoadLane {
+        size: Size,
+        lane: u8,
+        offset: u32,
+    },
+    LoadZero {
+        size: Size,
+        offset: u32,
+    },
+    StoreLane {
+        size: Size,
+        lane: u8,
+        offset: u32,
+    },
 }
