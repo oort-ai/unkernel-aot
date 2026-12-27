@@ -18,7 +18,7 @@ jit = ["dep:unkernel-jit", "unkernel-kernel/jit"]
 # slower with one.
 smp = ["unkernel-kernel/smp"]
 # An experiment: `jit`, but it compiles most of the guest's code itself, instead of what
-# kwemu makes of it. On Windows, it is `jit`.
+# kwemu makes of it.
 jit-direct = ["jit", "unkernel-jit/direct"]
 
 [dependencies]
@@ -41,6 +41,13 @@ flate2 = "1.1"
 serde_json = "1"
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
+
+# For the terminal, in the examples.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["termios"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [[example]]
 name = "oci"

@@ -230,6 +230,11 @@ impl Shared {
         self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
+    /// Whether the machine is to end as soon as it can.
+    pub fn is_over(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.is_late()
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         self.console_size.store(u32::from(rows) << 16 | u32::from(cols), Ordering::Relaxed);
         self.raise(IRQ_CONSOLE);

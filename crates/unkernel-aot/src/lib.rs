@@ -68,6 +68,7 @@ mod machine;
 mod net;
 mod share;
 mod snapshot;
+mod terminal;
 mod vsock;
 
 pub use child::{Child, ChildOutput, ChildStdin};

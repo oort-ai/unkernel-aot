@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::host::Shared;
+use crate::terminal::Screen;
 use crate::vsock::Stream;
 use crate::{Error, Exit, Machine, Output, Snapshot};
 
@@ -15,12 +17,15 @@ use crate::{Error, Exit, Machine, Output, Snapshot};
 pub struct Child {
     /// If the command asked for it, with [`Command::stdin_piped`](crate::Command::stdin_piped).
     pub stdin: Option<ChildStdin>,
+    /// With a [terminal](crate::Command::terminal), all that the program writes.
     pub stdout: Option<ChildOutput>,
+    /// Not with a terminal.
     pub stderr: Option<ChildOutput>,
     pub(crate) status: Stream,
     pub(crate) machine: Machine,
     /// The end of the console's output.
     pub(crate) console: Arc<Mutex<Vec<u8>>>,
+    pub(crate) has_terminal: bool,
     pub(crate) max_output: usize,
     pub(crate) code: Option<i32>,
 }
@@ -50,6 +55,13 @@ impl Child {
         self.machine.published(guest_port)
     }
 
+    /// Tells the program the new size of its [terminal](crate::Command::terminal).
+    pub fn resize(&self, cols: u16, rows: u16) {
+        if self.has_terminal {
+            self.machine.resize(cols, rows);
+        }
+    }
+
     /// Saves the machine as it is now, with the program, and lets it go on.
     /// [`Command::restore`](crate::Command::restore) continues from there.
     ///
@@ -63,8 +75,12 @@ impl Child {
     /// It takes some milliseconds, but 2 s more if the guest has to try again, for example
     /// because a program was just starting another one.
     ///
-    /// This fails with [`Error::Snapshot`] if the program has ended.
+    /// This fails with [`Error::Snapshot`] if the program has ended, or has a
+    /// [terminal](crate::Command::terminal).
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        if self.has_terminal {
+            return Err(Error::Snapshot("the program has a terminal".into()));
+        }
         self.machine.snapshot()
     }
 
@@ -119,14 +135,29 @@ impl Child {
 
 /// Writes to a program's standard input. Dropping it closes that.
 ///
+/// If the program has a [terminal](crate::Command::terminal), this types on it. Dropping it
+/// then does nothing: what ends the input there is Ctrl-D, `\x04`.
+///
 /// Fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) if the program does not
 /// read any more. Data is on its way at once, so there is no need to flush, but
 /// a successful write does not mean that the program has read it.
-pub struct ChildStdin(pub(crate) Stream);
+pub struct ChildStdin(pub(crate) Input);
+
+pub(crate) enum Input {
+    Stream(Stream),
+    Terminal(Arc<Shared>),
+}
 
 impl Write for ChildStdin {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        match &mut self.0 {
+            Input::Stream(stream) => stream.write(buf),
+            Input::Terminal(machine) if machine.is_over() => Err(io::ErrorKind::BrokenPipe.into()),
+            Input::Terminal(machine) => {
+                machine.send(buf);
+                Ok(buf.len())
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -135,7 +166,9 @@ impl Write for ChildStdin {
 
 impl Drop for ChildStdin {
     fn drop(&mut self) {
-        self.0.finish();
+        if let Input::Stream(stream) = &self.0 {
+            stream.finish();
+        }
     }
 }
 
@@ -143,16 +176,27 @@ impl Drop for ChildStdin {
 /// Dropping it breaks the pipe: writing then ends the program, by default.
 ///
 /// It also ends when the machine is stopped. [`Child::wait`] tells.
-pub struct ChildOutput(pub(crate) Stream);
+pub struct ChildOutput(pub(crate) Source);
+
+pub(crate) enum Source {
+    Stream(Stream),
+    Terminal(Arc<Screen>),
+}
 
 impl Read for ChildOutput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        Ok(self.0.read(buf))
+        Ok(match &mut self.0 {
+            Source::Stream(stream) => stream.read(buf),
+            Source::Terminal(screen) => screen.read(buf),
+        })
     }
 }
 
 impl Drop for ChildOutput {
     fn drop(&mut self) {
-        self.0.reset();
+        match &self.0 {
+            Source::Stream(stream) => stream.reset(),
+            Source::Terminal(screen) => screen.close(),
+        }
     }
 }

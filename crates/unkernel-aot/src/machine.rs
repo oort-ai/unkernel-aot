@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -220,7 +220,7 @@ impl MachineBuilder {
         })?;
         let machine = Machine {
             shared,
-            exit,
+            exit: Mutex::new(exit),
             ended: None,
             thread: Some(thread),
             network,
@@ -275,7 +275,8 @@ impl Drop for ShutDown {
 /// A running Linux machine. Dropping it stops it.
 pub struct Machine {
     pub(crate) shared: Arc<Shared>,
-    exit: mpsc::Receiver<Exit>,
+    /// In a mutex only so that threads can share the machine.
+    exit: Mutex<mpsc::Receiver<Exit>>,
     ended: Option<Exit>,
     thread: Option<JoinHandle<()>>,
     network: Option<JoinHandle<()>>,
@@ -374,10 +375,14 @@ impl Machine {
         self.shared.stop();
     }
 
+    fn exit(&mut self) -> &mut mpsc::Receiver<Exit> {
+        self.exit.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits until the machine ends.
     pub fn wait(&mut self) -> Exit {
         if self.ended.is_none() {
-            let exit = self.exit.recv();
+            let exit = self.exit().recv();
             self.finish(exit.ok());
         }
         self.ended.clone().unwrap()
@@ -386,7 +391,7 @@ impl Machine {
     /// Waits until the machine ends, but no longer than `timeout`.
     pub fn wait_timeout(&mut self, timeout: Duration) -> Option<Exit> {
         if self.ended.is_none() {
-            match self.exit.recv_timeout(timeout) {
+            match self.exit().recv_timeout(timeout) {
                 Ok(exit) => self.finish(Some(exit)),
                 Err(RecvTimeoutError::Timeout) => return None,
                 Err(RecvTimeoutError::Disconnected) => self.finish(None),

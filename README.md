@@ -61,7 +61,7 @@ cargo run --release --example oci -- --net all alpine:3.22 wget -qO- https://exa
 ```
 
 ```bash
-cargo run --release --example oci -- --net all alpine:3.22 sh -i
+cargo run --release --example oci -- --net all alpine:3.22 sh
 ```
 
 ```bash
@@ -131,6 +131,16 @@ guest to connect to anything.
 
 The network needs no privileges. It carries TCP and UDP over IPv4.
 
+`Command::terminal` runs the program on a terminal, like `docker run -t`, instead of with
+pipes. Shells then have a prompt and job control:
+
+```rust
+let mut child = Command::new("sh").terminal(80, 24).stdin_piped().spawn()?;
+```
+
+What you write to `child.stdin` is typed there, and `child.stdout` has all that the terminal
+is to show. `child.resize(132, 50)` changes its size.
+
 `Command::share` gives the guest a directory of the host, at a path of its own:
 
 ```rust
@@ -188,6 +198,9 @@ still no WebAssembly engine, but it is a compiler that takes input from the gues
 it out if you do not trust your guests.
 [How it works](docs/design.md#compiling-guest-code).
 
+`jit-direct` instead of `jit` takes another half off most programs, but is younger, and
+[an experiment](docs/design.md#without-the-modules).
+
 ```bash
 cargo run --release --features jit --example oci -- python:3.13-alpine python -c 'print(sum(range(10**7)))'
 ```
@@ -237,7 +250,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 |---|---|
 | `unkernel-kernel` | `build.rs` turns `unkernel.wasm` into Rust with a [patched wasm2rs](third_party/wasm2rs). Holds the generated code only, so that it is compiled once. |
 | `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories, the network, `Machine`, `Command`, `Image`. |
-| `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. With `jit-direct`, an experiment, it compiles the guest's code itself, but not on Windows. |
+| `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. With `jit-direct`, an experiment, it compiles the guest's code itself. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
 | `xtask` | `cargo xtask fetch`. |
 
@@ -248,12 +261,11 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
-- **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
-  terminal.
+- **Snapshots** of programs on a terminal.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.
 - **A native stack overflow in the kernel ends the host process.** Each kernel
-  task has 1 MiB of native stack with a guard page. Linux bounds its own stack
+  task has 1 MiB of native stack (16 on macOS) with a guard page. Linux bounds its own stack
   use, but nothing here proves that a hostile guest cannot reach the guard, so
   do not treat this as a hardened sandbox yet.
 

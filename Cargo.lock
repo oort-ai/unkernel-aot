@@ -1043,6 +1043,7 @@ dependencies = [
  "unkernel-jit",
  "unkernel-kernel",
  "unkernel-oci",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

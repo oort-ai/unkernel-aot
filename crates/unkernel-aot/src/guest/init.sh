@@ -82,17 +82,22 @@ port() {
 		}
 	done
 }
-mkfifo $own/in $own/out $own/err
-chown "$uid" $own/in $own/out $own/err
-in=/dev/null
-[ "$stdin" ] && {
-	in=$own/in
-	port 1 < /dev/null > $in &
-}
-port 2 < $own/out > /dev/null &
-out=$!
-port 3 < $own/err > /dev/null &
-err=$!
+in=/dev/null out= err=
+if [ "$terminal" ]; then
+	# Then the console is all three, for a session of its own.
+	chown "$uid" /dev/hvc0
+else
+	mkfifo $own/in $own/out $own/err
+	chown "$uid" $own/in $own/out $own/err
+	[ "$stdin" ] && {
+		in=$own/in
+		port 1 < /dev/null > $in &
+	}
+	port 2 < $own/out > /dev/null &
+	out=$!
+	port 3 < $own/err > /dev/null &
+	err=$!
+fi
 
 # The program gets
 # - a process namespace, so that whatever it leaves running ends with it, and
@@ -114,6 +119,6 @@ as=
 export image own box root groups ids home dir in
 $as unshare -m -p -f sh $own/start < /dev/null > /dev/null 2>&1
 c=$?
-wait $out $err
+[ "$terminal" ] || wait $out $err
 echo $c | port 4 > /dev/null
 poweroff -f

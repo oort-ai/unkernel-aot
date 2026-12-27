@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::child::{Child, ChildOutput, ChildStdin};
+use crate::child::{Child, ChildOutput, ChildStdin, Input, Source};
 use crate::share::{self, Share};
 use crate::snapshot::Data;
+use crate::terminal::{Screen, Writer};
 use crate::vsock::Stream;
 use crate::{Error, Image, Machine, MachineBuilder, Network, Snapshot, cpio, host};
 
@@ -25,6 +26,8 @@ pub struct Command {
     user: String,
     image: Option<Image>,
     stdin: Stdin,
+    /// Its columns and rows.
+    terminal: Option<(u16, u16)>,
     files: Vec<(String, u32, Vec<u8>)>,
     shares: Vec<Shared>,
     network: Network,
@@ -107,6 +110,7 @@ impl Command {
             user: "0".into(),
             image: None,
             stdin: Stdin::Null,
+            terminal: None,
             files: Vec::new(),
             shares: Vec::new(),
             network: Network::new(),
@@ -195,6 +199,21 @@ impl Command {
     /// Gives the [`Child`] of [`spawn`](Self::spawn) a `stdin` to write to.
     pub fn stdin_piped(mut self) -> Self {
         self.stdin = Stdin::Piped;
+        self
+    }
+
+    /// Runs the program on a terminal of this size, like `docker run -t`, instead of with
+    /// pipes. Shells then have prompts, line editing and job control, and Ctrl-C (`\x03`)
+    /// interrupts programs. [`Child::resize`] changes the size.
+    ///
+    /// Everything that the program writes comes from [`Child::stdout`], for a terminal to
+    /// show: lines end with `\r\n`. What it reads is what you type, with
+    /// [`stdin_piped`](Self::stdin_piped) or [`stdin`](Self::stdin), and it does not end
+    /// unless you type Ctrl-D (`\x04`). `TERM` is `xterm` if you do not [set](Self::env) it.
+    ///
+    /// Such a program cannot be [saved](Child::snapshot).
+    pub fn terminal(mut self, cols: u16, rows: u16) -> Self {
+        self.terminal = Some((cols, rows));
         self
     }
 
@@ -305,11 +324,17 @@ impl Command {
         };
         let console = Arc::new(Mutex::new(Vec::new()));
         let sink = console.clone();
+        let screen = self.terminal.map(|_| Arc::<Screen>::default());
+        let writer = screen.clone().map(Writer);
         let mut machine = machine.network(self.network.clone()).console(move |bytes| {
             let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
             kept.extend_from_slice(bytes);
             let excess = kept.len().saturating_sub(CONSOLE_KEPT);
             kept.drain(..excess);
+            drop(kept);
+            if let Some(writer) = &writer {
+                writer.write(bytes);
+            }
         });
         if let Some(image) = &self.image {
             machine = machine.disk(image.disk());
@@ -326,6 +351,10 @@ impl Command {
             machine = machine.jit(self.jit);
         }
         let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
+            if let (Some(screen), Some((cols, rows))) = (&screen, self.terminal) {
+                screen.of(shared);
+                shared.resize(cols, rows);
+            }
             let stdin = match &self.restored {
                 Some(snapshot) => self.restored_stdin(shared, snapshot),
                 None => self.new_stdin(shared),
@@ -336,16 +365,21 @@ impl Command {
             };
             let saved = self.restored.as_ref().map(|snapshot| &snapshot.data().shares[..]);
             let servers = share::serve(shared, shares, saved);
-            (stdin, ChildOutput(reader(STDOUT)), ChildOutput(reader(STDERR)), reader(STATUS), servers)
+            let (stdout, stderr) = match &screen {
+                Some(screen) => (Source::Terminal(screen.clone()), None),
+                None => (Source::Stream(reader(STDOUT)), Some(ChildOutput(Source::Stream(reader(STDERR))))),
+            };
+            (stdin, ChildOutput(stdout), stderr, reader(STATUS), servers)
         })?;
         machine.servers = servers?;
         Ok(Child {
             stdin,
             stdout: Some(stdout),
-            stderr: Some(stderr),
+            stderr,
             status,
             machine,
             console,
+            has_terminal: self.terminal.is_some(),
             max_output: self.max_output,
             code: None,
         })
@@ -374,11 +408,16 @@ impl Command {
     fn new_stdin(&self, shared: &Arc<host::Shared>) -> Option<ChildStdin> {
         match &self.stdin {
             Stdin::Null => None,
+            Stdin::Data(data) if self.terminal.is_some() => {
+                shared.send(data);
+                None
+            }
+            Stdin::Piped if self.terminal.is_some() => Some(ChildStdin(Input::Terminal(shared.clone()))),
             Stdin::Data(data) => {
                 Stream::writer(shared, STDIN, Some(data.clone()));
                 None
             }
-            Stdin::Piped => Some(ChildStdin(Stream::writer(shared, STDIN, None))),
+            Stdin::Piped => Some(ChildStdin(Input::Stream(Stream::writer(shared, STDIN, None)))),
         }
     }
 
@@ -387,6 +426,7 @@ impl Command {
         if (&self.program, &self.args, &self.env, &self.cwd, &self.user)
             != (&new.program, &new.args, &new.env, &new.cwd, &new.user)
             || !self.files.is_empty()
+            || self.terminal.is_some()
         {
             return Err(Error::Config(
                 "a restored program can only get another input, network and shared directories".into(),
@@ -427,7 +467,7 @@ impl Command {
         match &self.stdin {
             Stdin::Null => stream.finish(),
             Stdin::Data(data) => stream.write_last(data),
-            Stdin::Piped => return Some(ChildStdin(stream)),
+            Stdin::Piped => return Some(ChildStdin(Input::Stream(stream))),
         }
         None
     }
@@ -446,6 +486,7 @@ impl Command {
         for (name, value) in [
             ("image", image),
             ("stdin", stdin),
+            ("terminal", if self.terminal.is_some() { "1" } else { "" }),
             ("network", network),
             ("shares", shares),
             ("cwd", &self.cwd),
@@ -462,7 +503,10 @@ impl Command {
             let guest = quote(&share.path())?;
             out += &format!("share {i} {guest}{}\n", if share.writable { "" } else { " ro" });
         }
-        out += "}\nrun() {\nexec $box env -i";
+        out += "}\nrun() {\nexec $box $session env -i";
+        if self.terminal.is_some() && !self.env.iter().any(|(k, _)| k == "TERM") {
+            out += " TERM=xterm";
+        }
         if !self.env.iter().any(|(k, _)| k == "HOME") {
             out += " HOME=\"$home\"";
         }
