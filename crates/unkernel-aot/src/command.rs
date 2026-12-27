@@ -40,6 +40,8 @@ pub struct Command {
     timeout: Option<Duration>,
     #[cfg(feature = "jit")]
     jit: bool,
+    #[cfg(feature = "jit")]
+    jit_profile: Option<crate::JitProfile>,
     max_output: usize,
     restored: Option<Snapshot>,
 }
@@ -126,6 +128,8 @@ impl Command {
             timeout: None,
             #[cfg(feature = "jit")]
             jit: false,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
             max_output: 256 << 20,
             restored: None,
         }
@@ -346,6 +350,16 @@ impl Command {
         self
     }
 
+    /// Compiles sooner what ran often in other machines with this [profile](crate::JitProfile),
+    /// and adds to it what does here (default: none). It makes no difference without
+    /// [`jit`](Self::jit), and little without [`fixed_addresses`](Self::fixed_addresses), unless
+    /// the machines are [restored](Self::restore).
+    #[cfg(feature = "jit")]
+    pub fn jit_profile(mut self, profile: &crate::JitProfile) -> Self {
+        self.jit_profile = Some(profile.clone());
+        self
+    }
+
     /// Has programs in the guest always use the same addresses (default: no). Compiled code
     /// is for some address, so many processes of one program, as shell scripts start them,
     /// can then share it: such scripts take up to half the time, with `jit`.
@@ -409,6 +423,9 @@ impl Command {
         #[cfg(feature = "jit")]
         {
             machine = machine.jit(self.jit);
+            if let Some(profile) = &self.jit_profile {
+                machine = machine.jit_profile(profile);
+            }
         }
         let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
             if let (Some(screen), Some((cols, rows))) = (&screen, self.terminal) {

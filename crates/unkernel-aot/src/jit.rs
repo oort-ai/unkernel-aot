@@ -11,12 +11,16 @@ use unkernel_jit::Code;
 use unkernel_kernel::MAX_CPUS;
 #[cfg(feature = "jit-direct")]
 use unkernel_kernel::Memory;
-use unkernel_kernel::jit::{self, Compiler, Env};
+use unkernel_kernel::jit::{self, Compiler, Env, Fingerprint};
+
+use crate::JitProfile;
+use crate::profile::Profiler;
 
 /// Makes a machine's code.
 pub struct Jit {
     compiler: unkernel_jit::Compiler,
     counts: Arc<Counts>,
+    profiler: Option<Profiler>,
 }
 
 /// What a machine's JIT did.
@@ -24,6 +28,8 @@ pub struct Jit {
 pub struct Counts {
     pub compiled: AtomicUsize,
     pub failed: AtomicUsize,
+    /// Blocks that the profile knew.
+    pub expected: AtomicUsize,
     /// Of those compiled, the ones without a module.
     #[cfg(feature = "jit-direct")]
     pub direct: AtomicUsize,
@@ -44,17 +50,22 @@ impl Drop for InUse {
 }
 
 /// Gives a machine a compiler.
-pub type Start = fn(Env, Arc<Counts>) -> Option<Box<dyn Compiler>>;
+pub type Start = fn(Env, Arc<Counts>, Option<JitProfile>) -> Option<Box<dyn Compiler>>;
 
 /// The [`Start`] of [`Jit`]. `None` if this host cannot have one: it forbids making
 /// code.
-pub fn start(env: Env, counts: Arc<Counts>) -> Option<Box<dyn Compiler>> {
+pub fn start(env: Env, counts: Arc<Counts>, profile: Option<JitProfile>) -> Option<Box<dyn Compiler>> {
     let jit::Links { code, first, count } = env.links;
     let links = unkernel_jit::Links { code, first, count };
     let jit::Env { memory, size, call, .. } = env;
     let env = unkernel_jit::Env { memory, size: size as u64, threads: MAX_CPUS > 1, call, links };
     let compiler = unkernel_jit::Compiler::new(env).ok()?;
-    Some(Box::new(Jit { compiler, counts }))
+    let mut jit = Jit { compiler, counts, profiler: None };
+    // The sooner, the less kwemu knows about what comes after a block, and belongs to the same
+    // code. That matters more for modules.
+    let countdown = if jit.features().direct { 1 << 11 } else { 1 << 13 };
+    jit.profiler = profile.map(|profile| Profiler::new(profile, countdown));
+    Some(Box::new(jit))
 }
 
 impl Compiler for Jit {
@@ -99,17 +110,33 @@ impl Compiler for Jit {
         let direct = multiply_add && cfg!(feature = "jit-direct");
         jit::Features { vectors, multiply_add, direct }
     }
+
+    fn is_hot(&mut self, block: Fingerprint) {
+        if let Some(profiler) = &mut self.profiler {
+            profiler.is_hot(block);
+        }
+    }
+
+    fn countdown(&mut self, block: &dyn Fn() -> Option<Fingerprint>, usual: u32) -> u32 {
+        let Some(profiler) = &mut self.profiler else { return usual };
+        let countdown = block().map_or(usual, |block| profiler.countdown(block, usual));
+        if countdown < usual {
+            self.counts.expected.fetch_add(1, Ordering::Relaxed);
+        }
+        countdown
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     use unkernel_kernel::jit::{Call, Entry};
 
     use super::*;
-    use crate::{Exit, Machine};
+    use crate::{Command, Exit, Machine};
 
     const LOOP: &str = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo turns: $i";
 
@@ -156,6 +183,50 @@ mod tests {
         assert_eq!(counts.compiled.load(Ordering::Relaxed), 0, "{counts:?}");
     }
 
+    /// Runs it to its end, and returns its output, and how many blocks the profile knew.
+    fn expected(command: &Command) -> (Vec<u8>, usize) {
+        let child = command.spawn().unwrap();
+        let counts = child.machine.shared.jit.clone();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.success(), "{output:?}");
+        assert_eq!(counts.failed.load(Ordering::Relaxed), 0, "{counts:?}");
+        (output.stdout, counts.expected.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn machines_learn_from_others() {
+        let profile = JitProfile::new();
+        let command = Command::new("sh").args(["-c", LOOP]).timeout(Duration::from_secs(120));
+        let command = command.jit(true).fixed_addresses(true);
+        let first = expected(&command.clone().jit_profile(&profile));
+        assert_eq!(first, (b"turns: 20000\n".to_vec(), 0));
+        let (output, known) = expected(&command.clone().jit_profile(&profile));
+        assert_eq!(output, first.0);
+        assert!(known > 20, "only {known} blocks");
+        // Not without it, or with another one.
+        assert_eq!(expected(&command), first);
+        assert_eq!(expected(&command.jit_profile(&JitProfile::new())), first);
+    }
+
+    /// Their programs have the same addresses, which are random.
+    #[test]
+    fn restored_machines_learn_from_others() {
+        let script = format!("echo ready; read x; {LOOP}");
+        let command = Command::new("sh").args(["-c", &script]).timeout(Duration::from_secs(120));
+        let mut child = command.jit(true).stdin_piped().spawn().unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+        let ready = child.snapshot().unwrap();
+        drop(child);
+
+        let command = Command::restore(&ready).stdin("\n").timeout(Duration::from_secs(120));
+        let command = command.jit(true).jit_profile(&JitProfile::new());
+        let first = expected(&command);
+        assert_eq!(first, (b"turns: 20000\n".to_vec(), 0));
+        let (output, known) = expected(&command);
+        assert_eq!(output, first.0);
+        assert!(known > 20, "only {known} blocks");
+    }
+
     /// Makes every module this function.
     struct Fake(Entry);
 
@@ -184,13 +255,13 @@ mod tests {
         }
         use unkernel_jit::Trap;
         let cases: [(Start, &str); 4] = [
-            (|_, _| Some(Box::new(Fake(trap::<{ Trap::Unreachable as u32 }>))), "unreachable"),
+            (|_, _, _| Some(Box::new(Fake(trap::<{ Trap::Unreachable as u32 }>))), "unreachable"),
             (
-                |_, _| Some(Box::new(Fake(trap::<{ Trap::OutOfBounds as u32 }>))),
+                |_, _, _| Some(Box::new(Fake(trap::<{ Trap::OutOfBounds as u32 }>))),
                 "out of bounds memory access",
             ),
-            (|_, _| Some(Box::new(Fake(trap::<{ Trap::DivideByZero as u32 }>))), "integer divide by zero"),
-            (|_, _| Some(Box::new(Fake(trap::<{ Trap::Overflow as u32 }>))), "integer overflow"),
+            (|_, _, _| Some(Box::new(Fake(trap::<{ Trap::DivideByZero as u32 }>))), "integer divide by zero"),
+            (|_, _, _| Some(Box::new(Fake(trap::<{ Trap::Overflow as u32 }>))), "integer overflow"),
         ];
         for (jit, why) in cases {
             assert_eq!(exit_with(jit), Exit::Trap(why.into()));
@@ -205,7 +276,7 @@ mod tests {
             // SAFETY: the kernel gave us both.
             unsafe { CALL.get().unwrap()(context, u32::MAX, a, b, c, d) }
         }
-        let exit = exit_with(|env, _| {
+        let exit = exit_with(|env, _, _| {
             let _ = CALL.set(env.call);
             Some(Box::new(Fake(entry)))
         });
@@ -219,7 +290,7 @@ mod tests {
         unsafe extern "C" fn entry(_: *mut u32, _: i64, _: i64, _: i64, budget: i64) -> i64 {
             budget << 8
         }
-        assert_eq!(exit_with(|_, _| Some(Box::new(Fake(entry)))), Exit::Halt(0));
+        assert_eq!(exit_with(|_, _, _| Some(Box::new(Fake(entry)))), Exit::Halt(0));
     }
 }
 

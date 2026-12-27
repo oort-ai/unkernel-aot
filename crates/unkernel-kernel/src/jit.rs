@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::hash::{DefaultHasher, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 
@@ -65,7 +66,22 @@ pub trait Compiler {
     fn compile_directly(&mut self, _memory: Memory<'_>, _blocks: Blocks) -> Option<(Code, usize)> {
         None
     }
+
+    /// This block has run often enough to be compiled.
+    fn is_hot(&mut self, _block: Fingerprint) {}
+
+    /// How many instructions have to run in a block that is new to kwemu before it is
+    /// compiled: at least 1. Usually that is `usual`. `block` takes a moment to find out.
+    fn countdown(&mut self, _block: &dyn Fn() -> Option<Fingerprint>, usual: u32) -> u32 {
+        usual
+    }
 }
+
+/// Says which block of a guest's code it is, by its instructions and their address. In another
+/// machine, the same code at the same address has the same. So may other code, but only by
+/// accident, or if a guest wants that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fingerprint(pub u64);
 
 /// What kwemu is about to make a module of: addresses of its own state. As they come
 /// from the guest's memory, so does all that is there: do not trust it.
@@ -208,6 +224,35 @@ fn slot_index(slot: i32) -> Option<usize> {
     (slot as u32).checked_sub(FIRST_SLOT).map(|i| i as usize).filter(|i| *i < COUNT)
 }
 
+/// Where kwemu has [`Hot::instructions`], in its state of a processor.
+const INSTRUCTIONS: usize = 9_292_116;
+
+/// Reads a block that kwemu has decoded: its copy of the instructions, and where they are in the
+/// program. `unkernel-jit` has more about these places.
+fn fingerprint(memory: Memory<'_>, cpu: i64, block: i64) -> Option<Fingerprint> {
+    const FIRST_KEPT: usize = 144;
+    const KEPT_MASK: usize = 168;
+    const OPS: usize = 2_525_456;
+    const MAX_LENGTH: usize = 64;
+    let (cpu, block) = (cpu as u32 as usize, block as u32 as usize);
+    let op = u64::from(memory.read_u32(block + 32).ok()?);
+    let ops = u64::from(memory.read_u16(block + 36).ok()?);
+    let length = usize::from(memory.read_u16(block + 38).ok()?);
+    let first_kept = memory.read_u64(cpu + FIRST_KEPT).ok()?;
+    let index = match op.checked_sub(first_kept) {
+        Some(kept) => first_kept.wrapping_add(kept & memory.read_u64(cpu + KEPT_MASK).ok()?),
+        None => op,
+    };
+    let index = index.checked_add(ops).filter(|i| *i < 1 << 28)? as usize;
+    let mut code = [0; 4 * MAX_LENGTH];
+    let code = code.get_mut(..4 * length)?;
+    memory.read(cpu + OPS + index * 16, code).ok()?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(memory.read_u64(block).ok()?);
+    hasher.write(code);
+    Some(Fingerprint(hasher.finish()))
+}
+
 /// The imports of kwemu.
 impl Host {
     pub(crate) fn jit_caps(&mut self) -> i32 {
@@ -274,6 +319,11 @@ impl Host {
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
         self.set_hot(cpu);
         self.jit.pending = None;
+        if let Some(Some(compiler)) = &mut self.jit.compiler
+            && let Some(block) = fingerprint(self.memory, cpu, block)
+        {
+            compiler.is_hot(block);
+        }
         self.jit.pending = self.jit_directly(result, [cpu, block, region], limit);
         self.jit.pending.is_some()
     }
@@ -298,6 +348,19 @@ impl Host {
         Some(code)
     }
 
+    /// What a block that kwemu has just decoded counts down from, before it is compiled.
+    pub(crate) fn jit_countdown(&mut self, cpu: i64, block: i64) -> i32 {
+        let memory = self.memory;
+        let usual = memory.read_u32(cpu as u32 as usize + INSTRUCTIONS).unwrap_or(Hot::KWEMU);
+        match &mut self.jit.compiler {
+            // 0 is for blocks that are never compiled, and less for those that are.
+            Some(Some(compiler)) if usual > 1 => {
+                compiler.countdown(&|| fingerprint(memory, cpu, block), usual).clamp(1, usual) as i32
+            }
+            _ => usual as i32,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn jit_entered(&mut self, regs: i64) {
         self.jit.regs = regs as u32;
@@ -306,8 +369,7 @@ impl Host {
     /// Says how hot blocks have to be from now on, if kwemu has just started, or a
     /// snapshot did.
     fn set_hot(&mut self, cpu: i64) {
-        // Where these are in its state. There is no other way to change them.
-        const INSTRUCTIONS: usize = 9_292_116;
+        // There is no other way to change it.
         const EXITS: usize = 9_292_140;
         let at = |offset| cpu as u32 as usize + offset;
         if self.memory.read_u32(at(INSTRUCTIONS)) == Ok(Hot::KWEMU) {

@@ -314,6 +314,58 @@ A program in Go is full of atomic instructions (medians of four to six runs, x86
 
 These vary by a quarter from run to run. The last one has no such instructions.
 
+### What earlier machines found out
+
+Each machine starts without compiled code. The obvious way to help one that runs the same
+programs as another is to keep the code. But that would save little, because compiling is quick:
+
+| Of the time of a run | `jit` | `jit-direct` |
+| --- | --- | --- |
+| Shell loop, 20,000 turns | 20 of 905 ms | 9 of 390 ms |
+| `awk`, 20,000 turns | 7 of 344 ms | 3 of 170 ms |
+| `seq 20000 \| sort -r \| gzip` | 18 of 552 ms | 5 of 240 ms |
+
+It would also have a price. The code has addresses of its machine in it, and the numbers of
+kwemu's operations. These are in the modules too, so that only a quarter to a half of those are the same
+the next time, even at the same addresses. And machines would have to trust code that is there
+because of another guest.
+
+What takes longer is to find out what to compile: a block is interpreted until 16,384 instructions
+have run in it, or 65,536 with modules. So a `JitProfile` ([`profile.rs`](../crates/unkernel-aot/src/profile.rs))
+keeps that, and no code. When kwemu is about to have a block compiled, its fingerprint
+goes there: a hash of its instructions and their address. `build.rs` also puts a call to
+the host where kwemu gives a block that it has just decoded the number to count down from. If the
+profile knows the fingerprint, that is 2048, or 8192 with modules.
+
+- **Not at once.** kwemu compiles blocks together that go on in each other, and has to have seen
+  them for that.
+- **Once for each block and processor.** kwemu forgets blocks and decodes them again, in Python
+  several times. If they were compiled early each time, that cost more than it saved.
+- **Only at the same address.** Without addresses in the fingerprint, programs at random ones would
+  gain nothing: each new process then has the blocks of all earlier ones compiled again.
+- **Nothing depends on it being right.** A wrong or missing fingerprint only changes when a
+  block is compiled. The compiler reads the guest's memory as always.
+- **It is bounded**, as guests decide what goes there: two generations of 65,536 fingerprints, of
+  which the older one is dropped when the newer one is full.
+
+| With a boot, or restored (medians, x86-64) | `jit` | With a profile | `jit-direct` | With a profile |
+| --- | --- | --- | --- | --- |
+| Boot, `true`, power off | 44 ms | 41 ms | 41 ms | 36 ms |
+| 200 times `/bin/true` | 101 ms | 99 ms | 91 ms | 80 ms |
+| Shell loop, 2,000 turns | 205 ms | 180 ms | 148 ms | 76 ms |
+| The same in a restored shell | 179 ms | 157 ms | 152 ms | 122 ms |
+| Shell loop, 20,000 turns | 941 ms | 910 ms | 467 ms | 347 ms |
+| `awk`, 20,000 turns | 363 ms | 369 ms | 170 ms | 161 ms |
+| `seq 20000 \| sort -r \| gzip` | 528 ms | 523 ms | 242 ms | 229 ms |
+| `sha256sum` of 8 MiB | 378 ms | 390 ms | 226 ms | 219 ms |
+| `json` in a restored Python | 125 ms | 121 ms | 83 ms | 75 ms |
+
+All have fixed addresses, except for the restored ones. The runs with and without took turns, for 5 s
+each, so the slow ones ran only 3 to 7 times. With modules, `awk` and `sha256sum` were 2 to 4% slower
+with a profile each time that we measured. For a second or more of Python, there was no
+difference beyond the noise. At random addresses, a profile only costs something: about 5% for
+200 processes.
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's
@@ -466,7 +518,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
-- **Compiled code** is thrown away. The kernel asks again whether there is a
+- **Compiled code** is thrown away, but a [profile](#what-earlier-machines-found-out) can
+  say what to compile first. The kernel asks again whether there is a
   compiler, so builds with and without the feature `jit` can read each other's. With and
   without `smp`, they cannot: that is another kernel.
 
