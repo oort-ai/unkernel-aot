@@ -1,10 +1,12 @@
+use std::sync::{Mutex, PoisonError};
 use std::{io, ptr};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE,
+    UnmapViewOfFile, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -12,7 +14,14 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub struct Views {
     write: *mut u8,
     code: *mut u8,
+    size: usize,
+    /// How much of it there is, from the start. Windows sets memory aside for all of
+    /// that, whether it is used or not.
+    committed: Mutex<usize>,
 }
+
+/// How much there is more at a time.
+const STEP: usize = 1 << 20;
 
 // SAFETY: only `write` uses the pointers, and `Arena` gives each range to one caller.
 unsafe impl Send for Views {}
@@ -26,7 +35,7 @@ impl Views {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 ptr::null(),
-                PAGE_EXECUTE_READWRITE,
+                PAGE_EXECUTE_READWRITE | SEC_RESERVE,
                 (size as u64 >> 32) as u32,
                 size as u32,
                 ptr::null(),
@@ -35,7 +44,8 @@ impl Views {
         if memory.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let mut views = Self { write: ptr::null_mut(), code: ptr::null_mut() };
+        let mut views =
+            Self { write: ptr::null_mut(), code: ptr::null_mut(), size, committed: Mutex::new(0) };
         let mapped = map(memory, FILE_MAP_READ | FILE_MAP_WRITE, size).and_then(|write| {
             views.write = write;
             views.code = map(memory, FILE_MAP_READ | FILE_MAP_EXECUTE, size)?;
@@ -54,6 +64,7 @@ impl Views {
     ///
     /// The range has to be within the mappings, and nobody may use it.
     pub unsafe fn write(&self, offset: usize, code: &[u8]) -> io::Result<()> {
+        self.commit(offset + code.len())?;
         // SAFETY: the caller promises that.
         unsafe {
             let (write, start) = (self.write.add(offset), self.code.add(offset));
@@ -62,6 +73,24 @@ impl Views {
             if FlushInstructionCache(GetCurrentProcess(), start.cast(), code.len()) == 0 {
                 return Err(io::Error::last_os_error());
             }
+        }
+        Ok(())
+    }
+
+    /// Makes sure that there is this much from the start.
+    fn commit(&self, end: usize) -> io::Result<()> {
+        let mut committed = self.committed.lock().unwrap_or_else(PoisonError::into_inner);
+        if end > *committed {
+            let new = end.next_multiple_of(STEP).min(self.size);
+            // SAFETY: this is within our mapping, and nobody uses it yet. The memory is
+            // then there for the other one as well, which has its own protection.
+            let at = unsafe {
+                VirtualAlloc(self.write.add(*committed).cast(), new - *committed, MEM_COMMIT, PAGE_READWRITE)
+            };
+            if at.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            *committed = new;
         }
         Ok(())
     }

@@ -169,8 +169,18 @@ impl Shared {
         self.console_size.store(data.console_size, Ordering::Relaxed);
         self.vsock.restore(&data.vsock);
         self.booted.store(true, Ordering::Relaxed);
+        #[cfg(feature = "jit")]
+        self.jit.known.restore(&data.known);
         // The kernel had not dealt with some of these, perhaps.
         self.raise(IRQ_CONSOLE | IRQ_NET | IRQ_VSOCK | IRQ_SHM);
+    }
+
+    /// Which code was compiled, for a snapshot.
+    fn known_code(&self) -> Vec<u64> {
+        #[cfg(feature = "jit")]
+        return self.jit.known.save();
+        #[cfg(not(feature = "jit"))]
+        Vec::new()
     }
 
     fn request(&self) -> MutexGuard<'_, Request> {
@@ -656,6 +666,7 @@ impl HostState {
             network: self.common.shared.net.as_ref().map(Link::connections),
             vsock,
             shares,
+            known: self.common.shared.known_code(),
         }))
     }
 
