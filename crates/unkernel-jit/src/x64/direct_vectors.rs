@@ -20,8 +20,8 @@ use super::super::vector::{
 use super::super::{FloatReg, NONE, Operand, Place, RAX, RCX, RSP, Reg, W32, W64, XMM0, XMM1, cc};
 use super::{Carry, Direct, frame, guest_reg, mem, sum};
 use crate::direct::decode::vector::{
-    Across, Binary, Compare, Float, FloatOp, FloatUnary, Int, Long, Permute, Rounding, Second, Shift, Unary,
-    V, Vector,
+    Across, Binary, Compare, Crypto, Float, FloatOp, FloatUnary, Int, Long, Permute, Rounding, Second, Sha1,
+    Shift, Unary, V, Vector,
 };
 use crate::direct::decode::{Inst, Test};
 use crate::direct::layout;
@@ -46,6 +46,11 @@ pub(super) const GUEST: [FloatReg; 11] = {
 const LOW: Code = Code(0xf3, 1, 0x7e);
 const LOAD: Code = Code(0xf3, 1, 0x6f);
 const STORE: Code = Code(0xf3, 1, 0x7f);
+
+/// `vpshufd`, `vshufps` and `vpclmulqdq`
+const WORDS: Code = a(0x70);
+const HALVES: Code = Code(NONE, 1, 0xc6);
+const CARRYLESS_MUL: Code = c(0x44);
 
 /// Of `vcmpps`. Without `quiet`, NaNs are exceptions.
 mod predicate {
@@ -1464,8 +1469,277 @@ impl Direct<'_> {
         self.write_vector(rd, to, 16, true);
     }
 
+    // Ciphers and hashes.
+
+    /// See `Direct::checksum`. From `rax`, to `eax`.
+    pub(super) fn multiply_checksum(&mut self, factors: [u64; 2]) {
+        self.asm.vex(a(0x6e), true, XMM0.0, 0, Source::Place(Place::Reg(RAX)), 0); // vmovq
+        for factor in factors {
+            self.asm.vvi(CARRYLESS_MUL, XMM0, XMM0, lanes(B8, factor), 0);
+        }
+        self.asm.extract_to(B4, 2, XMM0, Place::Reg(RAX));
+    }
+
+    /// `to` is what x86 calls the first operand: it is also read.
+    fn sha(&mut self, opcode: u8, to: FloatReg, y: FloatReg) {
+        self.asm.op(NONE, false, 0x0f_3800 | u32::from(opcode), to.0, Place::Reg(Reg(y.0)), false);
+    }
+
+    /// `to`: of `x`, to the right by each of `right`, and to the left by each of `left`,
+    /// xor. Changes `xmm1`.
+    fn shifts(&mut self, to: FloatReg, x: FloatReg, right: &[u8], left: &[u8]) {
+        let all = right.iter().map(|n| (ops::Shift::RightUnsigned, *n));
+        for (i, (op, count)) in all.chain(left.iter().map(|n| (ops::Shift::Left, *n))).enumerate() {
+            let part = if i == 0 { to } else { XMM1 };
+            self.asm.shift_by(op, B8, part, x, count);
+            if i > 0 {
+                self.asm.vvv(XOR, to, to, Xmm(XMM1));
+            }
+        }
+    }
+
+    fn next_crypto(&self) -> Option<(Crypto, V, V, V)> {
+        match self.blocks[self.member].code.get(self.index + 1)?.inst {
+            Inst::Vectors(Vector::Crypto { op, rd, rn, rm }) => Some((op, rd, rn, rm)),
+            _ => None,
+        }
+    }
+
+    /// Whether `copy` has what `of` has, because it was copied just before.
+    fn is_copy(&self, copy: V, of: V) -> bool {
+        for at in self.blocks[self.member].code[..self.index].iter().rev().take(8) {
+            if let Inst::Vectors(Vector::Binary { op: Binary::Or, full: true, rd, rn, y, .. }) = at.inst
+                && (rd, rn, y) == (copy, of, Second::Vector(of))
+            {
+                return true;
+            }
+            let mut changed = false;
+            at.inst.vectors(|reg, written| changed |= written && (reg == copy || reg == of));
+            if changed {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn crypto(&mut self, op: Crypto, rd: V, rn: V, rm: V) {
+        let to = self.vector_to(rd);
+        let d = self.vector_place(rd);
+        let n = self.vector_place(rn);
+        let m = self.vector_place(rm);
+        match op {
+            Crypto::AesRound { decrypt } => {
+                // x86 has the key last, and also mixes, if it is not the last round.
+                let x = self.vector(rn, XMM2);
+                self.asm.vvv(XOR, XMM2, x, d);
+                self.asm.zero(XMM0);
+                self.done = self.next_crypto().is_some_and(|(next, to, from, _)| {
+                    next == Crypto::AesMix { decrypt } && (to, from) == (rd, rd)
+                });
+                let opcode = 0xdc | u8::from(decrypt) << 1 | u8::from(!self.done);
+                self.asm.vvv(b(opcode), to, XMM2, Xmm(XMM0));
+            }
+            Crypto::AesMix { decrypt: false } => {
+                // Undoes the rest first.
+                let x = self.vector(rn, XMM2);
+                self.asm.zero(XMM0);
+                self.asm.vvv(b(0xdf), XMM2, x, Xmm(XMM0)); // vaesdeclast
+                self.asm.vvv(b(0xdc), to, XMM2, Xmm(XMM0)); // vaesenc
+            }
+            Crypto::AesMix { decrypt: true } => self.asm.vv(b(0xdb), to, n), // vaesimc
+            Crypto::CarrylessMul { high } => {
+                let x = self.vector(rn, XMM2);
+                self.asm.vvi(CARRYLESS_MUL, to, x, m, if high { 0x11 } else { 0 });
+            }
+            Crypto::Sha1Hash(function) => {
+                // The words are the other way around, and x86 adds the constant itself.
+                let (number, constant) = match function {
+                    Sha1::Choose => (0, 0x5a82_7999),
+                    Sha1::Parity => (1, 0x6ed9_eba1),
+                    Sha1::Majority => (2, 0x8f1b_bcdc),
+                };
+                self.asm.vv(LOAD, XMM3, m);
+                self.asm.vvv(sub(B4), XMM3, XMM3, lanes(B4, constant | constant << 32));
+                let e = self.vector(rn, XMM1);
+                self.lower(XMM0, Xmm(e), 4);
+                self.asm.vvv(add(B4), XMM3, XMM3, Xmm(XMM0));
+                self.asm.vvi(WORDS, XMM3, XMM0, Xmm(XMM3), 0x1b);
+                self.asm.vvi(WORDS, XMM2, XMM0, d, 0x1b);
+                // `sha1rnds4`
+                self.asm.op(NONE, false, 0x0f_3acc, XMM2.0, Place::Reg(Reg(XMM3.0)), false);
+                self.asm.code.push(number);
+                self.asm.vvi(WORDS, to, XMM0, Xmm(XMM2), 0x1b);
+            }
+            Crypto::Sha1Rotate => {
+                let x = self.only(rn, XMM2, 4);
+                self.asm.shift_by(ops::Shift::Left, B4, XMM1, x, 30);
+                self.asm.shift_by(ops::Shift::RightUnsigned, B4, XMM2, x, 2);
+                self.asm.vvv(OR, to, XMM1, Xmm(XMM2));
+                return self.write_vector(rd, to, 4, true);
+            }
+            Crypto::Sha1Schedule0 => {
+                let x = self.vector(rd, XMM3);
+                self.asm.vvi(a(0xc6), XMM2, x, n, 1); // vshufpd
+                self.asm.vvv(XOR, XMM2, XMM2, Xmm(x));
+                self.asm.vvv(XOR, to, XMM2, m);
+            }
+            Crypto::Sha1Schedule1 => {
+                let x = self.vector(rn, XMM2);
+                self.shift_bytes(false, XMM2, x, 4);
+                self.asm.vvv(XOR, XMM2, XMM2, d);
+                let rotate = |this: &mut Self, to, x| {
+                    this.asm.shift_by(ops::Shift::RightUnsigned, B4, XMM1, x, 31);
+                    this.asm.vvv(add(B4), to, x, Xmm(x));
+                    this.asm.vvv(OR, to, to, Xmm(XMM1));
+                };
+                rotate(self, XMM2, XMM2);
+                // The last word needs the first one.
+                self.shift_bytes(true, XMM3, XMM2, 12);
+                rotate(self, XMM3, XMM3);
+                self.asm.vvv(XOR, to, XMM2, Xmm(XMM3));
+            }
+            Crypto::Sha256Hash { second } => {
+                // x86 does two rounds, of all of the state: a, b, e, f, and the rest.
+                let (abcd, efgh) = if second { (n, rd) } else { (d, rn) };
+                let efgh = self.vector(efgh, XMM3);
+                self.asm.vvi(HALVES, XMM2, efgh, abcd, 0x11);
+                self.asm.vvi(HALVES, XMM3, efgh, abcd, 0xbb);
+                self.asm.vv(LOAD, XMM0, m);
+                self.sha(0xcb, XMM3, XMM2);
+                self.asm.vvi(WORDS, XMM0, XMM0, Xmm(XMM0), 0x0e);
+                self.sha(0xcb, XMM2, XMM3);
+                // Usually what comes next is the other half, of the same.
+                let other = Crypto::Sha256Hash { second: true };
+                if !second
+                    && rd != rn
+                    && rm != rd
+                    && let Some((next, to, copy, words)) = self.next_crypto()
+                    && (next, to, words) == (other, rn, rm)
+                    && copy != rd
+                    && self.is_copy(copy, rd)
+                {
+                    self.done = true;
+                    let to = self.vectors[rn as usize & 31].unwrap_or(XMM1);
+                    self.asm.vvi(HALVES, to, XMM2, Xmm(XMM3), 0x11);
+                    self.write_vector(rn, to, 16, true);
+                }
+                self.asm.vvi(HALVES, to, XMM2, Xmm(XMM3), if second { 0x11 } else { 0xbb });
+            }
+            Crypto::Sha256Schedule0 => {
+                let y = self.vector(rn, XMM3);
+                self.move_vector(XMM2, d);
+                self.sha(0xcc, XMM2, y);
+                self.asm.float_mov(to, XMM2);
+            }
+            Crypto::Sha256Schedule1 => {
+                let y = self.vector(rm, XMM3);
+                self.asm.vvi(c(0x0f), XMM2, y, n, 4); // vpalignr
+                self.asm.vvv(add(B4), XMM2, XMM2, d);
+                self.sha(0xcd, XMM2, y);
+                self.asm.float_mov(to, XMM2);
+            }
+            Crypto::Sha512Hash { second: false } => {
+                // What chooses is in `xmm2`, between `xmm4` and that xor `xmm0`.
+                let round = |this: &mut Self| {
+                    this.asm.vvv(AND, XMM0, XMM0, Xmm(XMM2));
+                    this.asm.vvv(XOR, XMM0, XMM0, Xmm(XMM4));
+                    this.shifts(XMM4, XMM2, &[14, 18, 41], &[50, 46, 23]);
+                    this.asm.vvv(add(B8), XMM0, XMM0, Xmm(XMM4));
+                };
+                self.asm.vvi(WORDS, XMM2, XMM0, m, 0xee);
+                self.asm.vvi(WORDS, XMM4, XMM0, n, 0xee);
+                self.asm.vvv(XOR, XMM0, XMM4, n);
+                round(self);
+                self.asm.vvi(WORDS, XMM1, XMM0, d, 0xee);
+                self.asm.vvv(add(B8), XMM0, XMM0, Xmm(XMM1));
+                // The result has it in the upper half.
+                self.asm.vvv(add(B8), XMM2, XMM0, m);
+                self.shift_bytes(true, XMM3, XMM0, 8);
+                self.asm.vv(LOAD, XMM4, n);
+                self.asm.vvi(WORDS, XMM0, XMM0, m, 0xee);
+                self.asm.vvv(XOR, XMM0, XMM0, Xmm(XMM4));
+                round(self);
+                self.asm.vvv(add(B8), XMM0, XMM0, d);
+                self.asm.vv(LOW, XMM0, Xmm(XMM0));
+                self.asm.vvv(OR, to, XMM0, Xmm(XMM3));
+            }
+            Crypto::Sha512Hash { second: true } => {
+                // The two halves of `m`, and `xmm2`: of each bit, what most of them have.
+                let round = |this: &mut Self, x: FloatReg| {
+                    this.asm.vvi(WORDS, XMM0, XMM0, m, 0xee);
+                    this.asm.vvv(XOR, XMM0, XMM0, m);
+                    this.asm.vvv(XOR, XMM1, x, m);
+                    this.asm.vvv(AND, XMM0, XMM0, Xmm(XMM1));
+                    this.asm.vvv(XOR, XMM0, XMM0, m);
+                };
+                let sums = |this: &mut Self, x: FloatReg| {
+                    this.shifts(XMM3, x, &[28, 34, 39], &[36, 30, 25]);
+                    this.asm.vvv(add(B8), XMM0, XMM0, Xmm(XMM3));
+                };
+                self.move_vector(XMM2, n);
+                round(self, XMM2);
+                self.move_vector(XMM4, m);
+                sums(self, XMM4);
+                self.asm.vvi(WORDS, XMM1, XMM0, d, 0xee);
+                self.asm.vvv(add(B8), XMM4, XMM0, Xmm(XMM1));
+                round(self, XMM4);
+                sums(self, XMM4);
+                self.asm.vvv(add(B8), XMM0, XMM0, d);
+                self.asm.vvv(a(0x6c), to, XMM0, Xmm(XMM4)); // vpunpcklqdq
+            }
+            Crypto::Sha512Schedule0 => {
+                let x = self.vector(rd, XMM2);
+                self.asm.vvi(a(0xc6), XMM3, x, n, 1); // vshufpd
+                self.shifts(XMM4, XMM3, &[1, 8, 7], &[63, 56]);
+                self.asm.vvv(add(B8), to, XMM4, Xmm(x));
+            }
+            Crypto::Sha512Schedule1 => {
+                let x = self.vector(rn, XMM2);
+                self.shifts(XMM4, x, &[19, 61, 6], &[45, 3]);
+                self.asm.vvv(add(B8), XMM4, XMM4, d);
+                self.asm.vvv(add(B8), to, XMM4, m);
+            }
+            Crypto::Xor3(ra) => {
+                let ra = self.vector_place(ra);
+                let x = self.vector(rn, XMM2);
+                self.asm.vvv(XOR, XMM2, x, m);
+                self.asm.vvv(XOR, to, XMM2, ra);
+            }
+            Crypto::ClearXor(ra) => {
+                let clear = self.vector(ra, XMM2);
+                self.asm.vvv(NOT_AND, XMM2, clear, m);
+                self.asm.vvv(XOR, to, XMM2, n);
+            }
+            Crypto::RotateXor => {
+                let y = self.vector(rm, XMM3);
+                self.shifts(XMM2, y, &[63], &[1]);
+                self.asm.vvv(XOR, to, XMM2, n);
+            }
+            Crypto::XorRotate(count) => {
+                let x = self.vector(rn, XMM2);
+                self.asm.vvv(XOR, XMM2, x, m);
+                if count == 0 {
+                    return self.write_vector(rd, XMM2, 16, true);
+                }
+                self.shifts(XMM3, XMM2, &[count], &[64 - count]);
+                self.asm.float_mov(to, XMM3);
+            }
+        }
+        self.write_vector(rd, to, 16, true);
+    }
+
+    /// `vpslldq`, `vpsrldq`
+    fn shift_bytes(&mut self, left: bool, to: FloatReg, x: FloatReg, count: u8) {
+        self.asm.vex(a(0x73), false, if left { 7 } else { 3 }, to.0, Xmm(x), 1);
+        self.asm.code.push(count);
+    }
+
     pub(super) fn vector_instruction(&mut self, inst: Vector) {
+        if std::mem::take(&mut self.done) {
+            return;
+        }
         match inst {
+            Vector::Crypto { op, rd, rn, rm } => self.crypto(op, rd, rn, rm),
             Vector::Const { rd, value } => {
                 let to = self.vector_to(rd);
                 let mut bytes = [0; 16];

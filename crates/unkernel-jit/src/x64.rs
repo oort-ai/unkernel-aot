@@ -11,6 +11,11 @@ mod vector;
 
 use std::arch::is_x86_feature_detected;
 
+#[cfg(all(feature = "direct", not(windows)))]
+use crate::direct::decode::{
+    Inst,
+    vector::{Crypto, Vector},
+};
 use crate::ops::{
     Address, Alu, AtomicOp, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
     Width::{self, W32, W64},
@@ -100,7 +105,7 @@ fn code(cond: Cond) -> u8 {
 }
 
 /// Instructions that not every x86-64 has.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     pub bmi1: bool,
     pub bmi2: bool,
@@ -109,6 +114,14 @@ pub struct Features {
     pub sse41: bool,
     pub avx2: bool,
     pub fma: bool,
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub sse42: bool,
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub aes: bool,
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub pclmul: bool,
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub sha: bool,
 }
 
 impl Features {
@@ -121,6 +134,31 @@ impl Features {
             sse41: is_x86_feature_detected!("sse4.1"),
             avx2: is_x86_feature_detected!("avx2"),
             fma: is_x86_feature_detected!("fma"),
+            #[cfg(all(feature = "direct", not(windows)))]
+            sse42: is_x86_feature_detected!("sse4.2"),
+            #[cfg(all(feature = "direct", not(windows)))]
+            aes: is_x86_feature_detected!("aes"),
+            #[cfg(all(feature = "direct", not(windows)))]
+            pclmul: is_x86_feature_detected!("pclmulqdq"),
+            #[cfg(all(feature = "direct", not(windows)))]
+            sha: is_x86_feature_detected!("sha"),
+        }
+    }
+
+    /// Whether the code of `direct` can have this instruction.
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub fn has(self, inst: &Inst) -> bool {
+        use Crypto::*;
+        match inst {
+            Inst::Checksum { castagnoli: true, .. } => self.sse42,
+            Inst::Checksum { .. } => self.pclmul && self.avx2,
+            Inst::Vectors(Vector::Crypto { op, .. }) => match op {
+                AesRound { .. } | AesMix { .. } => self.aes,
+                CarrylessMul { .. } => self.pclmul,
+                Sha1Hash(_) | Sha256Hash { .. } | Sha256Schedule0 | Sha256Schedule1 => self.sha,
+                _ => true,
+            },
+            _ => true,
         }
     }
 
@@ -132,7 +170,7 @@ impl Features {
 
     #[cfg(test)]
     pub fn least() -> Self {
-        Self { bmi1: false, bmi2: false, lzcnt: false, popcnt: false, sse41: false, avx2: false, fma: false }
+        Self::default()
     }
 }
 

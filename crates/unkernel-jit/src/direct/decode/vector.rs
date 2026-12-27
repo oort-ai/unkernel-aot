@@ -258,12 +258,72 @@ pub enum Second {
     Lane(V, u8),
 }
 
+/// What the first 60 rounds of SHA-1 do with three of the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sha1 {
+    Choose,
+    Parity,
+    Majority,
+}
+
+/// What is made for ciphers and hashes. Most hosts have the same, but each has divided
+/// it into instructions in its own way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crypto {
+    /// `aese`, `aesd`: the key first, and then the bytes. The columns are not mixed.
+    AesRound {
+        decrypt: bool,
+    },
+    /// `aesmc`, `aesimc`
+    AesMix {
+        decrypt: bool,
+    },
+    /// `sha1c`, `sha1p`, `sha1m`: four rounds
+    Sha1Hash(Sha1),
+    /// `sha1h`
+    Sha1Rotate,
+    /// `sha1su0`
+    Sha1Schedule0,
+    Sha1Schedule1,
+    /// `sha256h`, `sha256h2`: one half of the state after four rounds, or the other
+    Sha256Hash {
+        second: bool,
+    },
+    Sha256Schedule0,
+    Sha256Schedule1,
+    /// `sha512h`, `sha512h2`: two rounds
+    Sha512Hash {
+        second: bool,
+    },
+    Sha512Schedule0,
+    Sha512Schedule1,
+    /// `pmull` of 64 bits
+    CarrylessMul {
+        high: bool,
+    },
+    /// `eor3`, with the last operand
+    Xor3(V),
+    /// `bcax`, with what is cleared
+    ClearXor(V),
+    /// `rax1`
+    RotateXor,
+    /// `xar`, with how far to the right
+    XorRotate(u8),
+}
+
 /// Vectors: `full` ones have 16 bytes, others 8. Then the upper half of the result is 0.
 ///
 /// `size` is that of a lane, and for those that change it, of the narrow ones. `high`
 /// says that these are in the upper half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vector {
+    Crypto {
+        op: Crypto,
+        rd: V,
+        rn: V,
+        /// Of those that have it.
+        rm: V,
+    },
     Const {
         rd: V,
         value: [u64; 2],
@@ -482,10 +542,44 @@ pub fn decode(raw: u32) -> Option<Inst> {
     let bit = |n: u32| raw >> n & 1 != 0;
     match (bit(28), bit(30)) {
         (true, false) => float(raw),
-        _ if bit(31) => None,
-        (true, true) => one_lane(raw).or_else(|| vector(raw).map(Inst::Vectors)),
-        _ => vector(raw).map(Inst::Vectors),
+        _ if bit(31) => crypto(raw).map(Inst::Vectors),
+        (true, true) => one_lane(raw).or_else(|| vector(raw).or_else(|| crypto(raw)).map(Inst::Vectors)),
+        _ => vector(raw).or_else(|| crypto(raw)).map(Inst::Vectors),
     }
+}
+
+/// Those that are made for ciphers and hashes.
+fn crypto(raw: u32) -> Option<Vector> {
+    let decrypt = raw >> 12 & 1 != 0;
+    let second = raw >> 10 & 1 != 0;
+    let op = match raw {
+        _ if raw & 0xffff_ec00 == 0x4e28_4800 => Crypto::AesRound { decrypt },
+        _ if raw & 0xffff_ec00 == 0x4e28_6800 => Crypto::AesMix { decrypt },
+        _ if raw & 0xffe0_8c00 == 0x5e00_0000 => match bits(raw, 12, 3) {
+            0 => Crypto::Sha1Hash(Sha1::Choose),
+            1 => Crypto::Sha1Hash(Sha1::Parity),
+            2 => Crypto::Sha1Hash(Sha1::Majority),
+            3 => Crypto::Sha1Schedule0,
+            4 => Crypto::Sha256Hash { second: false },
+            5 => Crypto::Sha256Hash { second: true },
+            6 => Crypto::Sha256Schedule1,
+            _ => return None,
+        },
+        _ if raw & 0xffff_fc00 == 0x5e28_0800 => Crypto::Sha1Rotate,
+        _ if raw & 0xffff_fc00 == 0x5e28_1800 => Crypto::Sha1Schedule1,
+        _ if raw & 0xffff_fc00 == 0x5e28_2800 => Crypto::Sha256Schedule0,
+        _ if raw & 0xbfe0_fc00 == 0x0ee0_e000 => Crypto::CarrylessMul { high: raw >> 30 & 1 != 0 },
+        _ if raw & 0xffe0_f800 == 0xce60_8000 => Crypto::Sha512Hash { second },
+        _ if raw & 0xffe0_fc00 == 0xce60_8800 => Crypto::Sha512Schedule1,
+        _ if raw & 0xffff_fc00 == 0xcec0_8000 => Crypto::Sha512Schedule0,
+        _ if raw & 0xffe0_fc00 == 0xce60_8c00 => Crypto::RotateXor,
+        _ if raw & 0xffe0_8000 == 0xce00_0000 => Crypto::Xor3(bits(raw, 10, 5) as V),
+        _ if raw & 0xffe0_8000 == 0xce20_0000 => Crypto::ClearXor(bits(raw, 10, 5) as V),
+        _ if raw & 0xffe0_0000 == 0xce80_0000 => Crypto::XorRotate(bits(raw, 10, 6) as u8),
+        _ => return None,
+    };
+    let (rd, rn, rm) = (bits(raw, 0, 5) as V, bits(raw, 5, 5) as V, bits(raw, 16, 5) as V);
+    Some(Vector::Crypto { op, rd, rn, rm })
 }
 
 fn float(raw: u32) -> Option<Inst> {
@@ -1206,6 +1300,28 @@ impl Vector {
             Second::Vector(r) | Second::Lane(r, _) => f(r, false),
         };
         match *self {
+            Vector::Crypto { op, rd, rn, rm } => {
+                use Crypto::*;
+                f(rn, false);
+                let one = matches!(
+                    op,
+                    AesRound { .. }
+                        | AesMix { .. }
+                        | Sha1Rotate
+                        | Sha1Schedule1
+                        | Sha256Schedule0
+                        | Sha512Schedule0
+                );
+                if !one {
+                    f(rm, false);
+                }
+                match op {
+                    Xor3(ra) | ClearXor(ra) => f(ra, false),
+                    AesMix { .. } | Sha1Rotate | CarrylessMul { .. } | RotateXor | XorRotate(_) => {}
+                    _ => f(rd, false),
+                }
+                f(rd, true);
+            }
             Vector::Const { rd, .. } | Vector::RepeatInt { rd, .. } | Vector::FromInt { rd, .. } => {
                 f(rd, true)
             }

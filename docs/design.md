@@ -201,11 +201,17 @@ is not there: the host uses its code instead. The kernel itself is the same.
 - **The code follows kwemu's protocol**: where the registers are, what a result means, how to
   look up an address, when to stop for an interrupt or at the end of a budget, and what to check
   before going on in another block. This only holds for the kernel that we know, and the one for
-  several processors. `build.rs` compares the hash, and leaves others alone. The translator itself is written from Arm's manual.
+  several processors. `build.rs` compares the hash, and leaves others alone. The
+  translator itself is written from Arm's manual.
 - **Not all instructions.** If one of the blocks has one that is not known, all of them become a
-  module, as before. Both kinds of code go on in each other. These are the cryptographic ones,
+  module, as before. Both kinds of code go on in each other. These are
   those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For atomics and
   system registers, the code calls kwemu's interpreter.
+- **Ciphers and hashes use what the host has for them**: AES, SHA-1, SHA-256, SHA-512, SHA-3,
+  `pmull` and `crc32`. On AArch64, they stay what they are. x86-64 has AES, SHA-1 and SHA-256, but
+  divides them in another way, so that some pairs become one instruction: `aese` and
+  `aesmc`, or `sha256h` and `sha256h2`. SHA-512 and SHA-3 are made of usual vector
+  instructions there. A host without one of these gets a module instead.
 - **Floats are exact**, down to the bits of a NaN and the flags of exceptions. x86-64 has most of
   that, but not all. There, after an operation, the code compares: if the result is not a number, or is
   the smallest normal one (where Arm and x86 do not agree on what underflow is), kwemu does it
@@ -265,6 +271,19 @@ The others are from x86-64:
 | Product of matrices, `f32` | 21.2 ms | 11.9 ms | −44% |
 | `sin`, `exp` and `log` | 77.8 ms | 34.5 ms | −56% |
 | Differences of bytes | 15.5 ms | 11.7 ms | −25% |
+
+| `openssl speed`, 16 KiB, x86-64 (medians of 3) | `jit` | `jit-direct` | | The host's own |
+| --- | --- | --- | --- | --- |
+| SHA-1 | 279 MB/s | 734 MB/s | 2.6 × | 2016 MB/s |
+| SHA-256 | 136 MB/s | 625 MB/s | 4.6 × | 1819 MB/s |
+| SHA-512 | 121 MB/s | 211 MB/s | 1.7 × | 782 MB/s |
+| SHA3-256 | 116 MB/s | 137 MB/s | 1.2 × | 298 MB/s |
+| AES-128-CBC | 79 MB/s | 974 MB/s | 12 × | 1828 MB/s |
+| AES-128-GCM | 66 MB/s | 1398 MB/s | 21 × | 17083 MB/s |
+| AES-256-CTR | 96 MB/s | 2107 MB/s | 22 × | 7662 MB/s |
+| ChaCha20-Poly1305 | 176 MB/s | 344 MB/s | 1.9 × | 3849 MB/s |
+
+These vary by a quarter from run to run. The last one has no such instructions.
 
 ## Host calls
 

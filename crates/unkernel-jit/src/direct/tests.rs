@@ -3,6 +3,7 @@
 
 use super::decode::{Inst, decode};
 use super::*;
+use crate::arch::Features;
 use crate::{Compiler, Env, Links};
 
 const CPU: u32 = 0x1_0000;
@@ -75,17 +76,19 @@ fn compile(memory: &[u8], region: u32) -> Result<usize, Refusal> {
     Compiler::new(env).unwrap().compile_direct(&reader(memory), &request).map(|(_, _, length)| length)
 }
 
-/// Every instruction that is decoded has code, whatever its operands are.
+/// Every instruction that is decoded has code, if the host has the like, whatever its operands are.
 #[test]
 fn any_instructions_compile() {
     let mut random = Random(1);
+    let host = Features::detect();
     for _ in 0..300 {
         let members = 1 + random.next() as u32 % 16;
         let length = 1 + random.next() as u16 % 64;
         let memory = guest(&mut random, members, length, |random| {
             loop {
                 let raw = random.next() as u32;
-                if decode(raw, 0) != Inst::Unknown {
+                let inst = decode(raw, 0);
+                if inst != Inst::Unknown && host.has(&inst) {
                     return raw;
                 }
             }
@@ -100,9 +103,9 @@ fn any_instructions_compile() {
 }
 
 #[test]
-fn vectors_are_refused() {
-    let memory = guest(&mut Random(1), 1, 3, |_| 0x4e28_4820);
-    assert!(matches!(compile(&memory, REGION), Err(Refusal::Instruction(0x4e28_4820))));
+fn unknown_vectors_are_refused() {
+    let memory = guest(&mut Random(1), 1, 3, |_| 0x0e20_e020);
+    assert!(matches!(compile(&memory, REGION), Err(Refusal::Instruction(0x0e20_e020))));
 }
 
 /// Nothing in the guest's memory makes this fail in other ways.

@@ -10,6 +10,11 @@ pub mod direct;
 #[path = "a64/vector.rs"]
 mod vector;
 
+#[cfg(all(feature = "direct", not(windows)))]
+use crate::direct::decode::{
+    Inst,
+    vector::{Crypto, Vector},
+};
 use crate::ops::Operand::{Imm, Slot};
 use crate::ops::{
     Address, Alu, AtomicOp, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
@@ -118,6 +123,24 @@ pub struct Features;
 impl Features {
     pub fn detect() -> Self {
         Self
+    }
+
+    /// Whether the code of `direct` can have this instruction.
+    #[cfg(all(feature = "direct", not(windows)))]
+    pub fn has(self, inst: &Inst) -> bool {
+        use Crypto::*;
+        use std::arch::is_aarch64_feature_detected as has;
+        match inst {
+            Inst::Checksum { .. } => has!("crc"),
+            Inst::Vectors(Vector::Crypto { op, .. }) => match op {
+                AesRound { .. } | AesMix { .. } | CarrylessMul { .. } => has!("aes"),
+                Sha1Hash(_) | Sha1Rotate | Sha1Schedule0 | Sha1Schedule1 => has!("sha2"),
+                Sha256Hash { .. } | Sha256Schedule0 | Sha256Schedule1 => has!("sha2"),
+                Sha512Hash { .. } | Sha512Schedule0 | Sha512Schedule1 => has!("sha3"),
+                Xor3(_) | ClearXor(_) | RotateXor | XorRotate(_) => has!("sha3"),
+            },
+            _ => true,
+        }
     }
 
     /// Whether it has all that `direct` uses.

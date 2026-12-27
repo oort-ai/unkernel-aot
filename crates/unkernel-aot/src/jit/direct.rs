@@ -86,6 +86,19 @@ const VECTORS: &[(u32, u32)] = &[
     (0xffe0_fc00, 0x5e00_0400),
 ];
 
+/// Ciphers and hashes. Not every host has them.
+const CRYPTO: &[(u32, u32)] = &[
+    (0xffff_cc00, 0x4e28_4800), // aese, aesd, aesmc, aesimc
+    (0xffe0_8c00, 0x5e00_0000), // sha1c and its like, sha256h
+    (0xffff_cc00, 0x5e28_0800), // sha1h, sha1su1, sha256su0
+    (0xbfe0_fc00, 0x0ee0_e000), // pmull
+    (0xffe0_f000, 0xce60_8000), // sha512h and its like, rax1
+    (0xffff_fc00, 0xcec0_8000), // sha512su0
+    (0xffc0_8000, 0xce00_0000), // eor3, bcax
+    (0xffe0_0000, 0xce80_0000), // xar
+];
+const CHECKSUMS: &[(u32, u32)] = &[(0x7fe0_e000, 0x1ac0_4000)];
+
 /// Values where something is special.
 const FLOATS: &[u64] = &[
     0,
@@ -151,6 +164,8 @@ struct Program {
     vectors: bool,
     /// If so, whether each has two or three special values, and nothing hides what it does.
     alone: bool,
+    /// Whether it has ciphers and hashes, too.
+    crypto: bool,
     /// Whether each loop has a part at the start of a page.
     pages: bool,
     /// How many tests kwemu does without us.
@@ -197,9 +212,9 @@ impl Program {
     }
 
     /// One with floats or vectors. Most are of `v0` to `v7`.
-    fn vector(&mut self) -> u32 {
+    fn vector(&mut self, kinds: &[(u32, u32)]) -> u32 {
         loop {
-            let (mask, value) = VECTORS[self.random.below(VECTORS.len() as u32) as usize];
+            let (mask, value) = kinds[self.random.below(kinds.len() as u32) as usize];
             let mut raw = self.random.next() & !mask | value;
             for at in [0, 5, 16] {
                 if mask >> at & 31 == 0 && self.random.below(8) != 0 {
@@ -323,7 +338,42 @@ impl Program {
         self.code.extend([0xcb13_02b7, 0xca17_0000]);
     }
 
+    /// What programs have in a row, and hosts may do together. With a chance, something is
+    /// different.
+    fn in_a_row(&mut self) {
+        let [a, b, c, d] = std::array::from_fn(|_| self.random.below(8));
+        let other = if self.random.below(4) == 0 { self.random.below(8) } else { a };
+        if self.random.below(2) == 0 {
+            let decrypt = self.random.below(2) << 12;
+            self.code.push(0x4e28_4800 | decrypt | b << 5 | a);
+            self.code.push(0x4e28_6800 | decrypt | a << 5 | other);
+            return;
+        }
+        self.code.push(0x4ea0_1c00 | other << 16 | other << 5 | c); // mov
+        if self.random.below(2) == 0 {
+            let raw = self.vector(VECTORS);
+            self.code.push(raw);
+        }
+        self.code.push(0x5e00_4000 | d << 16 | b << 5 | a); // sha256h
+        let d = if self.random.below(8) == 0 { self.random.below(8) } else { d };
+        self.code.push(0x5e00_5000 | d << 16 | c << 5 | b); // sha256h2
+    }
+
     fn some(&mut self) {
+        if self.crypto && self.random.below(2) == 0 {
+            match self.random.below(4) {
+                0 => {
+                    let raw = self.instruction(CHECKSUMS);
+                    self.code.push(raw);
+                }
+                1 => self.in_a_row(),
+                _ => {
+                    let raw = self.vector(CRYPTO);
+                    self.code.push(raw);
+                }
+            }
+            return;
+        }
         if self.vectors && self.random.below(4) != 0 {
             if self.random.below(12) == 0 {
                 return self.exceptions();
@@ -331,7 +381,7 @@ impl Program {
             if self.random.below(8) == 0 {
                 return self.comparison();
             }
-            let raw = self.vector();
+            let raw = self.vector(VECTORS);
             return self.code.push(raw);
         }
         match self.random.below(4) {
@@ -459,7 +509,7 @@ impl Program {
             if on_the_way {
                 for fpcr in [0xd51b_441b, 0xd51b_441f] {
                     for _ in 0..4 {
-                        let raw = self.vector();
+                        let raw = self.vector(VECTORS);
                         self.code.push(raw);
                     }
                     // `cbz xzr, ...`, to the next one, which starts another block.
@@ -473,7 +523,7 @@ impl Program {
                 continue;
             }
             self.exceptions();
-            let raw = self.vector();
+            let raw = self.vector(VECTORS);
             self.code.push(raw);
         }
         while self.code.len() < start + length {
@@ -550,13 +600,29 @@ enum Kind {
     Alone,
     /// See `Program::pages`.
     Pages,
+    /// See `Program::crypto`.
+    Crypto,
+}
+
+/// Whether this host has all that is in `CRYPTO`.
+fn has_crypto() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("sha")
+        && is_x86_feature_detected!("aes")
+        && is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("sha2")
+        && std::arch::is_aarch64_feature_detected!("sha3")
+        && std::arch::is_aarch64_feature_detected!("crc");
 }
 
 fn compare(seed: u64, tests: usize, length: usize, kind: Kind) {
     let mut program = Program {
         random: Random(seed),
         code: Vec::new(),
-        vectors: matches!(kind, Kind::Vectors | Kind::Alone),
+        vectors: matches!(kind, Kind::Vectors | Kind::Alone | Kind::Crypto),
+        crypto: kind == Kind::Crypto,
         alone: kind == Kind::Alone,
         pages: kind == Kind::Pages,
         unusual: 0,
@@ -612,7 +678,9 @@ fn compare(seed: u64, tests: usize, length: usize, kind: Kind) {
     let (expected, none) = run(false);
     let (found, direct) = run(true);
     assert_eq!(none, 0);
-    assert!(direct >= tests - program.unusual, "only {direct} blocks");
+    if !program.crypto || has_crypto() {
+        assert!(direct >= tests - program.unusual, "only {direct} blocks");
+    }
     let registers = |all: &[u8]| -> Vec<[u64; REGISTERS]> {
         let words: Vec<u64> =
             all[2 * DATA_SIZE as usize..].as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
@@ -657,4 +725,14 @@ fn long_blocks_of_floats() {
 #[test]
 fn special_floats() {
     compare(6, 100, 80, Kind::Alone);
+}
+
+#[test]
+fn short_blocks_of_crypto() {
+    compare(8, 100, 12, Kind::Crypto);
+}
+
+#[test]
+fn long_blocks_of_crypto() {
+    compare(9, 80, 60, Kind::Crypto);
 }

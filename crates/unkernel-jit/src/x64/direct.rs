@@ -135,6 +135,8 @@ pub struct Direct<'a> {
     known: [u8; 32],
     /// If this instruction has such a case.
     slow: Option<Label>,
+    /// Whether the last instruction also did what the next one does.
+    done: bool,
 }
 
 fn mem(base: Reg, offset: i32) -> Place {
@@ -477,6 +479,7 @@ impl<'a> Direct<'a> {
             compared: None,
             known: [16; 32],
             slow: None,
+            done: false,
         };
         this.place_registers();
         let fast = this.enter(&bodies);
@@ -1356,6 +1359,51 @@ impl<'a> Direct<'a> {
         self.asm.bind(done);
     }
 
+    /// The bits of a checksum are the other way around: `rn ^ rm` is a polynomial with the
+    /// highest power in the lowest bit.
+    fn checksum(&mut self, castagnoli: bool, bytes: u8, rd: decode::Reg, rn: decode::Reg, rm: decode::Reg) {
+        // The polynomial, and what to multiply something with so that 64 bits of the
+        // product with the polynomial are that again. The others are the remainder.
+        const POLYNOMIAL: u64 = 0x1_db71_0641;
+        const INVERSE: u64 = {
+            let (mut inverse, mut product, mut i) = (0, 0, 0);
+            while i < 64 {
+                if (product ^ (i == 0) as u64) >> i & 1 != 0 {
+                    inverse |= 1 << i;
+                    product ^= POLYNOMIAL << i;
+                }
+                i += 1;
+            }
+            inverse
+        };
+        self.clobber();
+        self.read_to(false, RAX, rn);
+        let y = self.read(rm, RCX);
+        if castagnoli {
+            // `crc32`
+            if bytes == 2 {
+                self.asm.code.push(0x66);
+            }
+            let opcode = if bytes == 1 { 0x0f38f0 } else { 0x0f38f1 };
+            self.asm.op(0xf2, bytes == 8, opcode, RAX.0, Place::Reg(y), bytes == 1);
+            return self.write(rd, RAX);
+        }
+        let bits = 8 * u32::from(bytes);
+        if bytes < 4 {
+            self.asm.copy(false, RDX, Place::Reg(RAX));
+        }
+        self.asm.arith(true, XOR, RAX, Place::Reg(y));
+        if bytes < 8 {
+            self.asm.shift_imm(true, 4, RAX, 64 - bits);
+        }
+        self.multiply_checksum([INVERSE, POLYNOMIAL]);
+        if bytes < 4 {
+            self.asm.shift_imm(false, 5, RDX, bits);
+            self.asm.arith(false, XOR, RAX, Place::Reg(RDX));
+        }
+        self.write(rd, RAX);
+    }
+
     fn unary(&mut self, wide: bool, op: Unary, rd: decode::Reg, rn: decode::Reg) {
         self.clobber();
         let to = self.destination(rd);
@@ -1794,6 +1842,7 @@ impl<'a> Direct<'a> {
                 self.asm.three_operands(2, prefix, wide, 0xf7, to, count, from);
                 self.write(rd, to);
             }
+            Inst::Checksum { castagnoli, bytes, rd, rn, rm } => self.checksum(castagnoli, bytes, rd, rn, rm),
             Inst::Divide { wide, signed, rd, rn, rm } => {
                 self.divide(wide, signed, rn, rm);
                 self.write(rd, RAX);

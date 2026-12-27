@@ -1031,7 +1031,8 @@ impl<'a> Direct<'a> {
             Inst::Select { rd, rn, rm, .. }
             | Inst::Extract { rd, rn, rm, .. }
             | Inst::ShiftBy { rd, rn, rm, .. }
-            | Inst::Divide { rd, rn, rm, .. } => self.same(raw, &[write(rd, 0), read(rn, 5), read(rm, 16)]),
+            | Inst::Divide { rd, rn, rm, .. }
+            | Inst::Checksum { rd, rn, rm, .. } => self.same(raw, &[write(rd, 0), read(rn, 5), read(rm, 16)]),
             // Some bits of it should be 1.
             Inst::MulHigh { rd, rn, rm, .. } => {
                 self.same(raw | 31 << 10, &[write(rd, 0), read(rn, 5), read(rm, 16)])

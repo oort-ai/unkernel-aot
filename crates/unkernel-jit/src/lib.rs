@@ -234,6 +234,10 @@ impl Compiler {
         if uses(|inst| inst.is_vector()) && !(vectors.vectors && vectors.multiply_add) {
             return Err(Refusal::Host);
         }
+        let host = arch::Features::detect();
+        if let Some(at) = blocks.iter().flat_map(|b| &b.code).find(|at| !host.has(&at.inst)) {
+            return Err(Refusal::Instruction(at.raw));
+        }
         if !arch::direct::ANY_FLOAT_MODE
             && uses(|inst| inst.is_float())
             && direct::is_unusual(memory, request.regs)
@@ -243,15 +247,14 @@ impl Compiler {
         let direct = match &mut self.direct {
             Some(direct) => direct,
             None => {
-                let features = arch::Features::detect();
-                if !features.direct() {
+                if !host.direct() {
                     return Err(Refusal::Host);
                 }
                 let end = request.cpu.checked_add(layout::cpu::END).ok_or(Refusal::Request)?;
                 if end > i32::MAX as u32 || u64::from(end.max(irq)) + 4096 > self.env.size {
                     return Err(Refusal::Request);
                 }
-                let mut asm = arch::Asm::new(features);
+                let mut asm = arch::Asm::new(host);
                 let shared = arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
                 let code = asm.finish().map_err(|_| Refusal::Host)?;
                 let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;

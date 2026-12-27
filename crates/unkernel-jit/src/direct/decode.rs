@@ -183,6 +183,14 @@ pub enum Inst {
         rn: Reg,
         rm: Reg,
     },
+    /// `crc32b` and its like, or `crc32cb`.
+    Checksum {
+        castagnoli: bool,
+        bytes: u8,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// `ra ± rn * rm`. `long` extends 32-bit factors, with or without a sign.
     MulAdd {
         wide: bool,
@@ -527,6 +535,9 @@ fn register(raw: u32, wide: bool, size: u32, sp: impl Fn(u32) -> Reg, zr: impl F
                 };
                 Inst::ShiftBy { wide, op, rd, rn, rm }
             }
+            16..=23 if (amount & 3 == 3) == wide => {
+                Inst::Checksum { castagnoli: amount & 4 != 0, bytes: 1 << (amount & 3), rd, rn, rm }
+            }
             _ => Inst::Other,
         },
         6 if !flags && bits(raw, 16, 5) == 0 => {
@@ -763,6 +774,7 @@ impl Inst {
             | Inst::Extract { rd, rn, rm, .. }
             | Inst::ShiftBy { rd, rn, rm, .. }
             | Inst::Divide { rd, rn, rm, .. }
+            | Inst::Checksum { rd, rn, rm, .. }
             | Inst::MulHigh { rd, rn, rm, .. } => {
                 f(*rn, false);
                 f(*rm, false);
