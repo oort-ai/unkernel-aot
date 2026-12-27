@@ -107,11 +107,13 @@ fn ends_with_busy_processors() {
 /// The kernel gives up on a processor that is not the first one.
 #[test]
 fn panic_of_another_processor() {
-    // Like above.
-    let script = busy(3)
-        + "while :; do set -- $(cut -d')' -f2- /proc/$$/stat)
-            shift 36; [ $1 != 0 ] && echo c > /proc/sysrq-trigger; done";
-    let error = sh(4, &script).output().unwrap_err();
+    // Like above. One alone could stay on the first, but not as many as there are.
+    let script = "for i in $(seq 4); do
+            while read -r line < /proc/self/stat; do
+                set -- $line; [ ${39} != 0 ] && echo c > /proc/sysrq-trigger
+            done &
+        done; wait";
+    let error = sh(4, script).output().unwrap_err();
     assert!(error.to_string().contains("sysrq triggered crash"), "{error}");
 }
 
