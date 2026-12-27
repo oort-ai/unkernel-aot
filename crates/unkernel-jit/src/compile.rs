@@ -16,7 +16,7 @@ use crate::ops::{
     Type::{self, I32, I64},
     Width::{W32, W64},
 };
-use crate::{Env, Error, Trap};
+use crate::{Env, Error, Links, Trap};
 
 /// How many slots a frame may have. kwemu's have less than 100, and the stack that
 /// the code runs on is not that large.
@@ -300,10 +300,13 @@ pub struct Compiler {
     traps: [Option<Label>; Trap::ALL.len()],
     /// Returns, after a call that trapped.
     leave: Option<Label>,
+    /// Goes on in other code, after `Asm::pass`.
+    jump: Option<Label>,
     /// How far beyond each base there are accesses that the start checks.
     reach: [u64; BASES],
     memory: u64,
     callee: usize,
+    links: Links,
     work: usize,
 }
 
@@ -328,9 +331,11 @@ impl Compiler {
             frames: Vec::new(),
             traps: [None; Trap::ALL.len()],
             leave: None,
+            jump: None,
             reach: [0; BASES],
             memory: 0,
             callee: 0,
+            links: Links { code: 0, first: 0, count: 0 },
             work: 0,
         }
     }
@@ -347,9 +352,11 @@ impl Compiler {
         self.free_floats = [true; FLOAT_TEMPS.len()];
         self.traps = [None; Trap::ALL.len()];
         self.leave = None;
+        self.jump = None;
         self.reach = [0; BASES];
         self.memory = env.size;
         self.callee = env.call as usize;
+        self.links = env.links;
         self.work = 0;
         let mut frame = self.place_locals()?;
 
@@ -461,6 +468,10 @@ impl Compiler {
     /// The code at the end of the function, and after that.
     fn finish(&mut self, frame: &Frame<Reg>) {
         self.asm.leave(frame);
+        if let Some(jump) = self.jump {
+            self.asm.bind(jump);
+            self.asm.jump_to_code(frame);
+        }
         let leave = match self.leave {
             Some(leave) => leave,
             None if self.traps.iter().any(Option::is_some) => self.asm.label(),
@@ -983,14 +994,8 @@ impl Compiler {
         for (reg, slot) in &self.saved {
             self.asm.store_slot(*slot, Operand::Reg(*reg));
         }
-        let index = self.stack.len() - 1;
-        let first = index - PARAMS;
-        let args = [index, first, first + 1, first + 2, first + 3].map(|i| {
-            let operand = self.operand(&self.stack[i]);
-            // Where those that calls change are now.
-            let saved = self.saved.iter().find(|(reg, _)| operand == Operand::Reg(*reg));
-            saved.map_or(operand, |(_, slot)| Operand::Slot(*slot))
-        });
+        let first = self.stack.len() - 1 - PARAMS;
+        let args = [PARAMS, 0, 1, 2, 3].map(|i| self.saved_operand(first + i));
         let leave = *self.leave.get_or_insert_with(|| self.asm.label());
         self.asm.call(self.callee, self.context, args, leave);
         for (reg, slot) in &self.saved {
@@ -1000,6 +1005,35 @@ impl Compiler {
         let to = self.alloc();
         self.asm.mov(to, Operand::Reg(self.asm.call_result()));
         self.push_reg(Target { reg: to, local: None }, I64, false, ANY);
+    }
+
+    /// The operand on the settled stack, where it is after `saved` was saved.
+    fn saved_operand(&self, index: usize) -> Operand {
+        let operand = self.operand(&self.stack[index]);
+        let saved = self.saved.iter().find(|(reg, _)| operand == Operand::Reg(*reg));
+        saved.map_or(operand, |(_, slot)| Operand::Slot(*slot))
+    }
+
+    /// Goes on in other compiled code, without coming back, or calls the function if it
+    /// is something else. So a chain of blocks takes no more of the stack than one.
+    fn tail_call(&mut self) {
+        self.settle();
+        self.cache = EMPTY;
+        let index = self.stack.len() - 1;
+        let call = self.asm.label();
+        self.asm.find_code(self.operand(&self.stack[index]), self.links, call);
+        for (reg, slot) in &self.saved {
+            if self.stack[index - PARAMS..index].iter().any(|v| self.operand(v) == Operand::Reg(*reg)) {
+                self.asm.store_slot(*slot, Operand::Reg(*reg));
+            }
+        }
+        let args = [0, 1, 2, 3].map(|i| self.saved_operand(index - PARAMS + i));
+        let jump = *self.jump.get_or_insert_with(|| self.asm.label());
+        self.asm.pass(args);
+        self.asm.jump(jump);
+        self.asm.bind(call);
+        self.call();
+        self.branch(self.frames.len() as u32 - 1);
     }
 
     // Memory.
@@ -1393,6 +1427,10 @@ impl Compiler {
                 return Ok(false);
             }
             Op::Call => self.call(),
+            Op::TailCall => {
+                self.tail_call();
+                return Ok(false);
+            }
             Op::Drop => {
                 let value = self.pop();
                 self.release(&value);

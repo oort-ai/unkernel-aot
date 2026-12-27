@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use unkernel_jit::Code;
-use unkernel_kernel::jit::{Block, Compiler, Env};
+use unkernel_kernel::jit::{self, Compiler, Env};
 
 /// Makes a machine's code.
 pub struct Jit {
@@ -43,13 +43,15 @@ pub type Start = fn(Env, Arc<Counts>) -> Option<Box<dyn Compiler>>;
 /// The [`Start`] of [`Jit`]. `None` if this host cannot have one: it forbids making
 /// code.
 pub fn start(env: Env, counts: Arc<Counts>) -> Option<Box<dyn Compiler>> {
-    let env = unkernel_jit::Env { memory: env.memory, size: env.size as u64, call: env.call };
+    let jit::Links { code, first, count } = env.links;
+    let links = unkernel_jit::Links { code, first, count };
+    let env = unkernel_jit::Env { memory: env.memory, size: env.size as u64, call: env.call, links };
     let compiler = unkernel_jit::Compiler::new(env).ok()?;
     Some(Box::new(Jit { compiler, counts }))
 }
 
 impl Compiler for Jit {
-    fn compile(&mut self, module: &[u8]) -> Option<Arc<Block>> {
+    fn compile(&mut self, module: &[u8]) -> Option<jit::Code> {
         // The guest chooses the modules, so one that finds a bug must not end more than
         // this. The compiler starts anew with each.
         let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile(module)));
@@ -61,11 +63,10 @@ impl Compiler for Jit {
         self.counts.bytes.fetch_add(code.size(), Ordering::Relaxed);
         let entry = code.entry();
         let code = InUse { code, counts: self.counts.clone() };
-        let block = Arc::new(Block::default());
-        // SAFETY: the code only accesses the memory of `env`, within its bounds, and
-        // calls its function. It lives as long as `code`. This is the kernel's thread.
-        unsafe { block.set(entry, Box::new(code)) };
-        Some(block)
+        // SAFETY: the code only accesses the memory of `env`, within its bounds, calls its
+        // function, and jumps to what its links have. It lives as long as `code`. This is
+        // the kernel's thread.
+        Some(unsafe { jit::Code::new(entry, Box::new(code)) })
     }
 }
 
@@ -116,11 +117,9 @@ mod tests {
     struct Fake(Entry);
 
     impl Compiler for Fake {
-        fn compile(&mut self, _: &[u8]) -> Option<Arc<Block>> {
-            let block = Arc::new(Block::default());
+        fn compile(&mut self, _: &[u8]) -> Option<jit::Code> {
             // SAFETY: the function stays, and only does what `Entry` allows.
-            unsafe { block.set(self.0, Box::new(())) };
-            Some(block)
+            Some(unsafe { jit::Code::new(self.0, Box::new(())) })
         }
     }
 

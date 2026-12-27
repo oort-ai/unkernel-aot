@@ -6,23 +6,70 @@ use super::*;
 
 const PAGE: usize = 65536;
 
+const NO_LINKS: Links = Links { code: 0, first: 0, count: 0 };
+
 /// What `call` finds at the context's address.
 #[repr(C)]
 struct Context {
     trap: u32,
+    running: *const Entry,
     calls: Vec<(u32, [i64; 4])>,
+}
+
+/// The size of the table.
+const FUNCTIONS: u32 = 11;
+
+/// The indices of `LINKED` in it.
+const FIRST_LINKED: u32 = 8;
+
+/// Functions in the table that are compiled, and go on in each other. The third
+/// parameter is how often, and the fourth decides where. The second one has values in
+/// all registers.
+const LINKED: [&str; 2] = [
+    "(if (i32.or (i64.eqz (local.get 2)) (i64.gt_u (local.get 2) (i64.const 2000000)))
+        (then (return (i64.sub (local.get 0) (local.get 1)))))
+     (i64.store (i32.wrap_i64 (i64.and (local.get 1) (i64.const 0x7fff))) (local.get 0))
+     (return_call_indirect (type 0) (i64.add (local.get 1) (local.get 3)) (local.get 0)
+        (i64.sub (local.get 2) (i64.const 1)) (i64.rotr (local.get 3) (i64.const 1)) (i32.const 9))",
+    "(local i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64)
+     (local.set 4 (i64.load (i32.wrap_i64 (i64.and (local.get 3) (i64.const 0x100ff)))))
+     (local.set 5 (i64.mul (local.get 0) (i64.const 31)))
+     (local.set 6 (i64.xor (local.get 1) (local.get 5)))
+     (local.set 7 (i64.add (local.get 6) (local.get 4)))
+     (local.set 8 (i64.add (local.get 7) (i64.const 5)))
+     (local.set 9 (i64.xor (local.get 8) (local.get 6)))
+     (local.set 10 (i64.add (local.get 9) (local.get 5)))
+     (if (i64.eqz (local.get 2)) (then (return (local.get 10))))
+     (return_call_indirect (type 0) (local.get 7) (local.get 10) (i64.sub (local.get 2) (i64.const 1))
+        (i64.add (local.get 3) (i64.const 0x1000000000)) (i32.add (i32.const 8)
+            (select (i32.wrap_i64 (i64.and (local.get 3) (i64.const 7))) (i32.const 0)
+                (i64.eqz (i64.and (local.get 3) (i64.const 0x3f000000000))))))",
+];
+
+/// What of `LINKED` the module could go on in. Most tests have no use for them, and they
+/// take time.
+fn linked(module: &[u8]) -> &'static [&'static str] {
+    // The opcode of `return_call_indirect`, or something else.
+    if module.contains(&0x13) { &LINKED } else { &[] }
 }
 
 /// Function 0 of the table traps, and the others compute something.
 unsafe extern "C" fn call(context: *mut u32, index: u32, a: i64, b: i64, c: i64, d: i64) -> i64 {
     // SAFETY: `run` passes a `Context`.
     let context = unsafe { &mut *context.cast::<Context>() };
+    if index >= FUNCTIONS {
+        context.trap = OUTSIDE;
+        return 0;
+    }
     context.calls.push((index, [a, b, c, d]));
     if index == 0 {
         context.trap = 99;
     }
     callee(index, [a, b, c, d])
 }
+
+/// The trap for an index that is not in the table.
+const OUTSIDE: u32 = 98;
 
 fn callee(index: u32, args: [i64; 4]) -> i64 {
     args.iter().fold(i64::from(index), |sum, arg| sum.wrapping_mul(31).wrapping_add(*arg))
@@ -36,17 +83,44 @@ struct Outcome {
 }
 
 fn try_compile(module: &[u8], memory: &mut [u8]) -> Result<Code, Error> {
-    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call };
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call, links: NO_LINKS };
     Compiler::new(env).unwrap().compile(module)
 }
 
-/// For this processor, and for the oldest one of its kind, which cannot do all.
-fn compile_twice(module: &[u8], memory: &mut [u8]) -> Result<Vec<Code>, Error> {
-    let mut codes = vec![try_compile(module, memory)?];
-    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call };
+/// Code that finds `LINKED`, and one function that is not compiled after them.
+struct Linked {
+    code: Code,
+    others: Vec<(Code, Box<Entry>)>,
+    _links: Box<[*const Entry; 3]>,
+}
+
+fn compile_linked(module: &[u8], memory: &mut [u8], features: arch::Features) -> Result<Linked, Error> {
+    let mut links = Box::new([std::ptr::null(); 3]);
+    let env = Env {
+        memory: memory.as_mut_ptr() as usize,
+        size: memory.len() as u64,
+        call,
+        links: Links { code: links.as_ptr() as usize, first: FIRST_LINKED, count: links.len() as u32 },
+    };
     let mut compiler = Compiler::new(env).unwrap();
-    compiler.compiler = compile::Compiler::new(arch::Features::least());
-    match compiler.compile(module) {
+    compiler.compiler = compile::Compiler::new(features);
+    let code = compiler.compile(module)?;
+    let compile = |body: &&str| {
+        let code = compiler.compile(&self::module(body)).unwrap();
+        let entry = Box::new(code.entry());
+        (code, entry)
+    };
+    let others: Vec<_> = linked(module).iter().map(compile).collect();
+    for (link, (_, entry)) in links.iter_mut().zip(&others) {
+        *link = &raw const **entry;
+    }
+    Ok(Linked { code, others, _links: links })
+}
+
+/// For this processor, and for the oldest one of its kind, which cannot do all.
+fn compile_twice(module: &[u8], memory: &mut [u8]) -> Result<Vec<Linked>, Error> {
+    let mut codes = vec![compile_linked(module, memory, arch::Features::detect())?];
+    match compile_linked(module, memory, arch::Features::least()) {
         Ok(code) => codes.push(code),
         Err(Error::Unsupported(what)) => assert!(what.contains("this processor"), "{what}"),
         Err(e) => return Err(e),
@@ -55,24 +129,29 @@ fn compile_twice(module: &[u8], memory: &mut [u8]) -> Result<Vec<Code>, Error> {
 }
 
 fn run(code: &Code, args: [i64; 4]) -> Outcome {
-    let mut context = Context { trap: 0, calls: Vec::new() };
+    run_in(&mut Context { trap: 0, running: std::ptr::null(), calls: Vec::new() }, code, args)
+}
+
+fn run_in(context: &mut Context, code: &Code, args: [i64; 4]) -> Outcome {
     let [a, b, c, d] = args;
     // SAFETY: the memory is that of the caller, who has it borrowed.
-    let result = unsafe { code.entry()((&raw mut context).cast(), a, b, c, d) };
-    Outcome { result: if context.trap == 0 { Ok(result) } else { Err(context.trap) }, calls: context.calls }
+    let result = unsafe { code.entry()((&raw mut *context).cast(), a, b, c, d) };
+    let calls = std::mem::take(&mut context.calls);
+    Outcome { result: if context.trap == 0 { Ok(result) } else { Err(context.trap) }, calls }
 }
 
 fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
     type Calls = Vec<(u32, [i64; 4])>;
     let engine = wasmi::Engine::default();
+    let linked = linked(module);
     let module = wasmi::Module::new(&engine, module).unwrap();
     let mut store = wasmi::Store::new(&engine, Calls::new());
     let pages = (memory.len() / PAGE) as u32;
     let wasm_memory = wasmi::Memory::new(&mut store, wasmi::MemoryType::new(pages, Some(pages))).unwrap();
     wasm_memory.data_mut(&mut store).copy_from_slice(memory);
-    let ty = wasmi::TableType::new(wasmi::RefType::Func, 8, None);
+    let ty = wasmi::TableType::new(wasmi::RefType::Func, FUNCTIONS, None);
     let table = wasmi::Table::new(&mut store, ty, wasmi::Ref::Func(wasmi::Nullable::Null)).unwrap();
-    for index in 0..8 {
+    for index in 0..FUNCTIONS {
         let f = move |mut caller: wasmi::Caller<'_, Calls>, a: i64, b: i64, c: i64, d: i64| {
             caller.data_mut().push((index, [a, b, c, d]));
             if index == 0 { Err(wasmi::Error::new("called 0")) } else { Ok(callee(index, [a, b, c, d])) }
@@ -82,6 +161,12 @@ fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
     }
     let mut linker = wasmi::Linker::new(&engine);
     linker.define("env", "memory", wasm_memory).unwrap().define("env", "table", table).unwrap();
+    for (index, body) in (FIRST_LINKED..).zip(linked) {
+        let module = wasmi::Module::new(&engine, self::module(body)).unwrap();
+        let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+        let f = instance.get_func(&store, "f").unwrap();
+        table.set(&mut store, index.into(), wasmi::Ref::Func(f.into())).unwrap();
+    }
     let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
     let f = instance.get_typed_func::<(i64, i64, i64, i64), i64>(&store, "f").unwrap();
     let result = f.call(&mut store, args.into()).map_err(|e| match e.as_trap_code() {
@@ -91,6 +176,7 @@ fn interpret(module: &[u8], memory: &mut [u8], args: [i64; 4]) -> Outcome {
         Some(wasmi::TrapCode::IntegerOverflow | wasmi::TrapCode::BadConversionToInteger) => {
             Trap::Overflow as u32
         }
+        Some(wasmi::TrapCode::TableOutOfBounds) => OUTSIDE,
         None => 99,
         other => panic!("{other:?}"),
     });
@@ -117,7 +203,7 @@ fn check(body: &str, args: [i64; 4]) -> Outcome {
     let codes = compile_twice(&module, &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
     for code in codes {
         memory.copy_from_slice(&before);
-        let outcome = run(&code, args);
+        let outcome = run(&code.code, args);
         assert_eq!(outcome, expected, "{args:?}\n{body}");
         assert!(memory == expected_memory, "memory differs: {args:?}\n{body}");
     }
@@ -208,7 +294,7 @@ fn check_all(functions: &[String], values: &[i64]) {
                 let args = [*a, *b, 0, 0];
                 let expected = interpret(&module, &mut [], args);
                 for code in &codes {
-                    assert_eq!(run(code, args), expected, "{args:x?}\n{body}");
+                    assert_eq!(run(&code.code, args), expected, "{args:x?}\n{body}");
                 }
             }
         }
@@ -538,6 +624,63 @@ fn calls() {
     assert_eq!(check(body, [1, 2, 0, 0]).result, Err(99));
 }
 
+/// Code that goes on in other code.
+#[test]
+fn tail_calls() {
+    // To what is compiled, not compiled, not there, and traps.
+    let body = "(i64.store (i32.const 8) (local.get 3))
+                (return_call_indirect (type 0) (local.get 1) (local.get 0) (i64.const 5) (local.get 2)
+                    (i32.wrap_i64 (local.get 3)))";
+    for index in [0, 1, 7, 8, 9, 10, 11, 1000, -1, i64::MIN | 8] {
+        for d in [0, 1, 2, 0x100ff] {
+            check(body, [11, 22, d, index]);
+        }
+    }
+    let results = [8, 0, 11].map(|index| check(body, [11, 22, 0, index]).result);
+    assert!(results[0].is_ok());
+    assert_eq!(results[1..], [Err(99), Err(OUTSIDE)]);
+    // From within blocks, with values on the stack, and with arguments in places where
+    // others go. A value of all registers has to survive in the caller, `run`.
+    for order in ["0 1 2 3", "3 2 1 0", "1 2 3 0", "2 2 0 1", "4 5 6 7"] {
+        let gets: String = order.split(' ').map(|i| format!("local.get {i} ")).collect();
+        for (locals, uses) in [crowd(8), Default::default()] {
+            let body = format!(
+                "(local i64 i64 i64 i64) (local{locals}) {uses}
+                 local.get 0 i64.const 3 i64.mul local.set 4 local.get 1 local.set 5
+                 i64.const 7 local.set 6 local.get 3 local.set 7
+                 local.get 1 local.get 2 i64.add
+                 block local.get 3 i32.wrap_i64 br_if 0
+                     i64.const 9 {gets} i32.const 9 return_call_indirect (type 0) end
+                 {gets} local.get 3 i32.wrap_i64 return_call_indirect (type 0)"
+            );
+            for d in 0..11 {
+                check(&body, [100, 200, 30, d]);
+            }
+        }
+    }
+}
+
+/// Going on in other code does not take more of the stack each time, and leaves behind
+/// what is running.
+#[test]
+fn long_chains() {
+    let start = "(return_call_indirect (type 0) (local.get 0) (local.get 1) (local.get 2) (local.get 3)
+                    (i32.const 8))";
+    // Traps, returns in the first and the second one, or in one that is not compiled.
+    for d in [0x100ff, 0, 0x2000000000] {
+        for turns in [3, 4, 1_000_000] {
+            check(start, [1, 2, turns, d]);
+        }
+    }
+    let mut memory = vec![0; PAGE];
+    let linked = compile_linked(&module(start), &mut memory, arch::Features::detect()).unwrap();
+    for turns in [0, 1, 2, 3] {
+        let mut context = Context { trap: 0, running: std::ptr::null(), calls: Vec::new() };
+        assert!(run_in(&mut context, &linked.code, [1, 2, turns, 0]).result.is_ok());
+        assert_eq!(context.running, &raw const *linked.others[turns as usize % 2].1);
+    }
+}
+
 /// Hundreds of values, so that the frame is larger than a page.
 #[test]
 fn large_frames() {
@@ -584,12 +727,14 @@ fn refuses_other_modules() {
         let result = try_compile(&module(body), &mut []);
         assert!(matches!(result, Err(Error::Unsupported(_))), "{body}: {:?}", result.err());
     }
-    // `call_indirect` of another type than `f`'s.
-    let other = format!(
-        "(module {ty} (type $t (func (result i64))) {memory} {table}
-         (func (export \"f\") (type 0) (call_indirect (type $t) (i32.const 1))))"
-    );
-    assert!(matches!(try_compile(&wat::parse_str(other).unwrap(), &mut []), Err(Error::Unsupported(_))));
+    // Calls of another type than `f`'s.
+    for call in ["call_indirect", "return_call_indirect"] {
+        let other = format!(
+            "(module {ty} (type $t (func (result i64))) {memory} {table}
+             (func (export \"f\") (type 0) ({call} (type $t) (i32.const 1))))"
+        );
+        assert!(matches!(try_compile(&wat::parse_str(other).unwrap(), &mut []), Err(Error::Unsupported(_))));
+    }
 
     let valid = module("(local.get 0)");
     assert!(try_compile(&valid, &mut []).is_ok());
@@ -690,7 +835,7 @@ impl Random {
     fn statements(&mut self, depth: u32, assignable: u64) -> String {
         let mut out = String::new();
         for _ in 0..1 + self.below(4) {
-            match self.below(if depth == 0 { 4 } else { 9 }) {
+            match self.below(if depth == 0 { 4 } else { 10 }) {
                 0 | 1 => {
                     let local = assignable + self.below(7 - assignable);
                     write!(out, "(local.set {local} {})", self.int(2))
@@ -726,6 +871,16 @@ impl Random {
                     self.int(1),
                     self.statements(depth - 1, assignable),
                     self.statements(depth - 1, assignable)
+                ),
+                8 => write!(
+                    out,
+                    "(if {} (then (return_call_indirect (type 0) {} {} (i64.and {} (i64.const 31)) {} (i32.const {}))))",
+                    self.condition(1),
+                    self.int(1),
+                    self.int(1),
+                    self.int(1),
+                    self.int(1),
+                    1 + self.below(FUNCTIONS.into())
                 ),
                 _ => write!(
                     out,
@@ -855,7 +1010,7 @@ fn long_jumps() {
 #[test]
 fn room_is_used_again() {
     let mut memory = [0u8; 0];
-    let env = Env { memory: memory.as_mut_ptr() as usize, size: 0, call };
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: 0, call, links: NO_LINKS };
     let mut compiler = Compiler::new(env).unwrap();
     const SIZE: usize = 1 << 20;
     compiler.arena = Arena::new(SIZE).unwrap();

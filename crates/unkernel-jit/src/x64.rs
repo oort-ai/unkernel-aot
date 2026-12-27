@@ -9,7 +9,7 @@ use crate::ops::{
     Address, Alu, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
     Width::{self, W32, W64},
 };
-use crate::{Error, Trap};
+use crate::{Error, Links, Trap};
 
 pub type Operand = crate::ops::Operand<Reg>;
 use crate::ops::Operand::{Imm, Slot};
@@ -972,6 +972,43 @@ impl Asm {
         self.jump_on(cc::NE, leave);
     }
 
+    /// Finds the code of the function at `index`, for `jump_to_code`. Jumps to `other` if
+    /// it is not compiled.
+    pub fn find_code(&mut self, index: Operand, links: Links, other: Label) {
+        self.mov_width(W32, RAX, index);
+        self.with_imm(false, 5, Place::Reg(RAX), links.first as i32);
+        self.with_imm(false, 7, Place::Reg(RAX), links.count as i32);
+        self.jump_on(cc::AE, other);
+        self.mov(RCX, Imm(links.code as i64));
+        let code = Place::Mem { base: RCX, index: Some(RAX), scale: 8, offset: 0 };
+        self.op(NONE, true, 0x8b, RAX.0, code, false);
+        self.op(NONE, true, 0x85, RAX.0, Place::Reg(RAX), false);
+        self.jump_on(cc::E, other);
+    }
+
+    /// After `find_code`, puts `args` where `jump_to_code` expects them. None is in a
+    /// register that a call can change. `TEMPS` are not in use any more.
+    pub fn pass(&mut self, args: [Operand; 4]) {
+        // On Windows, the last one goes to the stack, but not yet.
+        let registers = if WINDOWS { [RDX, R8, R9, R10] } else { [RSI, RDX, RCX, R8] };
+        for (to, arg) in registers.into_iter().zip(args) {
+            self.mov(to, arg);
+        }
+    }
+
+    /// Ends the function by going on in the code that `find_code` found.
+    pub fn jump_to_code(&mut self, frame: &Frame<Reg>) {
+        let context = if WINDOWS { RCX } else { RDI };
+        self.mov(context, Slot(frame.context));
+        let running = Place::Mem { base: context, index: None, scale: 1, offset: 8 };
+        self.op(NONE, true, 0x89, RAX.0, running, false);
+        if WINDOWS {
+            self.store_slot(Self::last_param(frame), Operand::Reg(R10));
+        }
+        self.restore(frame);
+        self.op(NONE, false, 0xff, 4, Place::Mem { base: RAX, index: None, scale: 1, offset: 0 }, false);
+    }
+
     /// Until something else is done, other than loading from slots.
     pub fn call_result(&self) -> Reg {
         RAX
@@ -995,12 +1032,23 @@ impl Asm {
     /// Returns the first of `TEMPS`.
     pub fn leave(&mut self, frame: &Frame<Reg>) {
         self.mov(RAX, Operand::Reg(TEMPS[0]));
+        self.restore(frame);
+        self.code.push(0xc3);
+    }
+
+    /// Gives the caller its registers and its stack.
+    fn restore(&mut self, frame: &Frame<Reg>) {
         self.with_imm(true, 0, Place::Reg(RSP), Self::frame_size(frame));
         self.push_pop(0x58, MEMORY);
         for reg in frame.saved.iter().rev() {
             self.push_pop(0x58, *reg);
         }
-        self.code.push(0xc3);
+    }
+
+    /// On Windows: the slot of the last parameter. It is above the frame, what was saved,
+    /// the address to return to, and the places of the four arguments in registers.
+    fn last_param(frame: &Frame<Reg>) -> u32 {
+        (Self::frame_size(frame) / 8) as u32 + frame.saved.len() as u32 + 1 + 5
     }
 
     fn push_pop(&mut self, opcode: u8, reg: Reg) {
@@ -1034,9 +1082,7 @@ impl Asm {
         self.with_imm(true, 5, Place::Reg(RSP), size);
         self.store_slot(frame.context, Operand::Reg(context));
         if WINDOWS {
-            // Above the frame, what was saved, the address to return to, and the places
-            // of four arguments.
-            self.mov(RAX, Slot((size / 8) as u32 + frame.saved.len() as u32 + 1 + 5));
+            self.mov(RAX, Slot(Self::last_param(frame)));
         }
         // The first can be on its way to a place that another one is in.
         let first = if WINDOWS { a } else { R11 };

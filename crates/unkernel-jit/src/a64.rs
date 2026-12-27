@@ -9,7 +9,7 @@ use crate::ops::{
     Address, Alu, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
     Width::{self, W32, W64},
 };
-use crate::{Error, Trap};
+use crate::{Error, Links, Trap};
 
 pub type Operand = crate::ops::Operand<Reg>;
 
@@ -42,6 +42,8 @@ const F1: FloatReg = FloatReg(17);
 
 /// For the operand stack. The first one takes the result of a block. Calls change them.
 pub const TEMPS: [Reg; 6] = [x(9), x(10), x(11), x(12), x(13), x(14)];
+/// What `Asm::find_code` finds: one of them, as they are not in use by then.
+const CODE: Reg = TEMPS[5];
 pub const FLOAT_TEMPS: [FloatReg; 4] = [FloatReg(18), FloatReg(19), FloatReg(20), FloatReg(21)];
 /// For locals.
 pub const LOCALS: [Reg; 17] = [
@@ -753,6 +755,38 @@ impl Asm {
         self.jump_on(cc::NE, leave);
     }
 
+    /// Finds the code of the function at `index`, for `jump_to_code`. Jumps to `other` if
+    /// it is not compiled.
+    pub fn find_code(&mut self, index: Operand, links: Links, other: Label) {
+        self.alu(Alu::Sub, W32, CODE, index, Imm(links.first.into()));
+        self.compare(W32, Operand::Reg(CODE), Imm(links.count.into()));
+        self.jump_on(cc::HS, other);
+        self.constant(T0, links.code as u64);
+        // `ldr code, [x16, code, uxtw #3]`
+        self.rrr(0xf860_5800, CODE, T0, CODE);
+        self.compare(W64, Operand::Reg(CODE), Imm(0));
+        self.jump_on(cc::EQ, other);
+    }
+
+    /// After `find_code`, puts `args` where `jump_to_code` expects them. None is in a
+    /// register that a call can change. `TEMPS` are not in use any more.
+    pub fn pass(&mut self, args: [Operand; 4]) {
+        for (i, arg) in args.into_iter().enumerate() {
+            self.mov(x(i as u8 + 1), arg);
+        }
+    }
+
+    /// Ends the function by going on in the code that `find_code` found.
+    pub fn jump_to_code(&mut self, frame: &Frame<Reg>) {
+        self.mov(X0, Slot(frame.context));
+        // `str code, [x0, #8]`
+        self.rr(0xf900_0400, CODE, X0);
+        self.restore(frame);
+        // `ldr x16, [code]`, `br x16`
+        self.rr(0xf940_0000, T0, CODE);
+        self.put(0xd61f_0000 | u32::from(T0.0) << 5);
+    }
+
     /// Until something else is done, other than loading from slots.
     pub fn call_result(&self) -> Reg {
         X0
@@ -789,11 +823,16 @@ impl Asm {
     /// Returns the first of `TEMPS`.
     pub fn leave(&mut self, frame: &Frame<Reg>) {
         self.mov(X0, Operand::Reg(TEMPS[0]));
+        self.restore(frame);
+        self.put(0xd65f_03c0);
+    }
+
+    /// Gives the caller its registers and its stack.
+    fn restore(&mut self, frame: &Frame<Reg>) {
         self.add_constant(W64, SP, SP, Self::frame_size(frame).into());
         for pair in Self::pairs(frame).into_iter().rev() {
             self.pair(0xa8c1_0000, pair);
         }
-        self.put(0xd65f_03c0);
     }
 
     /// The start of the function, which goes on at `body`.

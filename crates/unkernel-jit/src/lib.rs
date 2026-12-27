@@ -8,13 +8,16 @@
 //!
 //! The modules come out of the guest's memory, so they are **not trusted**. Each
 //! is validated, and the code made from it can read and write the guest's memory
-//! and call `Env::call`, and nothing else.
+//! call `Env::call`, and jump to the code in `Env::links`, and nothing else.
 //!
 //! ```text
 //! (import "env" "memory" (memory 0))
 //! (import "env" "table" (table 0 funcref))
 //! (func (export "f") (param i64 i64 i64 i64) (result i64) ...)
 //! ```
+//!
+//! They call functions of the table, or end by doing so. If such a function is compiled
+//! as well, [`Links`] has it, and the code jumps there.
 
 #[cfg(target_arch = "aarch64")]
 #[path = "a64.rs"]
@@ -37,10 +40,9 @@ use arena::{Arena, Region};
 /// time and memory that one takes.
 pub const MAX_MODULE: usize = 64 << 10;
 
-/// The signature of compiled code: a context, which starts with a `u32` that the
-/// caller sets to 0, and the arguments of `f`.
+/// The signature of compiled code: a context, and the arguments of `f`.
 ///
-/// If the `u32` is not 0 afterwards, the code trapped, and the result means
+/// The context starts with a `u32` that the caller sets to 0. If it is not 0 afterwards, the code trapped, and the result means
 /// nothing. It is then a [`Trap`], or what [`Env::call`] put there.
 ///
 /// Code that needs the memory at a bounded distance from its first two arguments
@@ -53,6 +55,22 @@ pub type Entry = unsafe extern "C" fn(context: *mut u32, i64, i64, i64, i64) -> 
 /// argument. To trap, it sets the context's `u32`.
 pub type Call = unsafe extern "C" fn(context: *mut u32, index: u32, i64, i64, i64, i64) -> i64;
 
+/// Compiled code that other code can jump to, with `return_call_indirect`. That goes
+/// through [`Env::call`] for all other functions of the table.
+#[derive(Clone, Copy)]
+pub struct Links {
+    /// The address of an array of pointers. Each is null, or points to something that
+    /// starts with an [`Entry`]. They can change while no compiled code runs, or in what
+    /// it calls.
+    ///
+    /// Code that jumps writes the pointer 8 bytes into its context, so that the caller
+    /// can tell what is running. The caller puts the one of the code that it calls there.
+    pub code: usize,
+    /// The index in the table of the first one.
+    pub first: u32,
+    pub count: u32,
+}
+
 /// What compiled code can reach.
 #[derive(Clone, Copy)]
 pub struct Env {
@@ -61,6 +79,7 @@ pub struct Env {
     /// Its size in bytes, at most 4 GiB.
     pub size: u64,
     pub call: Call,
+    pub links: Links,
 }
 
 /// Why compiled code stopped.
@@ -120,8 +139,8 @@ pub struct Code {
 }
 
 impl Code {
-    /// To call it, the memory and the function of the compiler's [`Env`] have to be
-    /// there still, and so does this `Code`, until it returns.
+    /// To call it, what the compiler's [`Env`] names has to be there still, and so does
+    /// this `Code`, until it returns or jumps to another one.
     ///
     /// Only the thread that the [`Compiler`] is used on may call it: others need not
     /// see the code yet, and some hosts cannot run any while one compiles.

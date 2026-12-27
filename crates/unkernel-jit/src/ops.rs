@@ -203,6 +203,8 @@ pub enum Op {
     Return,
     /// `call_indirect` of a function like `f`.
     Call,
+    /// The same, and returns its result.
+    TailCall,
     Drop,
     Select,
     LocalGet(u32),

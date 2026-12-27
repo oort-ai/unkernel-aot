@@ -3,16 +3,13 @@
 //! The kernel's emulator, kwemu, interprets AArch64 programs. For a block of code
 //! that runs often, it emits a WebAssembly module, and asks the host to compile it
 //! into one of [`COUNT`] slots. How is the business of a [`Compiler`]; this is what
-//! calls the result, and what the result calls.
-//!
-//! Compiling need not be done when [`Compiler::compile`] returns. Until then, the
-//! kernel's own function in the slot runs, which makes kwemu interpret the block.
+//! calls the result, and what the result calls. While a slot has no code, the kernel's
+//! own function in it runs, which makes kwemu interpret the block.
 
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
 
 use crate::kernel::{Imports, Instance};
 use crate::{Host, Trap};
@@ -23,13 +20,26 @@ include!(concat!(env!("OUT_DIR"), "/jit_slots.rs"));
 /// function.
 ///
 /// The context starts with a `u32`, which is 0. If the code has to stop, it writes a
-/// code of [`trap_of`] there and returns.
+/// code of [`trap_of`] there and returns. Code can go on in that of another slot, as
+/// [`Links`] says.
 pub type Entry = unsafe extern "C" fn(context: *mut u32, i64, i64, i64, i64) -> i64;
 
 /// Calls the function at an index of the kernel's table. If the `u32` at the
 /// context's address is not 0 after that, the code that called has to return at
 /// once.
 pub type Call = unsafe extern "C" fn(context: *mut u32, index: u32, i64, i64, i64, i64) -> i64;
+
+/// Where compiled code finds that of other slots, to jump to it. Before that, it writes
+/// the pointer 8 bytes into the context.
+#[derive(Clone, Copy)]
+pub struct Links {
+    /// The address of [`COUNT`] pointers. Each is null, or points to an [`Entry`].
+    /// They only change in calls of [`Env::call`].
+    pub code: usize,
+    /// The index of the first one in the kernel's table.
+    pub first: u32,
+    pub count: u32,
+}
 
 /// What compiled code uses. It stays valid until the kernel is dropped.
 #[derive(Clone, Copy)]
@@ -38,34 +48,31 @@ pub struct Env {
     pub memory: usize,
     pub size: usize,
     pub call: Call,
+    pub links: Links,
 }
 
 pub trait Compiler {
     /// Takes a module that kwemu emitted. It comes from the guest's memory: do not
     /// trust it. `None` refuses it, and kwemu then goes on without, for a while.
-    fn compile(&mut self, module: &[u8]) -> Option<Arc<Block>>;
+    fn compile(&mut self, module: &[u8]) -> Option<Code>;
 }
 
-/// The place for the code of a module.
-#[derive(Default)]
-pub struct Block(OnceLock<Code>);
-
-struct Code {
+/// The code of a module.
+pub struct Code {
     entry: Entry,
-    _owner: Box<dyn Any + Send + Sync>,
+    owner: Box<dyn Any>,
 }
 
-impl Block {
-    /// Makes the kernel use the code from now on. It stays until the kernel does not
-    /// need it any more, and `owner` is dropped after that.
+impl Code {
+    /// The kernel drops `owner` when it does not need the code any more.
     ///
     /// # Safety
     ///
     /// Until `owner` is dropped, `entry` must be a function that is sound to call
     /// with any arguments, on the kernel's thread, while what the [`Env`] names is
     /// valid.
-    pub unsafe fn set(&self, entry: Entry, owner: Box<dyn Any + Send + Sync>) {
-        let _ = self.0.set(Code { entry, _owner: owner });
+    pub unsafe fn new(entry: Entry, owner: Box<dyn Any>) -> Self {
+        Self { entry, owner }
     }
 }
 
@@ -82,18 +89,21 @@ fn trap_of(code: u32) -> Trap {
 /// In the context: the function that the code called panicked.
 const PANICKED: u32 = u32::MAX;
 
-/// A block in use.
+/// Code in use. Compiled code knows that this starts with the entry.
+#[repr(C)]
 pub struct Slot {
-    block: Arc<Block>,
-    /// The calls of it that have not returned. A task can sleep in one, while others
+    entry: Entry,
+    /// The calls out of it that have not returned. A task can sleep in one, while others
     /// go on, and kwemu gives the slot to other code.
     calls: Cell<u32>,
+    _owner: Box<dyn Any>,
 }
 
 pub(crate) struct Jit {
     /// Until the kernel asks.
     compiler: Option<Option<Box<dyn Compiler>>>,
-    slots: Box<[Option<Box<Slot>>]>,
+    /// In the order of the kernel's table. `None` is a null pointer to compiled code.
+    slots: Box<[Option<Box<Slot>>; COUNT]>,
     /// Out of use, but some call has not returned, or had not when we last looked.
     /// They are freed at the latest with the kernel, after all tasks: a task that is
     /// abandoned in a call never returns from it.
@@ -103,7 +113,7 @@ pub(crate) struct Jit {
 
 impl Default for Jit {
     fn default() -> Self {
-        Self { compiler: None, slots: (0..COUNT).map(|_| None).collect(), retired: Vec::new() }
+        Self { compiler: None, slots: Box::new([const { None }; COUNT]), retired: Vec::new() }
     }
 }
 
@@ -115,10 +125,12 @@ impl Jit {
     }
 }
 
+/// The index of the first slot in the kernel's table, where the last function is.
+const FIRST_SLOT: u32 = SUM - (FIRST + COUNT as u32 - 1);
+
 /// The index in `Jit::slots`, from one in the kernel's table.
 fn slot_index(slot: i32) -> Option<usize> {
-    let function = SUM.checked_sub(slot as u32)?;
-    function.checked_sub(FIRST).map(|i| i as usize).filter(|i| *i < COUNT)
+    (slot as u32).checked_sub(FIRST_SLOT).map(|i| i as usize).filter(|i| *i < COUNT)
 }
 
 /// The imports of kwemu.
@@ -128,27 +140,32 @@ impl Host {
         // The memory has 32-bit addresses. That is not a wish: the kernel is built so.
         const MEMORY32: i32 = 2;
         const TABLE: i32 = 16;
-        // Not SIMD, tail calls, and some more, which make better code.
+        const TAIL_CALLS: i32 = 128;
+        // Blocks jump to others, with those.
+        const CHAINS: i32 = 512;
+        // Not SIMD, and some more, which make better code.
 
-        let env = Env { memory: self.memory.as_ptr() as usize, size: self.memory.len(), call: call::<Host> };
+        let links = Links { code: self.jit.slots.as_ptr() as usize, first: FIRST_SLOT, count: COUNT as u32 };
+        let env =
+            Env { memory: self.memory.as_ptr() as usize, size: self.memory.len(), call: call::<Host>, links };
         let calls = &mut self.calls;
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
-        if compiler.is_some() { AVAILABLE | MEMORY32 | TABLE } else { 0 }
+        if compiler.is_some() { AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS } else { 0 }
     }
 
     /// Returns how slow compiling is, from 0 to 2, or -1 if there will be no code.
     /// kwemu tries more or less hot blocks accordingly.
     pub(crate) fn jit_compile(&mut self, module: i64, len: i64, slot: i32) -> i32 {
         const NORMAL: i32 = 1;
-        let block = || {
+        let code = || {
             let compiler = self.jit.compiler.as_mut()?.as_mut()?;
             let start = usize::try_from(module).ok()?;
             let end = start.checked_add(usize::try_from(len).ok()?)?;
             Some((slot_index(slot)?, compiler.compile(self.memory.get(start..end)?)?))
         };
-        match { block }() {
-            Some((index, block)) => {
-                self.jit.replace(index, Some(Box::new(Slot { block, calls: Cell::new(0) })));
+        match { code }() {
+            Some((index, Code { entry, owner })) => {
+                self.jit.replace(index, Some(Box::new(Slot { entry, calls: Cell::new(0), _owner: owner })));
                 NORMAL
             }
             None => -1,
@@ -161,20 +178,22 @@ impl Host {
         }
     }
 
-    /// The code that replaces the kernel's function `f`, if it is there already. The
-    /// slot does not move, and lives until the next call into the kernel, or longer
-    /// if it has calls.
+    /// The code that replaces the kernel's function `f`, if there is any. The slot does
+    /// not move, and lives until the next call into the kernel, or longer if it has
+    /// calls.
     #[inline(always)]
     pub(crate) fn compiled_code(&self, f: u32) -> Option<NonNull<Slot>> {
-        let slot = self.jit.slots.get(f.wrapping_sub(FIRST) as usize)?.as_ref()?;
-        slot.block.0.get().map(|_| NonNull::from(&**slot))
+        let slot = SUM.wrapping_sub(f).wrapping_sub(FIRST_SLOT);
+        self.jit.slots.get(slot as usize)?.as_deref().map(NonNull::from)
     }
 }
 
-/// Starts with the `u32` of [`Entry`].
+/// Starts with the `u32` of [`Entry`], and has the pointer of [`Links`] at 8.
 #[repr(C)]
 struct Context<H: Imports> {
     trap: u32,
+    /// What is running.
+    slot: NonNull<Slot>,
     instance: *mut Instance<H>,
     panic: Option<Box<dyn Any + Send>>,
 }
@@ -186,16 +205,12 @@ pub(crate) fn enter<H: Imports>(
     slot: NonNull<Slot>,
     [a, b, c, d]: [i64; 4],
 ) -> i64 {
-    let mut context = Context { trap: 0, instance, panic: None };
-    // SAFETY: it is there still, and `Jit` keeps it while `calls` is not 0. Once the
-    // call returned, nothing uses it.
-    let slot = unsafe { slot.as_ref() };
-    let Some(code) = slot.block.0.get() else { unreachable!("`compiled_code` saw it") };
-    slot.calls.set(slot.calls.get() + 1);
-    // SAFETY: `Block::set` promises that this is sound. It does not unwind: `call`
-    // catches panics. The instance is only used through the context meanwhile.
-    let result = unsafe { (code.entry)((&raw mut context).cast(), a, b, c, d) };
-    slot.calls.set(slot.calls.get() - 1);
+    let mut context = Context { trap: 0, slot, instance, panic: None };
+    // SAFETY: the slot is there still, and only `call` can change that, which sees to
+    // it that `Jit` keeps the one that is running. `Code::new` promises that the rest is
+    // sound. It does not unwind: `call` catches panics. The instance is only used
+    // through the context meanwhile.
+    let result = unsafe { (slot.as_ref().entry)((&raw mut context).cast(), a, b, c, d) };
     if context.trap != 0 {
         stop(context.trap, context.panic.take());
     }
@@ -214,7 +229,12 @@ unsafe extern "C" fn call<H: Imports>(context: *mut u32, index: u32, a: i64, b: 
     let context = unsafe { &mut *context.cast::<Context<H>>() };
     // SAFETY: `enter` has it borrowed, and does not use it now.
     let instance = unsafe { &mut *context.instance };
-    match catch_unwind(AssertUnwindSafe(|| instance.call_slot(index, a, b, c, d))) {
+    // SAFETY: the code of this slot called, and until `calls` is 0 again, it stays.
+    let slot = unsafe { context.slot.as_ref() };
+    slot.calls.set(slot.calls.get() + 1);
+    let result = catch_unwind(AssertUnwindSafe(|| instance.call_slot(index, a, b, c, d)));
+    slot.calls.set(slot.calls.get() - 1);
+    match result {
         Ok(result) => result,
         Err(panic) => {
             context.trap = PANICKED;

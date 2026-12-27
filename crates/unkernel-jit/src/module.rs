@@ -14,8 +14,10 @@ use crate::ops::{
 use crate::{Error, MAX_MODULE};
 
 /// Integers, floats, and what [`supported`] knows beyond WebAssembly 1.0.
-const FEATURES: WasmFeatures =
-    WasmFeatures::WASM1.union(WasmFeatures::SIGN_EXTENSION).union(WasmFeatures::SATURATING_FLOAT_TO_INT);
+const FEATURES: WasmFeatures = WasmFeatures::WASM1
+    .union(WasmFeatures::SIGN_EXTENSION)
+    .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
+    .union(WasmFeatures::TAIL_CALL);
 
 /// Validates modules.
 #[derive(Default)]
@@ -237,6 +239,7 @@ fn supported(op: &Operator, scan: &mut Scan) -> Result<Op, Error> {
         }
         Return => Op::Return,
         CallIndirect { type_index: 0, table_index: 0 } => Op::Call,
+        ReturnCallIndirect { type_index: 0, table_index: 0 } => Op::TailCall,
         Drop => Op::Drop,
         Select => Op::Select,
         LocalGet { local_index } => Op::LocalGet(*local_index),

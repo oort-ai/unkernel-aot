@@ -123,11 +123,17 @@ which knows nothing of the kernel, and uses `wasmparser` for validation only.
   returns what the kernel's own function in the slot does, which makes kwemu interpret
   the block. An address in a local that was checked is not checked again until the
   local changes.
+- **Blocks go on in each other.** At its end, a block looks up the next one, and if that is
+  compiled, returns what it does (`return_call_indirect`). We give up the frame and
+  jump, so the length of a chain does not matter. Otherwise each step would go back to
+  kwemu. The index of the slot comes out of the guest's memory: it is checked, and then
+  used in an array of the host. Slots without code are called, as before.
 - **Traps do not unwind compiled code**, which has no tables for that. It leaves a
   number in its context and returns, and `enter` in `unkernel-kernel` panics in its
   place. A panic below compiled code is caught, and goes on above it.
 - **Code outlives its slot** if a task sleeps in a function that the code called. It
-  is freed when nothing is in it any more.
+  is freed when nothing is in it any more. Code that jumps notes in its context where,
+  so that a call counts for the block that made it.
 
 There is one backend for x86-64 and one for AArch64. `unkernel-jit` is tested against an
 interpreter, wasmi, on each instruction, with operands in every place that they can
@@ -147,8 +153,15 @@ varies by 20% and more. So small differences mean nothing. The programs are thos
 `cargo run --release --features jit --example bench`.
 
 With the feature, the kernel keeps `emitOp`, and a release build takes about 4 minutes
-and 6 GB. kwemu can also emit SIMD and calls from block to block. Both would make it
-faster, and need more of the translator. We do not offer them yet.
+and 6 GB.
+
+The table is from before blocks went on in each other. That takes 9% off a loop of shell
+functions, 7% off the shell loop, and 8% off `seq | sort | gzip` (medians of 30 pairs of
+runs), where there are many short blocks. We measured no difference beyond the noise for
+`sha256sum`, `awk`, `grep` and starting programs. More is not to be had from this alone:
+kwemu's code for looking up the next block takes about 100 instructions.
+
+kwemu can also emit SIMD. That needs more of the translator, and we do not offer it yet.
 
 ## Host calls
 
