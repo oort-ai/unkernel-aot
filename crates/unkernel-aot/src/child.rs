@@ -89,15 +89,37 @@ impl Child {
     ///
     /// This fails with [`Error::Snapshot`] if the program has ended, or has a
     /// [terminal](crate::Command::terminal) or a [layer](crate::Command::layer), whose file would
-    /// change while the snapshot does not.
+    /// change while the snapshot does not. Use [`suspend`](Self::suspend) for that.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        self.check_terminal()?;
+        if self.has_layer {
+            return Err(Error::Snapshot("a program with a layer can only be suspended".into()));
+        }
+        self.machine.snapshot()
+    }
+
+    /// Saves the program like [`snapshot`](Self::snapshot), and stops its machine. If that fails,
+    /// it goes on.
+    ///
+    /// The program can have a [layer](crate::Command::layer). The snapshot and the file then
+    /// belong together: [`Layer::clone_to`](crate::Layer::clone_to) makes copies of it, one for
+    /// each program that is to be [restored](crate::Command::restore). As soon as somebody uses the
+    /// file itself, it does not fit the snapshot any more, and to restore that with it is an error.
+    ///
+    /// The last seconds of what was written can be in the snapshot only. If you also use the layer
+    /// without it, for other commands, let the program call `sync` before.
+    ///
+    /// [`wait`](Self::wait) fails afterwards, because the program has not ended.
+    pub fn suspend(&mut self) -> Result<Snapshot, Error> {
+        self.check_terminal()?;
+        self.machine.suspend()
+    }
+
+    fn check_terminal(&self) -> Result<(), Error> {
         if self.has_terminal {
             return Err(Error::Snapshot("the program has a terminal".into()));
         }
-        if self.has_layer {
-            return Err(Error::Snapshot("the program has a layer".into()));
-        }
-        self.machine.snapshot()
+        Ok(())
     }
 
     /// Stops the machine at once. [`wait`](Self::wait) then fails, unless the

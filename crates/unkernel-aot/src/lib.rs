@@ -71,6 +71,7 @@ mod net;
 mod share;
 mod shm;
 mod snapshot;
+mod sparse;
 mod terminal;
 mod vsock;
 

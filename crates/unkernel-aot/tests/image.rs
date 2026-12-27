@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::WithFeatures;
 use sha2::{Digest, Sha256};
 use tar::{Builder, EntryType, Header};
-use unkernel_aot::{Command, Error, Image, Layer, unkernel_oci};
+use unkernel_aot::{Command, Error, Image, Layer, Snapshot, unkernel_oci};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -354,6 +354,118 @@ fn layers_keep_changes() {
     let out = sh("echo end > /data/end; exit 3").layer(&copy).output().unwrap();
     assert_eq!(out.code, 3);
     assert_eq!(text(&sh("cat /data/end").layer(&copy)), "end\n");
+}
+
+/// Suspends a program with a layer, which goes on in copies of it.
+#[test]
+fn programs_with_layers_go_on() {
+    let (sh, path) = layered("layer-suspended");
+    let image = || Image::open(path.with_extension("img")).unwrap();
+    let base = Layer::new(&path);
+    let copy = |name: &str| {
+        let to = path.with_extension(name);
+        let _ = std::fs::remove_file(&to);
+        base.clone_to(to)
+    };
+    // Some of it is on the disk, and some only in the guest's memory. One file is open.
+    let script = "busybox seq 20000 > /data/synced; busybox sync; busybox seq 30000 > /data/new;
+        busybox rm -f /data/gone; exec 3> /data/open; echo before >&3; echo ready; read x; echo $x >&3;
+        cat /data/open; busybox sha256sum /data/synced /data/new; ls /data";
+    let start = || {
+        let mut child = sh(script).layer(&path).stdin_piped().spawn().unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+        child
+    };
+    let mut child = start();
+    let error = copy("early").unwrap_err();
+    assert!(error.to_string().contains("a machine uses it"), "{error}");
+    let snapshot = child.suspend().unwrap();
+    assert!(matches!(child.wait(), Err(Error::Machine { .. })));
+    assert!(matches!(child.suspend(), Err(Error::Snapshot(_))));
+
+    let mut file = Vec::new();
+    snapshot.write_to(&mut file).unwrap();
+    let read = Snapshot::read_from(&file[..]).unwrap();
+    let restore = |snapshot: &Snapshot, layer: &Layer, input: &str| {
+        let command = Command::restore(snapshot).image(image()).layer(layer.clone());
+        command.stdin(format!("{input}\n")).timeout(LIMIT).with_features()
+    };
+    let mut hashes = String::new();
+    for n in [20_000, 30_000] {
+        let data: String = (1..=n).map(|i| format!("{i}\n")).collect();
+        let hash: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+        hashes += &format!("{hash}  /data/{}\n", if n == 20_000 { "synced" } else { "new" });
+    }
+    let expected = |input: &str| format!("before\n{input}\n{hashes}dir\nnew\nold\nopen\nsynced\n");
+    let copies = ["one", "two"].map(|name| (name, copy(name).unwrap()));
+    let late = copy("late").unwrap();
+    // At the same time.
+    std::thread::scope(|s| {
+        for ((name, layer), snapshot) in copies.iter().zip([&snapshot, &read]) {
+            let (restore, expected) = (&restore, &expected);
+            s.spawn(move || assert_eq!(text(&restore(snapshot, layer, name)), expected(name)));
+        }
+    });
+    // Each has its own, also for programs that boot.
+    for (name, layer) in &copies {
+        assert_eq!(text(&sh("cat /data/open").layer(layer.clone())), format!("before\n{name}\n"));
+    }
+
+    // The one that was suspended is as good as a copy, but only once.
+    let changed = |layer: &Layer| {
+        let error = restore(&snapshot, layer, "again").output().unwrap_err();
+        assert!(matches!(&error, Error::Config(why) if why.contains("has changed")), "{error:?}");
+    };
+    assert_eq!(text(&restore(&snapshot, &base, "itself")), expected("itself"));
+    changed(&base);
+    changed(&copy("copy").unwrap());
+    changed(&copies[0].1);
+    // Not even if nothing changes that the program would notice.
+    text(&sh("true").layer(late.clone()));
+    changed(&late);
+
+    // A restored one can be suspended, too, and only fits the newer snapshot.
+    let mut child = start();
+    let first = child.suspend().unwrap();
+    let command = Command::restore(&first).image(image()).layer(base.clone()).stdin_piped();
+    let mut child = command.timeout(LIMIT).with_features().spawn().unwrap();
+    let second = child.suspend().unwrap();
+    let error = restore(&first, &base, "").output().unwrap_err();
+    assert!(error.to_string().contains("has changed"), "{error}");
+    assert_eq!(text(&restore(&second, &base, "second")), expected("second"));
+}
+
+#[test]
+fn restored_layers_have_to_fit() {
+    let fails = |command: Command, why: &str| {
+        let error = command.output().unwrap_err();
+        assert!(matches!(error, Error::Config(_)) && error.to_string().contains(why), "{error:?}");
+    };
+    let (sh, path) = layered("layer-restored");
+    let image = Image::open(path.with_extension("img")).unwrap();
+    let start = |command: Command| {
+        let mut child = command.stdin_piped().spawn().unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+        child
+    };
+    let with = start(sh("echo ready; read x; true").layer(&path)).suspend().unwrap();
+    let without = start(sh("echo ready; read x; true")).suspend().unwrap();
+    text(&Command::restore(&without).image(image.clone()));
+    fails(Command::restore(&without).image(image.clone()).layer(&path), "had no layer");
+    fails(Command::restore(&with).image(image.clone()), "needs it again");
+    fails(Command::restore(&with).layer(&path), "an image");
+    // This does not make one.
+    let missing = path.with_extension("missing");
+    fails(Command::restore(&with).image(image.clone()).layer(&missing), "missing");
+    assert!(!missing.exists());
+    assert!(matches!(Layer::new(&missing).clone_to(path.with_extension("copy")), Err(Error::Config(_))));
+
+    // Copies replace nothing.
+    let before = std::fs::metadata(&path).unwrap().len();
+    assert!(matches!(Layer::new(&path).clone_to(&path), Err(Error::Config(_))));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+    // None of this has changed it.
+    text(&Command::restore(&with).image(image).layer(&path));
 }
 
 /// Much more than what the guest has memory for, so that it has to be written meanwhile.

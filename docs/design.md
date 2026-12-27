@@ -458,7 +458,7 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   64 blocks. The first one has the digest of an image, as its UUID; for other disks,
   this is no proof. A machine that can write to
   a disk has to end with its snapshot, because the kernel has parts of the file
-  system in memory, which must match the disk.
+  system in memory, which must match the disk. For [layers](#layers), we can tell.
 - **Network** connections end, since the sockets on the host cannot be saved. The new
   stack does not know them, and answers with a reset. The guest may be waiting for
   data and not send anything, so we send it something that does not fit first.
@@ -710,5 +710,19 @@ The guest's changes go to the upper directory of an overlay. That is in memory, 
 - **It is locked**, as two kernels with the same ext4 would destroy it. The lock ends with the
   machine, however that ends. After a crash, ext4's journal takes care: we killed processes that were
   writing, and all that the guest had synced was there.
+- **A snapshot needs the layer as it was.** The guest does not have to write anything out for that: its
+  requests are done when the call returns, so once all tasks are parked, its memory and the file
+  together are exact. But if the file has changed since, the kernel would go on with an ext4 that is
+  not there any more, and destroy it. 64 blocks of 8 GiB would not tell. So the file gets a random
+  number when the program is suspended, and loses it before the next write, whoever makes that. It
+  is in the first bytes, which ext4 leaves to boot loaders. The guest has them in its cache with the
+  superblock, so it reads zeros there, and what it writes there is dropped. After a power failure of
+  the host, the number can be there although a write was not lost: to sync it would cost each
+  restored program some milliseconds.
+- **Copies share blocks** where the host can do that: `FICLONE` on Linux, `clonefile` on macOS.
+  Otherwise, we copy what is not a hole. Windows is not asked where those are, so all of the file is
+  read there, but zeros are not written. The first block comes last, so that half a copy is not taken
+  for a layer.
 
-It adds 5 ms to a boot, and 10% to writing 200 MB.
+It adds 5 ms to a boot, and 10% to writing 200 MB. A copy takes 0.2 ms on btrfs, and a shell
+that was restored with it has answered after 10 ms.

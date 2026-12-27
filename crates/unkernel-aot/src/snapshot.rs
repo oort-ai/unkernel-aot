@@ -21,7 +21,7 @@ use crate::{BlockDevice, Error};
 const PAGE: usize = 4096;
 
 /// Ends in the version of the format.
-const MAGIC: [u8; 8] = *b"UNKSNAP\x04";
+const MAGIC: [u8; 8] = *b"UNKSNAP\x05";
 
 /// More than any machine has.
 const MAX_CONNECTIONS: u32 = 1 << 10;
@@ -127,10 +127,13 @@ pub(crate) struct Disk {
     read_only: bool,
     /// A hash of some of its blocks.
     sample: u64,
+    /// Of a [`Layer`](crate::Layer), the number that tells whether it has changed since. Others
+    /// have 0.
+    stamp: u64,
 }
 
 impl Disk {
-    pub fn new(disk: &mut dyn BlockDevice) -> io::Result<Self> {
+    pub fn new(disk: &mut dyn BlockDevice, stamp: u64) -> io::Result<Self> {
         let size = disk.size();
         // FNV-1a, which is not going to change.
         let mut sample: u64 = 0xcbf2_9ce4_8422_2325;
@@ -146,7 +149,11 @@ impl Disk {
                 sample = (sample ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
             }
         }
-        Ok(Self { size, read_only: disk.read_only(), sample })
+        Ok(Self { size, read_only: disk.read_only(), sample, stamp })
+    }
+
+    pub fn is_layer(&self) -> bool {
+        self.stamp != 0
     }
 }
 
@@ -184,6 +191,7 @@ impl Snapshot {
             w.u64(disk.size);
             w.bool(disk.read_only);
             w.u64(disk.sample);
+            w.u64(disk.stamp);
         }
         w.bool(network.is_some());
         let connections = network.as_deref().unwrap_or_default();
@@ -238,7 +246,7 @@ impl Snapshot {
         let console_size = r.u32()?;
         let input = r.bytes()?;
         let disks = (0..r.count(16)?)
-            .map(|_| Ok(Disk { size: r.u64()?, read_only: r.bool()?, sample: r.u64()? }))
+            .map(|_| Ok(Disk { size: r.u64()?, read_only: r.bool()?, sample: r.u64()?, stamp: r.u64()? }))
             .collect::<Result<_, Error>>()?;
         let has_network = r.bool()?;
         let connections = (0..r.count(MAX_CONNECTIONS)?)
@@ -400,7 +408,7 @@ mod tests {
             clock: Duration::from_nanos(123),
             console_size: 7,
             input: b"typed".to_vec(),
-            disks: vec![Disk::new(&mut MemDisk::new(5000)).unwrap()],
+            disks: vec![Disk::new(&mut MemDisk::new(5000), 9).unwrap()],
             network: Some(vec![(4000, "192.0.2.1:80".parse().unwrap())]),
             vsock: vsock::State::default(),
             shares: Vec::new(),
@@ -446,10 +454,11 @@ mod tests {
     #[test]
     fn disks_differ() {
         let disk = MemDisk::new(1 << 20);
-        let empty = Disk::new(&mut disk.clone()).unwrap();
+        let empty = Disk::new(&mut disk.clone(), 0).unwrap();
         disk.write(1024, b"x").unwrap();
-        assert!(empty != Disk::new(&mut disk.clone()).unwrap());
-        assert!(empty != Disk::new(&mut MemDisk::new(2 << 20)).unwrap());
-        assert!(empty == Disk::new(&mut MemDisk::new(1 << 20)).unwrap());
+        assert!(empty != Disk::new(&mut disk.clone(), 0).unwrap());
+        assert!(empty != Disk::new(&mut MemDisk::new(2 << 20), 0).unwrap());
+        assert!(empty != Disk::new(&mut MemDisk::new(1 << 20), 1).unwrap());
+        assert!(empty == Disk::new(&mut MemDisk::new(1 << 20), 0).unwrap());
     }
 }
