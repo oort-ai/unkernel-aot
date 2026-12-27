@@ -146,7 +146,8 @@ impl Command {
 
     /// Who runs the program (default: root). As in a Dockerfile, a name or a
     /// number, and perhaps a group: `nobody`, `1000:1000`. Names are looked up in
-    /// the guest. Supplementary groups are not set.
+    /// the guest. Without a group, the user has all those that the guest's `/etc/group`
+    /// gives it.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = user.into();
         self
@@ -411,7 +412,7 @@ impl Command {
             out += " ";
             out += &quote(&format!("{key}={value}"))?;
         }
-        out += " $box nsenter -r. -w\"./$dir\" -S $uid -G $gid --";
+        out += " $box nsenter -r. -w\"./$dir\" $ids --";
         for word in std::iter::once(&self.program).chain(&self.args) {
             out += " ";
             out += &quote(word)?;

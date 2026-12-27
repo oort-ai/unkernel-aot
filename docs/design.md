@@ -377,7 +377,8 @@ read-only, with an overlayfs on top whose upper layer is in the guest's memory.
 
 In the guest, the image is the root of a mount namespace, not a chroot, so that
 the program sees only its own mounts, and can use user namespaces. busybox's
-`nsenter` sets the user. It sets no supplementary groups.
+`nsenter` sets the user, and one group. If the user has more, the program is started
+through `su`, as a user of our own with these groups.
 
 Converting took 1 to 2.4 s with the download, for seven images from Alpine (9 MB)
 to `node:22-slim` (262 MB), on a data centre's network. We checked the results with

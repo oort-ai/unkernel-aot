@@ -214,8 +214,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
-- **Supplementary groups** of the user that an image names, the credentials in
-  Docker's configuration, and cleaning up the image cache.
+- **The credentials in Docker's configuration**, and cleaning up the image cache.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
   terminal.
 - **Snapshots** of programs with shared directories.

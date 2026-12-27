@@ -31,12 +31,12 @@ put_files
 is_number() {
 	case $1 in '' | *[!0-9]*) return 1 ;; esac
 }
-u=${user%%:*} uid= gid= home=/
+u=${user%%:*} uid= gid= home=/ member= groups=
 [ "$u" ] || u=0
 if [ -r /etc/passwd ]; then
 	while IFS=: read -r name _ id group _ dir _ || [ "$name" ]; do
 		if [ "$name" = "$u" ] || [ "$id" = "$u" ]; then
-			uid=$id gid=$group home=${dir:-/}
+			uid=$id gid=$group home=${dir:-/} member=$name
 			break
 		fi
 	done < /etc/passwd
@@ -61,6 +61,19 @@ case $user in
 		gid=$g
 	fi
 	;;
+*)
+	# As with Docker, only without a group of the caller's.
+	if [ "$member" ] && [ -r /etc/group ]; then
+		while IFS=: read -r _ _ id members || [ "$id" ]; do
+			case ,$members, in
+			*,"$member",*) is_number "$id" && groups="$groups $id" ;;
+			esac
+		done < /etc/group
+	fi
+	# What `su` can set, with the user's own.
+	set -- $groups
+	[ $# -le 31 ] || fail "the user $member is in more than 31 groups"
+	;;
 esac
 
 mount_shares
@@ -69,6 +82,7 @@ $box mkdir -p "/$cwd" && cd "/$cwd" || fail "cannot change to the directory $cwd
 {
 	echo "$uid"
 	echo "$gid"
+	echo $groups
 	echo "$home"
 	pwd -P
 } > $own/resolved

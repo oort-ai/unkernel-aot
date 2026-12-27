@@ -66,6 +66,7 @@ rmdir dev/.unkernel-aot
 {
 	read -r uid
 	read -r gid
+	read -r groups
 	IFS= read -r home
 	IFS= read -r dir
 } < $own/resolved
@@ -92,8 +93,20 @@ err=$!
 #   the pipes are closed;
 # - a mount namespace, in which the image is the real root and not just a chroot.
 #   There, for example, user namespaces would not work.
-export image own box root uid gid home dir in
-unshare -m -p -f sh $own/start < /dev/null > /dev/null 2>&1
+ids="-S $uid -G $gid"
+as=
+[ "$groups" ] && {
+	# `nsenter` can only set one group. `su` sets all that a user of our own has, who is
+	# still root. `start` takes these files away again.
+	ids="-S $uid"
+	echo "root:x:0:$gid:::" > $own/passwd
+	for id in $groups; do echo "$id:x:$id:root"; done > $own/group
+	mount -o bind $own/passwd /etc/passwd
+	mount -o bind $own/group /etc/group
+	as="su -p -s $box -- root"
+}
+export image own box root groups ids home dir in
+$as unshare -m -p -f sh $own/start < /dev/null > /dev/null 2>&1
 c=$?
 wait $out $err
 echo $c | port 4 > /dev/null

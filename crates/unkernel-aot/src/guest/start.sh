@@ -1,6 +1,7 @@
 # The first process of the program's namespaces. See `init`.
 
 . $own/config
+[ "$groups" ] && umount /etc/passwd && umount /etc/group
 cd $root
 mount -t proc -o nosuid,nodev,noexec proc proc
 [ "$image" ] && mount --move . /

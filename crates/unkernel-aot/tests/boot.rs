@@ -236,3 +236,12 @@ fn stop_and_drop() {
 fn too_little_memory_is_an_error() {
     assert!(matches!(Machine::builder().memory_mib(16).spawn(), Err(Error::Config(_))));
 }
+
+/// Without an image, the files that this takes are the program's own.
+#[test]
+fn supplementary_groups() {
+    let groups = "root:x:0:\nextra:x:70:root\n";
+    let command = sh("id -G; cat /etc/group; wc -l < /etc/passwd").file("/etc/group", 0o644, groups);
+    let out = command.output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("0 70\n{groups}1\n"));
+}

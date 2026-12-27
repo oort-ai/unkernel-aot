@@ -193,6 +193,41 @@ fn applies_the_configuration() {
     assert!(r.unwrap_err().to_string().contains("no user nobody"));
 }
 
+/// As in Docker: those of `/etc/group`, unless a group is named.
+#[test]
+fn supplementary_groups() {
+    let mut l = base();
+    l.file(
+        "etc/passwd",
+        0o644,
+        "root:x:0:0::/root:/bin/sh\napp:x:500:501::/:/bin/sh\nappy:x:7:7::/:/bin/sh\n",
+    );
+    // Without a newline at the end.
+    l.file("etc/group", 0o644, "app:x:501:\na:x:600:root,app\nb:x:601:appy\nc:x:602:app,x\nd:x:603:app");
+    let config = serde_json::json!({ "User": "app", "WorkingDir": "/srv" });
+    let image = Image::open(image("groups", vec![l], config)).unwrap();
+    let script = "echo $(id -u) $(id -g) $(id -G) $(pwd) $HOME; echo x > /dev/stderr; wc -l < /etc/passwd";
+    let many: String = (0..32).map(|i| format!("g{i}:x:{}:app\n", 700 + i)).collect();
+    let refused = image.program("true").file("/etc/group", 0o644, many).timeout(LIMIT).output();
+    assert!(refused.unwrap_err().to_string().contains("more than 31 groups"));
+    let ids = |user: &str| {
+        let command = image.program("sh").args(["-c", script]).user(user).timeout(LIMIT).maybe_jit();
+        let out = command.output().unwrap();
+        assert_eq!((out.code, &*out.stderr), (0, &b"x\n"[..]), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().replace('\n', "|")
+    };
+    for (user, expected) in [
+        ("app", "500 501 501 600 602 603"),
+        ("500", "500 501 501 600 602 603"),
+        ("app:a", "500 600 600"),
+        ("0", "0 0 0 600"),
+        ("1234", "1234 0 0"),
+    ] {
+        let home = if user == "0" { "/root" } else { "/" };
+        assert_eq!(ids(user), format!("{expected} /srv {home}|3|"), "{user}");
+    }
+}
+
 /// Two machines at once, on an image in memory.
 #[test]
 fn machines_share_an_image_but_not_their_writes() {
