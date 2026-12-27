@@ -819,3 +819,125 @@ fn long_blocks_of_crypto() {
 fn registers_in_turns() {
     compare(10, 60, 40, Kind::Lanes);
 }
+
+/// Runs 32 pages of code at `x22` in turns, and writes what they made of `x19`. Each has
+///
+///     add x19, x19, #...
+///     eor x19, x19, x19, ror #7
+///     b (the next page), or ret
+///
+/// They are more than what kwemu compiles as one. Between the turns, another number goes to
+/// one of them: in its place, in a new page, or only in that of a new process.
+#[rustfmt::skip]
+const CHANGES: [u32; 85] = [
+    0xd2aa_0016, // mov x22, #0x50000000
+    0xaa16_03e0, // mov x0, x22
+    0xd2a0_0041, // mov x1, #0x20000
+    0x9400_0037, // bl map
+    0xd280_0017, // mov x23, #0
+    0x9100_06f9, // fill: add x25, x23, #1
+    0x9400_003b, // bl put
+    0x9100_06f7, // add x23, x23, #1
+    0xf100_82ff, // cmp x23, #32
+    0x54ff_ff81, // b.ne fill
+    0xd280_0033, // mov x19, #1
+    0xd280_1915, // mov x21, #200
+    0xd280_fa14, // round: mov x20, #2000
+    0x9400_0021, // bl run
+    0x9240_12b7, // and x23, x21, #31
+    0xd37d_f2b9, // lsl x25, x21, #3
+    0x3708_0075, // tbnz w21, #1, other
+    0x9400_0030, // bl put
+    0x1400_0017, // b next
+    0x3700_00d5, // other: tbnz w21, #0, child
+    0x8b17_32c0, // add x0, x22, x23, lsl #12
+    0xd282_0001, // mov x1, #0x1000
+    0x9400_0024, // bl map
+    0x9400_002a, // bl put
+    0x1400_0011, // b next
+    0xd280_0220, // child: mov x0, #17
+    0xd280_0001, // mov x1, #0
+    0xd280_1b88, // mov x8, #220
+    0xd400_0001, // svc #0
+    0xb500_00e0, // cbnz x0, wait
+    0x9400_0023, // bl put
+    0xd280_3e94, // mov x20, #500
+    0x9400_000e, // bl run
+    0xd280_0000, // mov x0, #0
+    0xd280_0ba8, // mov x8, #93
+    0xd400_0001, // svc #0
+    0xd280_0001, // wait: mov x1, #0
+    0xd280_0002, // mov x2, #0
+    0xd280_0003, // mov x3, #0
+    0xd280_2088, // mov x8, #260
+    0xd400_0001, // svc #0
+    0xf100_06b5, // next: subs x21, x21, #1
+    0x54ff_fc41, // b.ne round
+    0xd280_0000, // mov x0, #0
+    0xd280_0ba8, // mov x8, #93
+    0xd400_0001, // svc #0
+    0xaa1e_03f8, // run: mov x24, x30
+    0xd63f_02c0, // again: blr x22
+    0xf100_0694, // subs x20, x20, #1
+    0x54ff_ffc1, // b.ne again
+    0xf81f_0ff3, // str x19, [sp, #-16]!
+    0xd280_0020, // mov x0, #1
+    0x9100_03e1, // mov x1, sp
+    0xd280_0102, // mov x2, #8
+    0xd280_0808, // mov x8, #64
+    0xd400_0001, // svc #0
+    0x9100_43ff, // add sp, sp, #16
+    0xd65f_0300, // ret x24
+    0xd280_00e2, // map: mov x2, #7
+    0xd280_0643, // mov x3, #0x32
+    0x9280_0004, // mov x4, #-1
+    0xd280_0005, // mov x5, #0
+    0xd280_1bc8, // mov x8, #222
+    0xd400_0001, // svc #0
+    0xd65f_03c0, // ret
+    0x8b17_32c9, // put: add x9, x22, x23, lsl #12
+    0x5280_4e6a, // mov w10, #0x0273
+    0x72b2_200a, // movk w10, #0x9100, lsl #16
+    0x0b19_294a, // add w10, w10, w25, lsl #10
+    0x5283_ce6b, // mov w11, #0x1e73
+    0x72b9_5a6b, // movk w11, #0xcad3, lsl #16
+    0x5280_7fcc, // mov w12, #0x03fe
+    0x72a2_800c, // movk w12, #0x1400, lsl #16
+    0x5280_780d, // mov w13, #0x03c0
+    0x72ba_cbed, // movk w13, #0xd65f, lsl #16
+    0xf100_7eff, // cmp x23, #31
+    0x1a8c_01ac, // csel w12, w13, w12, eq
+    0x2900_2d2a, // stp w10, w11, [x9]
+    0xb900_092c, // str w12, [x9, #8]
+    0xd50b_7b29, // dc cvau, x9
+    0xd503_3b9f, // dsb ish
+    0xd50b_7529, // ic ivau, x9
+    0xd503_3b9f, // dsb ish
+    0xd503_3fdf, // isb
+    0xd65f_03c0, // ret
+];
+
+/// Code goes on in other code only as long as that is what is there.
+#[test]
+fn changed_code() {
+    let file = elf(&CHANGES);
+    let run = |jit: bool| {
+        let command = Command::new("/tmp/program")
+            .file("/tmp/program", 0o755, &file[..])
+            .timeout(Duration::from_secs(300))
+            .jit(jit);
+        let child = command.spawn().unwrap();
+        let counts = child.machine.shared.jit.clone();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.success(), "{output:?}");
+        (output.stdout.as_chunks::<8>().0.to_vec(), counts.direct.load(Ordering::Relaxed))
+    };
+    let (expected, _) = run(false);
+    let (found, direct) = run(true);
+    assert!(direct >= 32, "only {direct} blocks");
+    assert_eq!(expected.len(), 250);
+    for (i, (expected, found)) in expected.iter().zip(&found).enumerate() {
+        assert_eq!(expected, found, "turn {i}");
+    }
+    assert_eq!(expected.len(), found.len());
+}

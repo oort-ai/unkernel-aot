@@ -51,8 +51,8 @@ pub type Start = fn(Env, Arc<Counts>) -> Option<Box<dyn Compiler>>;
 /// The [`Start`] of [`Jit`]. `None` if this host cannot have one: it forbids making
 /// code.
 pub fn start(env: Env, counts: Arc<Counts>) -> Option<Box<dyn Compiler>> {
-    let jit::Links { code, first, count } = env.links;
-    let links = unkernel_jit::Links { code, first, count };
+    let jit::Links { code, first, count, epoch, linked } = env.links;
+    let links = unkernel_jit::Links { code, first, count, epoch, linked };
     let jit::Env { memory, size, call, .. } = env;
     let env = unkernel_jit::Env { memory, size: size as u64, threads: MAX_CPUS > 1, call, links };
     let compiler = unkernel_jit::Compiler::new(env).ok()?;

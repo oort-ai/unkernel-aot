@@ -1,6 +1,8 @@
 //! What a hostile guest can ask for. That the code is right is tested where there is a
 //! kernel, in `unkernel-aot`.
 
+use std::sync::atomic::AtomicU64;
+
 use super::decode::{Atomic, Inst, ZR, decode};
 use super::*;
 use crate::arch::Features;
@@ -66,8 +68,10 @@ fn guest(random: &mut Random, members: u32, length: u16, code: impl Fn(&mut Rand
     memory
 }
 
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
 fn compile(memory: &[u8], region: u32) -> Result<usize, Refusal> {
-    let links = Links { code: 0x1000, first: 0, count: 1024 };
+    let links = Links { code: 0x1000, first: 0, count: 1024, epoch: EPOCH.as_ptr() as usize, linked: 0 };
     let env =
         Env { memory: memory.as_ptr() as usize, size: memory.len() as u64, threads: false, call, links };
     let first = read32(&reader(memory), REGION + layout::region::MEMBERS).unwrap();
@@ -222,7 +226,7 @@ fn callers_keep_their_registers() {
     }
     // Not the flags, and what comes with them.
     put(&mut memory, REGS as u32 + 256, &[0; 16]);
-    let links = Links { code: 0x1000, first: 0, count: 1024 };
+    let links = Links { code: 0x1000, first: 0, count: 1024, epoch: EPOCH.as_ptr() as usize, linked: 0 };
     let (at, size) = (memory.as_mut_ptr() as usize, memory.len() as u64);
     let env = Env { memory: at, size, threads: false, call, links };
     let first = read32(&reader(&memory), REGION + layout::region::MEMBERS).unwrap();

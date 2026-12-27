@@ -12,7 +12,7 @@
 use super::{Asm, Jump, Reg, W32, W64, ZERO, x};
 use crate::direct::decode::vector::{Float, Int, Vector};
 use crate::direct::decode::{self, Access, Address, Atomic, Inst, Operand as Y, Test, ZR};
-use crate::direct::{At, Block, code, layout};
+use crate::direct::{At, Block, code, layout, links};
 use crate::ops::Label;
 use crate::{Env, Error};
 
@@ -38,6 +38,8 @@ const CODE: Reg = T1;
 const FROM: Reg = T2;
 /// Where code that is entered finds the state of its block.
 const STATE: Reg = T1;
+/// And the link to it.
+const LINK: Reg = x(9);
 
 const GUEST: [Reg; 20] = [
     x(0),
@@ -73,6 +75,8 @@ mod frame {
     pub const IRQ: u32 = 16;
     /// A bit for each member that is known to be valid.
     pub const CHECKED: u32 = 24;
+    /// [`links::LIMIT`] of the region that runs, or 0 if it was not entered with a link.
+    pub const LIMIT: u32 = 28;
     pub const SAVED: u32 = 32;
     pub const SIZE: u32 = SAVED + 12 * 8 + 8 * 8;
 }
@@ -250,7 +254,7 @@ fn restore(asm: &mut Asm) {
 
 /// The code that all others share: how to enter them, and how to go on from one to the
 /// next.
-pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
+pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32, links_at: usize) -> Shared {
     use layout::{block as b, cpu as c, regs};
     asm.clear();
     let from_tlb = |offset: u32| offset - c::TLB_READ;
@@ -279,6 +283,21 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
     let leave = asm.label();
     asm.address_of(x(9), leave);
     asm.at(STR_X, x(9), SP, frame::LEAVE);
+    asm.at(STR_W, ZERO, SP, frame::LIMIT);
+    // Did kwemu drop blocks? If it then compiled none, nothing else says so.
+    let same = asm.label();
+    asm.constant(x(9), env.memory as u64 + u64::from(cpu + c::DROPPED));
+    asm.at(LDR_X, x(9), x(9), 0);
+    asm.constant(x(10), (links_at + links::NONE) as u64);
+    asm.at(LDR_X, x(11), x(10), 0);
+    asm.rrr(EOR, x(11), x(11), x(9));
+    asm.jump_zero(x(11), true, same);
+    asm.at(STR_X, x(9), x(10), 0);
+    asm.constant(x(10), env.links.epoch as u64);
+    asm.at(LDR_X, x(9), x(10), 0);
+    asm.add_constant(W64, x(9), x(9), 1);
+    asm.at(STR_X, x(9), x(10), 0);
+    asm.bind(same);
     // The state of the block. It is wherever the guest's memory says.
     asm.add_far(x(10), TLB, from_tlb(c::CURRENT));
     asm.at(LDR_W, x(9), x(10), 0);
@@ -291,6 +310,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
     asm.bind(outside);
     asm.at(LDR_W, x(9), REGS, regs::FLAGS as u32);
     asm.system(MSR_NZCV, x(9));
+    asm.constant(LINK, (links_at + links::NONE) as u64);
     asm.jump_to(T0);
     asm.bind(bail);
     // `lsl x0, x4, #8`
@@ -311,6 +331,9 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
     asm.rrr(SUB, x(9), x(9), CODE);
     asm.rrr(ORR, x(8), x(8), x(9));
     asm.jump_bit(x(8), 63, true, finish);
+    let unknown = asm.label();
+    go_on(asm, env, last, LAST, links_at, unknown);
+    asm.bind(unknown);
     // Finds the block. This is `Cpu.lookupIn`.
     let (entries, block) = (x(10), x(11));
     asm.add_far(x(9), TLB, from_tlb(c::TLB_CODE));
@@ -402,8 +425,53 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
     asm.at(LDR_X, x(9), x(8), 8);
     let module = asm.label();
     asm.jump_zero(x(9), true, module);
+    // For the next time. The code that goes there adds where that is.
+    let code = x(4);
+    asm.rrr(ORR, x(5), ZERO, x(9));
+    asm.rrr(ORR, code, ZERO, x(8));
+    find_link(asm, links_at);
+    asm.at(STR_X, PC, LINK, links::PC);
+    asm.at(STR_X, code, LINK, links::CODE);
+    asm.at(STR_W, slot, LINK, links::SLOT);
+    asm.rrr(SUB, x(8), block, MEMORY);
+    asm.at(STR_W, x(8), LINK, links::ADDRESS);
+    asm.constant(x(6), env.links.epoch as u64);
+    asm.at(LDR_X, x(6), x(6), 0);
+    asm.at(STR_X, x(6), LINK, links::EPOCH);
+    asm.bits(x(8), x(8), links::BLOCK_SHIFT, links::BLOCKS_SHIFT);
+    asm.constant(x(4), env.links.linked as u64);
+    asm.shifted(ADD, x(8), x(4), x(8), 3);
+    asm.at(STR_X, x(6), x(8), 0);
+    asm.at(LDRH, x(8), block, b::LENGTH);
+    asm.at(STR_W, x(8), LINK, links::LENGTH);
+    // Which one of the two it is.
+    let (first, large, closed) = (asm.label(), asm.label(), asm.label());
+    asm.at(LDR_X, x(8), block, b::GENERATION);
+    asm.at(STR_X, x(8), LINK, links::GENERATION);
+    asm.at(LDR_X, x(6), entries, 0);
+    asm.rrr(EOR, x(8), x(8), x(6));
+    asm.jump_zero(x(8), true, first);
+    asm.add_constant(W64, entries, entries, c::TLB_CODE_ENTRY.into());
+    asm.bind(first);
+    asm.at(STR_X, entries, LINK, links::PAGE);
+    // When its region has to grow.
+    asm.add_far(x(8), TLB, from_tlb(c::PAGES));
+    asm.rrr(0xf860_7800, x(6), x(8), slot);
+    asm.constant(x(8), links::NEVER as u32 as u64);
+    asm.jump_bit(x(6), 63, true, closed);
+    asm.add_far(x(8), TLB, from_tlb(c::SIZES));
+    asm.rrr(0x7860_7800, x(8), x(8), slot);
+    asm.bits(x(8), x(8), 10, 6);
+    asm.jump_zero(x(8), false, large);
+    asm.constant(x(8), 1);
+    asm.bind(large);
+    asm.at(LDR_W, x(6), last, c::GROW_THRESHOLD - LAST);
+    asm.rrr(0x9b00_7c00, x(8), x(8), x(6)); // mul
+    asm.bind(closed);
+    asm.at(STR_W, x(8), LINK, links::LIMIT);
+    asm.at(STR_W, x(8), SP, frame::LIMIT);
     asm.rrr(ORR, STATE, ZERO, state);
-    asm.jump_to(x(9));
+    asm.jump_to(x(5));
     // Code that was a module.
     asm.bind(module);
     save_flags(asm);
@@ -421,6 +489,73 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu: u32, irq: u32) -> Shared {
     restore(asm);
     asm.put(RET);
     Shared { enter: 0, cpu, irq }
+}
+
+/// The place of the link for `PC`. Changes `x8`.
+fn find_link(asm: &mut Asm, links_at: usize) {
+    asm.shifted(EOR | LSR, LINK, PC, PC, links::PC_SHIFT);
+    asm.bits(LINK, LINK, 2, links::COUNT_SHIFT);
+    asm.constant(x(8), links_at as u64);
+    asm.shifted(ADD, LINK, x(8), LINK, links::SHIFT);
+}
+
+/// Goes on in the block at `PC`, if there is a link to it, and else at `unknown`. There,
+/// `CODE` and `last` have not changed. That one is `offset` from the start of kwemu's state.
+fn go_on(asm: &mut Asm, env: &Env, last: Reg, offset: u32, links_at: usize, unknown: Label) {
+    use layout::{block, cpu as c};
+    let (value, other) = (x(8), x(10));
+    find_link(asm, links_at);
+    let is = |asm: &mut Asm, value: Reg, what: u32| {
+        asm.at(LDR_X, x(11), LINK, what);
+        asm.rrr(EOR, x(11), x(11), value);
+        asm.jump_zero(x(11), false, unknown);
+    };
+    is(asm, PC, links::PC);
+    asm.constant(value, env.links.epoch as u64);
+    asm.at(LDR_X, value, value, 0);
+    is(asm, value, links::EPOCH);
+    asm.at(LDR_X, value, LINK, links::PAGE);
+    asm.at(LDR_X, value, value, 0);
+    is(asm, value, links::GENERATION);
+    // May it run?
+    let budget = x(6);
+    asm.at(LDR_W, value, LINK, links::LENGTH);
+    asm.rrr(SUB, budget, BUDGET, value);
+    asm.jump_bit(budget, 63, true, unknown);
+    asm.at(LDR_X, value, SP, frame::IRQ);
+    asm.at(LDR_W, value, value, 0);
+    asm.jump_zero(value, false, unknown);
+    // Is it in another region? The host has to know which code runs.
+    let near = asm.label();
+    let (address, code, context) = (x(5), x(12), x(13));
+    asm.at(LDR_W, address, LINK, links::ADDRESS);
+    asm.at(LDR_X, code, LINK, links::CODE);
+    asm.at(LDR_X, context, SP, frame::CONTEXT);
+    asm.at(LDR_X, value, context, 8);
+    asm.rrr(EOR, value, value, code);
+    asm.jump_zero(value, true, near);
+    // kwemu counts that, if this one can grow.
+    let closed = asm.label();
+    asm.at(LDR_W, other, SP, frame::LIMIT);
+    asm.jump_bit(other, 31, true, closed);
+    asm.rrr(ADD, x(4), MEMORY, address);
+    asm.at(LDR_W, value, x(4), block::HITS);
+    asm.add_constant(W64, value, value, 1);
+    asm.rrr(SUB, other, value, other);
+    asm.jump_bit(other, 63, false, unknown);
+    asm.at(STR_W, value, x(4), block::HITS);
+    asm.bind(closed);
+    asm.at(STR_X, code, context, 8);
+    asm.at(LDR_W, value, LINK, links::SLOT);
+    asm.at(STR_W, value, last, c::CURRENT_SLOT - offset);
+    asm.at(LDR_W, value, LINK, links::LIMIT);
+    asm.at(STR_W, value, SP, frame::LIMIT);
+    asm.bind(near);
+    // It does.
+    asm.rrr(ORR, BUDGET, ZERO, budget);
+    asm.at(STR_X, address, last, c::CURRENT - offset);
+    asm.at(LDR_X, value, LINK, links::ENTRY);
+    asm.jump_to(value);
 }
 
 /// Changes `x9`.
@@ -506,27 +641,28 @@ impl<'a> Direct<'a> {
         self.asm.bind(fast);
         let start = self.asm.len();
         // The member's number comes from the guest's memory. There is code for all that are
-        // left here.
-        let count = self.blocks.len().next_power_of_two();
-        if count > 1 {
-            self.asm.bits(T1, STATE, 16, count.trailing_zeros());
-            self.asm.constant(T0, 1);
-            self.asm.rrr(0x9ac0_2000, T0, T0, T1); // lsl
-        } else {
-            self.asm.constant(T0, 1);
-        }
-        self.asm.at(STR_W, T0, SP, frame::CHECKED);
-        self.load_registers();
+        // left here. Each has its own way in, which goes to the link.
+        let members: Vec<Label> = self.blocks.iter().map(|_| self.asm.label()).collect();
+        let count = members.len().next_power_of_two();
         if count > 1 {
             let table = self.asm.label();
+            self.asm.bits(T1, STATE, 16, count.trailing_zeros());
             self.asm.address_of(T0, table);
             self.asm.rrr(0xb8a0_7800, T1, T0, T1); // ldrsw t1, [t0, t1, lsl #2]
             self.asm.rrr(ADD, T1, T0, T1);
-            self.asm.jump_to(T1);
-            let targets = (0..count).map(|i| *bodies.get(i).unwrap_or(&bodies[0])).collect();
+            let targets = (0..count).map(|i| *members.get(i).unwrap_or(&members[0])).collect();
             self.asm.tables.push((table, targets));
         } else {
-            self.asm.jump(bodies[0]);
+            self.asm.address_of(T1, members[0]);
+        }
+        self.asm.at(STR_X, T1, LINK, links::ENTRY);
+        self.asm.jump_to(T1);
+        for (i, (member, body)) in members.into_iter().zip(bodies).enumerate() {
+            self.asm.bind(member);
+            self.asm.constant(T0, 1 << i);
+            self.asm.at(STR_W, T0, SP, frame::CHECKED);
+            self.load_registers();
+            self.asm.jump(*body);
         }
         start
     }

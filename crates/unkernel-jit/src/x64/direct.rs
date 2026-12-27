@@ -19,7 +19,7 @@ use super::{
 use crate::direct::decode::{
     self, Access, Address, Atomic, Barrier, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
 };
-use crate::direct::{At, Block, code, layout};
+use crate::direct::{At, Block, code, layout, links};
 use crate::ops::Label;
 use crate::{Env, Error};
 
@@ -47,7 +47,9 @@ mod frame {
     /// What `mxcsr` usually is, and a place for it.
     pub const MXCSR: i32 = 32;
     pub const TEMP: i32 = 36;
-    pub const VECTORS: i32 = 40;
+    /// [`links::LIMIT`] of the region that runs, or 0 if it was not entered with a link.
+    pub const LIMIT: i32 = 40;
+    pub const VECTORS: i32 = 56;
     pub const SIZE: i32 = VECTORS + 16 * super::SAVED_VECTORS.1;
 }
 
@@ -255,7 +257,7 @@ impl Asm {
 
 /// The code that all others share: how to enter them, and how to go on from one to the
 /// next.
-pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
+pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32, links_at: usize) -> Shared {
     use layout::{block, cpu as c, regs};
     let slot = |offset: u32| mem(RDI, (c::BLOCKS + offset) as i32);
     asm.clear();
@@ -285,9 +287,20 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.store64(mem(RSP, frame::CONTEXT), RDI);
     asm.store64(mem(RSP, frame::BUDGET), R8);
     asm.store_imm(false, mem(RSP, frame::MXCSR), 0x1f80);
+    asm.store_imm(false, mem(RSP, frame::LIMIT), 0);
     asm.constant(R11, env.memory as u64);
     asm.lea(true, REGS, sum(R11, RSI, 1, 128));
     asm.lea(true, CPU, sum(R11, RDX, 1, 0));
+    // Did kwemu drop blocks? If it then compiled none, nothing else says so.
+    let same = asm.label();
+    asm.constant(R10, (links_at + links::NONE) as u64);
+    asm.load64(RCX, cpu(c::DROPPED));
+    asm.arith(true, CMP, RCX, mem(R10, 0));
+    asm.jump_on(cc::E, same);
+    asm.store64(mem(R10, 0), RCX);
+    asm.constant(R10, env.links.epoch as u64);
+    asm.with_imm(true, ADD, mem(R10, 0), 1);
+    asm.bind(same);
     // The guest's flags.
     asm.load32(RCX, guest_reg(regs::FLAGS));
     asm.copy(false, RDX, Place::Reg(RCX));
@@ -308,6 +321,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.jump_on(cc::A, outside);
     asm.load32(RCX, sum(R11, RCX, 1, block::STATE as i32));
     asm.bind(outside);
+    asm.constant(RDX, (links_at + links::NONE) as u64);
     let leave = asm.label();
     asm.code.extend([0x4c, 0x8d, 0x1d]); // lea r11, [rip + leave]
     asm.distance(leave);
@@ -322,10 +336,12 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.code.resize(asm.len().next_multiple_of(64), 0xcc);
     asm.bind(leave);
     let finish = asm.label();
-    asm.store64(guest_reg(regs::PC), RAX);
     asm.lea(false, R8, mem(RDX, -(code::DONE as i32)));
     asm.with_imm(false, CMP, Place::Reg(R8), (code::SYSCALL - code::DONE) as i32);
     asm.jump_on(cc::AE, finish);
+    let unknown = asm.label();
+    go_on(asm, env, cpu_at, irq.wrapping_sub(cpu_at) as i32, links_at, unknown);
+    asm.bind(unknown);
     // Finds the block. This is `Cpu.lookupIn`.
     asm.copy(true, RSI, Place::Reg(RAX));
     asm.shift_imm(true, 5, RSI, 12);
@@ -413,9 +429,51 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     asm.test(true, R9);
     let module = asm.label();
     asm.jump_on(cc::E, module);
+    // For the next time. The code that goes there adds where that is.
+    find_link(asm, links_at);
+    let link = |offset: u32| mem(RDX, offset as i32);
+    asm.store64(link(links::PC), RAX);
+    asm.store64(link(links::CODE), R11);
+    asm.store32(link(links::SLOT), R8);
+    asm.load32(RDI, cpu(c::CURRENT));
+    asm.store32(link(links::ADDRESS), RDI);
+    asm.constant(R10, env.links.epoch as u64);
+    asm.load64(R10, mem(R10, 0));
+    asm.store64(link(links::EPOCH), R10);
+    asm.copy(false, RCX, Place::Reg(RDI));
+    asm.shift_imm(false, 5, RCX, links::BLOCK_SHIFT);
+    asm.with_imm(false, AND, Place::Reg(RCX), (1 << links::BLOCKS_SHIFT) - 1);
+    asm.constant(R11, env.links.linked as u64);
+    asm.store64(sum(R11, RCX, 8, 0), R10);
+    let block = |offset: u32| sum(CPU, RDI, 1, offset.wrapping_sub(cpu_at) as i32);
+    asm.op(NONE, false, 0x0fb7, R10.0, block(block::LENGTH), false);
+    asm.store32(link(links::LENGTH), R10);
+    // Which one of the two it is.
+    asm.load64(R10, block(block::GENERATION));
+    asm.store64(link(links::GENERATION), R10);
+    asm.with_imm(true, ADD, Place::Reg(RSI), c::TLB_CODE as i32);
+    asm.lea(true, R11, mem(RSI, c::TLB_CODE_ENTRY as i32));
+    asm.arith(true, CMP, R10, mem(RSI, 0));
+    asm.op(NONE, true, 0x0f40 | u32::from(cc::NE), RSI.0, Place::Reg(R11), false);
+    asm.store64(link(links::PAGE), RSI);
+    // When its region has to grow.
+    let closed = asm.label();
+    asm.constant(R10, links::NEVER as u32 as u64);
+    asm.with_imm(true, CMP, sum(CPU, R8, 8, c::PAGES as i32), 0);
+    asm.jump_on(cc::L, closed);
+    asm.op(NONE, false, 0x0fb7, R10.0, sum(CPU, R8, 2, c::SIZES as i32), false);
+    asm.constant(R11, 1);
+    asm.shift_imm(false, 5, R10, 10);
+    asm.op(NONE, false, 0x0f40 | u32::from(cc::E), R10.0, Place::Reg(R11), false);
+    asm.op(NONE, false, 0x0faf, R10.0, cpu(c::GROW_THRESHOLD), false);
+    asm.bind(closed);
+    asm.store32(link(links::LIMIT), R10);
+    asm.store32(mem(RSP, frame::LIMIT), R10);
+    asm.load32(RCX, block(block::STATE));
     asm.call_or_jump(4, Place::Reg(R9));
     // Code that was a module.
     asm.bind(module);
+    asm.store64(guest_reg(regs::PC), RAX);
     save_flags(asm);
     asm.constant(RCX, env.memory as u64);
     asm.lea(true, regs_param, mem(REGS, -128));
@@ -430,6 +488,7 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     restore(asm);
     asm.call_or_jump(4, mem(R11, 0));
     asm.bind(finish);
+    asm.store64(guest_reg(regs::PC), RAX);
     save_flags(asm);
     asm.load64(RAX, mem(RSP, frame::BUDGET));
     asm.shift_imm(true, 4, RAX, 8);
@@ -440,6 +499,76 @@ pub fn shared(asm: &mut Asm, env: &Env, cpu_at: u32, irq: u32) -> Shared {
     let tables = asm.len();
     asm.code.extend(vectors::flag_tables());
     Shared { enter: 0, tables, cpu: cpu_at, irq }
+}
+
+/// The place of the link for the `pc` in `rax`, to `rdx`. Changes `r10`.
+fn find_link(asm: &mut Asm, links_at: usize) {
+    asm.copy(false, RDX, Place::Reg(RAX));
+    asm.shift_imm(false, 5, RDX, links::PC_SHIFT);
+    asm.arith(false, XOR, RDX, Place::Reg(RAX));
+    asm.shift_imm(false, 4, RDX, links::SHIFT - 2);
+    asm.with_imm(false, AND, Place::Reg(RDX), ((1 << links::COUNT_SHIFT) - 1) << links::SHIFT);
+    asm.constant(R10, links_at as u64);
+    asm.arith(true, ADD, RDX, Place::Reg(R10));
+}
+
+/// Goes on in the block at the `pc` in `rax`, if there is a link to it, and else at
+/// `unknown`. There, only `rcx` and what is not in use between blocks has changed.
+fn go_on(asm: &mut Asm, env: &Env, cpu_at: u32, irq: i32, links_at: usize, unknown: Label) {
+    use layout::{block, cpu as c};
+    let not = asm.label();
+    asm.copy(false, RCX, Place::Reg(RDX));
+    find_link(asm, links_at);
+    let link = |offset: u32| mem(RDX, offset as i32);
+    asm.arith(true, CMP, RAX, link(links::PC));
+    asm.jump_on(cc::NE, not);
+    asm.constant(R10, env.links.epoch as u64);
+    asm.load64(R10, mem(R10, 0));
+    asm.arith(true, CMP, R10, link(links::EPOCH));
+    asm.jump_on(cc::NE, not);
+    asm.load64(R10, link(links::PAGE));
+    asm.load64(R10, mem(R10, 0));
+    asm.arith(true, CMP, R10, link(links::GENERATION));
+    asm.jump_on(cc::NE, not);
+    // May it run?
+    asm.load32(R9, link(links::LENGTH));
+    asm.load64(R10, mem(RSP, frame::BUDGET));
+    asm.arith(true, SUB, R10, Place::Reg(R9));
+    asm.jump_on(cc::B, not);
+    asm.with_imm(false, CMP, mem(CPU, irq), 0);
+    asm.jump_on(cc::NE, not);
+    // Is it in another region? The host has to know which code runs.
+    let near = asm.label();
+    asm.load32(RDI, link(links::ADDRESS));
+    asm.load64(R8, link(links::CODE));
+    asm.load64(R11, mem(RSP, frame::CONTEXT));
+    asm.arith(true, CMP, R8, mem(R11, 8));
+    asm.jump_on(cc::E, near);
+    // kwemu counts that, if this one can grow.
+    let closed = asm.label();
+    asm.load32(R9, mem(RSP, frame::LIMIT));
+    asm.with_imm(false, CMP, Place::Reg(R9), links::NEVER);
+    asm.jump_on(cc::E, closed);
+    let hits = sum(CPU, RDI, 1, block::HITS.wrapping_sub(cpu_at) as i32);
+    asm.load32(RSI, hits);
+    asm.with_imm(false, ADD, Place::Reg(RSI), 1);
+    asm.arith(false, CMP, RSI, Place::Reg(R9));
+    asm.jump_on(cc::AE, not);
+    asm.store32(hits, RSI);
+    asm.bind(closed);
+    asm.store64(mem(R11, 8), R8);
+    asm.load32(R9, link(links::SLOT));
+    asm.store32(cpu(c::CURRENT_SLOT), R9);
+    asm.load32(R9, link(links::LIMIT));
+    asm.store32(mem(RSP, frame::LIMIT), R9);
+    asm.bind(near);
+    // It does.
+    asm.store64(mem(RSP, frame::BUDGET), R10);
+    asm.store64(cpu(c::CURRENT), RDI);
+    asm.call_or_jump(4, link(links::ENTRY));
+    asm.bind(not);
+    asm.copy(false, RDX, Place::Reg(RCX));
+    asm.jump(unknown);
 }
 
 /// From the frame to the guest's registers. Only changes `r8`, `r9` and `r10`.
@@ -570,48 +699,39 @@ impl<'a> Direct<'a> {
         self.asm.bind(fast);
         let start = self.asm.len();
         // The block's state is in `ecx`. The member's number comes from the guest's memory.
+        // Each has its own way in, which goes to the link in `rdx`.
+        let members: Vec<Label> = self.blocks.iter().map(|_| self.asm.label()).collect();
         if self.blocks.len() > 1 {
             self.asm.shift_imm(false, 5, RCX, 16);
             self.asm.with_imm(false, AND, Place::Reg(RCX), 0xff);
             self.asm.constant(RAX, 0);
             self.asm.with_imm(false, CMP, Place::Reg(RCX), self.blocks.len() as i32);
             self.asm.op(NONE, false, 0x0f40 | u32::from(cc::AE), RCX.0, Place::Reg(RAX), false);
-            self.asm.op(NONE, false, 0x0fab, RCX.0, Place::Reg(RAX), false); // bts
-            self.asm.store32(mem(RSP, frame::CHECKED), RAX);
-        } else {
-            self.asm.store_imm(false, mem(RSP, frame::CHECKED), 1);
-        }
-        self.load_registers();
-        let unusual = self.asm.label();
-        if self.floats {
-            // `test`
-            self.asm.op(NONE, false, 0xf7, 0, guest_reg(layout::regs::FPCR), false);
-            self.asm.i32(layout::regs::FPCR_UNUSUAL as i32);
-            self.asm.jump_on(cc::NE, unusual);
-        }
-        if self.blocks.len() > 1 {
             let table = self.asm.label();
-            self.asm.code.extend([0x48, 0x8d, 0x15]); // lea rdx, [rip + table]
+            self.asm.code.extend([0x48, 0x8d, 0x05]); // lea rax, [rip + table]
             self.asm.distance(table);
-            self.asm.op(NONE, true, 0x63, RCX.0, sum(RDX, RCX, 4, 0), false);
-            self.asm.arith(true, ADD, RCX, Place::Reg(RDX));
+            self.asm.op(NONE, true, 0x63, RCX.0, sum(RAX, RCX, 4, 0), false);
+            self.asm.arith(true, ADD, RCX, Place::Reg(RAX));
+            self.asm.store64(mem(RDX, links::ENTRY as i32), RCX);
             self.asm.call_or_jump(4, Place::Reg(RCX));
-            self.asm.tables.push((table, bodies.to_vec()));
+            self.asm.tables.push((table, members.clone()));
         } else {
-            self.asm.jump(bodies[0]);
+            self.asm.code.extend([0x48, 0x8d, 0x0d]); // lea rcx, [rip + member]
+            self.asm.distance(members[0]);
+            self.asm.store64(mem(RDX, links::ENTRY as i32), RCX);
         }
-        if self.floats {
-            // The interpreter does all of it.
-            self.asm.bind(unusual);
-            for (i, block) in self.blocks.iter().enumerate() {
-                let start = self.stub(0, Exit::Leave(block.pc, 0, i));
-                self.asm.with_imm(false, CMP, Place::Reg(RCX), i as i32);
-                if i + 1 < self.blocks.len() {
-                    self.asm.jump_on(cc::E, start);
-                } else {
-                    self.asm.jump(start);
-                }
+        for (i, member) in members.into_iter().enumerate() {
+            self.asm.bind(member);
+            self.asm.store_imm(false, mem(RSP, frame::CHECKED), 1i32 << i);
+            self.load_registers();
+            if self.floats {
+                // The interpreter does all of it. This is a `test`.
+                self.asm.op(NONE, false, 0xf7, 0, guest_reg(layout::regs::FPCR), false);
+                self.asm.i32(layout::regs::FPCR_UNUSUAL as i32);
+                let unusual = self.stub(0, Exit::Leave(self.blocks[i].pc, 0, i));
+                self.asm.jump_on(cc::NE, unusual);
             }
+            self.asm.jump(bodies[i]);
         }
         start
     }

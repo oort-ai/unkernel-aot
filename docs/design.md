@@ -272,6 +272,7 @@ is not there: the host uses its code instead. The kernel itself is the same.
 - **On AArch64, most instructions stay what they are**, with other numbers for the registers.
   Accesses to memory, jumps, and what depends on `pc` become others. What comes with these does
   not touch the flags, so that the guest's can stay in the host's all the time.
+- **A block remembers the way to the next one.** See [below](#from-one-block-to-the-next).
 - **Windows** has other rules for calls, which only matter where the code is entered and left,
   and where it calls the interpreter: other registers for the arguments, a fifth one on the
   stack, and more registers that belong to the caller.
@@ -351,6 +352,51 @@ A program in Go is full of atomic instructions (medians of four to six runs, x86
 | ChaCha20-Poly1305 | 176 MB/s | 344 MB/s | 1.9 × | 3849 MB/s |
 
 These vary by a quarter from run to run. The last one has no such instructions.
+
+#### From one block to the next
+
+kwemu compiles up to 16 blocks as one, and these jump to each other. From one of these regions to
+another, the code has to look up the `pc` in kwemu's state: a hash, two places where the block can be,
+whether it is still valid, and where its code is. In a shell loop or `awk`, that happens every 25 ns or
+so, and took 20 to 30% of the time.
+
+So the code keeps what it found, in a table of 4,096 links by `pc`, for each processor of the
+guest. 95 to 99.8% of the jumps find theirs, and then only check that
+
+- the generation of the page is the same. kwemu gives a page another one when it is flushed, mapped
+  anew, or written to.
+- the epoch is the same. This is ours: it goes up when code comes or goes, and when kwemu
+  puts another block where one with a link was. kwemu has no hook for the last one, but `build.rs`
+  has one for [code that is known](#code-that-is-known).
+- the budget lasts, and there is no interrupt.
+
+Otherwise, the code looks it up as before. Nothing has to know who jumps to a block, so that there
+is nothing to undo when it goes away. This also works for `ret` and `br`. It is
+not where the code is patched to jump directly: kwemu does not tell when a page is flushed.
+
+What is in kwemu's state stays as it was, as kwemu goes on from there: which block runs, and how
+often a region goes on in others, which is when it grows.
+
+| CPU time without the boot, x86-64 (lower quartiles of 15 runs) | Before | With links | |
+| --- | --- | --- | --- |
+| Shell loop, 80,000 turns | 1261 ms | 1097 ms | −13% |
+| Shell loop with functions, 60,000 turns | 1179 ms | 1109 ms | −6% |
+| `awk`, 250,000 turns | 1328 ms | 1288 ms | −3% |
+| `seq 40000 \| sort -r \| gzip` | 381 ms | 354 ms | −7% |
+| `seq`, `grep`, `sed`, `md5sum` | 1411 ms | 1352 ms | −4% |
+
+These vary by some 4% from one measurement to the next. Programs that are over soon gain nothing
+that we could measure, and neither does `sha256sum`, which stays in one region.
+
+The time for a jump is mostly spent waiting for memory, not on instructions. That is why
+these did not help:
+
+- To have a link, the check and the jump at each branch whose target is known, as other translators
+  do. This was 6 to 9% slower than the table, as there is much more code.
+- To compute the place in the table when compiling. There was no difference.
+
+What is left is mostly that a region writes the guest's registers to memory at its end, and the
+next one reads them again.
 
 ## Host calls
 

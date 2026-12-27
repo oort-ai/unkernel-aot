@@ -72,6 +72,14 @@ pub struct Links {
     /// The index in the table of the first one.
     pub first: u32,
     pub count: u32,
+    /// The address of a `u64` that is not 0, and has another value than ever before each time
+    /// that one of those pointers changes, and that kwemu replaces a block that is in
+    /// `linked`. Only code of `direct` uses it, for `direct::links`, and also changes it.
+    pub epoch: usize,
+    /// The address of 32,768 `u64`, one for each of kwemu's blocks. The index is the block's
+    /// address in units of 8 bytes, modulo their number. Such code writes the epoch there
+    /// when it makes a link to the block.
+    pub linked: usize,
 }
 
 /// What compiled code can reach.
@@ -187,6 +195,7 @@ struct Direct {
     asm: arch::Asm,
     shared: arch::direct::Shared,
     _code: Region,
+    _links: Box<[direct::links::Link]>,
 }
 
 impl Compiler {
@@ -255,11 +264,13 @@ impl Compiler {
                     return Err(Refusal::Request);
                 }
                 let mut asm = arch::Asm::new(host);
-                let shared = arch::direct::shared(&mut asm, &self.env, request.cpu, irq);
+                let links = direct::links::table();
+                let shared =
+                    arch::direct::shared(&mut asm, &self.env, request.cpu, irq, links.as_ptr() as usize);
                 let code = asm.finish().map_err(|_| Refusal::Host)?;
                 let region = self.arena.add(code).ok().flatten().ok_or(Refusal::Host)?;
                 let shared = shared.at(region.start() as usize);
-                self.direct.insert(Direct { asm, shared, _code: region })
+                self.direct.insert(Direct { asm, shared, _code: region, _links: links })
             }
         };
         let is_low = blocks.iter().all(|b| i32::try_from(b.address).is_ok());

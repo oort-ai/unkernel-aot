@@ -352,7 +352,7 @@ impl Compiler {
             reach: [0; BASES],
             memory: 0,
             callee: 0,
-            links: Links { code: 0, first: 0, count: 0 },
+            links: Links { code: 0, first: 0, count: 0, epoch: 0, linked: 0 },
             work: 0,
         }
     }

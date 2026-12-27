@@ -25,6 +25,8 @@ pub mod layout {
         /// Operations are numbered. From this one on, the numbers go on when the place for
         /// them starts again, which is as large as the mask says.
         pub const FIRST_KEPT: u32 = 144;
+        /// Changes when kwemu has dropped blocks to make room for others.
+        pub const DROPPED: u32 = 160;
         pub const KEPT_MASK: u32 = 168;
         /// Pairs of a tag and what to add to a guest's address. The next one is for
         /// writing.
@@ -80,6 +82,74 @@ pub mod layout {
     pub mod region {
         pub const LENGTH: u32 = 8;
         pub const MEMBERS: u32 = 24;
+    }
+}
+
+/// What code of `direct` keeps of the blocks that it went on in, to do it faster the next
+/// time.
+///
+/// Where a block is in kwemu's state takes a hash and a search, and where its code is, a few
+/// more tables. A link has the results for one `pc`, without a look at the block. That is
+/// right as long as
+///
+/// - the block's page has the generation that it had: kwemu gives it another one when it is
+///   mapped anew, flushed or written to,
+/// - the epoch is the same, which is that no compiled code came or went, and that no block
+///   that has a link was replaced. See [`Links::epoch`](crate::Links::epoch).
+///
+/// So nothing has to find the links to a block that goes away. All of this is in the host's
+/// memory, as it has addresses of code.
+///
+/// The place of a link comes from the `pc`, and all code uses the same ones. The other way is
+/// to have one at each branch, with a copy of the code that checks it. This is what is often
+/// done, and was slower: there are many more branches than blocks that they go to.
+pub mod links {
+    use std::cell::UnsafeCell;
+
+    const COUNT: usize = 1 << COUNT_SHIFT;
+    pub const COUNT_SHIFT: u32 = 12;
+    pub const SIZE: usize = 1 << SHIFT;
+    pub const SHIFT: u32 = 6;
+    /// How far to shift a `pc` before the exclusive or with itself, so that the same place in
+    /// two pages is not the same one here. Of the result, this drops the bits that are
+    /// always 0, and takes those of [`COUNT_SHIFT`].
+    pub const PC_SHIFT: u32 = 11;
+
+    // What is at which offset. The first three are never 0 in one that is used.
+    pub const PC: u32 = 0;
+    pub const EPOCH: u32 = 8;
+    /// The generation of the block's page, and the host's address of that.
+    pub const GENERATION: u32 = 16;
+    pub const PAGE: u32 = 24;
+    /// Where to enter the code, and the pointer that has it.
+    pub const ENTRY: u32 = 32;
+    pub const CODE: u32 = 40;
+    pub const SLOT: u32 = 48;
+    /// kwemu counts how often a region goes on in others, until it is to grow. This is how
+    /// often the block's region may, or [`NEVER`].
+    pub const LIMIT: u32 = 52;
+    /// Where the kernel sees the block.
+    pub const ADDRESS: u32 = 56;
+    /// How many instructions it has.
+    pub const LENGTH: u32 = 60;
+
+    pub const NEVER: i32 = -1;
+
+    /// After the links, there is one that is never used, for code that is entered without
+    /// one. It starts with the value of `DROPPED` that was seen last.
+    pub const NONE: usize = COUNT * SIZE;
+
+    /// How many there are in [`Links::linked`](crate::Links::linked), and how far to shift a
+    /// block's address for them.
+    pub const BLOCKS_SHIFT: u32 = 15;
+    pub const BLOCK_SHIFT: u32 = 3;
+
+    /// Only compiled code uses what is in it.
+    #[repr(C, align(64))]
+    pub struct Link(UnsafeCell<[u8; SIZE]>);
+
+    pub fn table() -> Box<[Link]> {
+        (0..=COUNT).map(|_| Link(UnsafeCell::new([0; SIZE]))).collect()
     }
 }
 

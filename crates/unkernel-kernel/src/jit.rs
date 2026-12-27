@@ -42,6 +42,18 @@ pub struct Links {
     /// The index of the first one in the kernel's table.
     pub first: u32,
     pub count: u32,
+    /// The address of a `u64` that is never 0, and another number each time that one of the
+    /// pointers changes, or that kwemu replaces a block that is in `linked`. Compiled code may
+    /// add 1 as well.
+    pub epoch: usize,
+    /// The address of [`Links::BLOCKS`] of `u64`, one for each of kwemu's blocks, at the
+    /// block's address in units of 8 bytes, modulo their number. Compiled code writes the
+    /// epoch there when it keeps something about the block.
+    pub linked: usize,
+}
+
+impl Links {
+    pub const BLOCKS: usize = 1 << 15;
 }
 
 /// What compiled code uses. It stays valid until the kernel is dropped.
@@ -222,6 +234,10 @@ pub(crate) struct Jit {
     pending: Option<Code>,
     /// The registers of what ran last.
     regs: u32,
+    /// See [`Links::epoch`]. Compiled code reads it, so it must not move.
+    epoch: Box<Epoch>,
+    /// See [`Links::linked`].
+    linked: Box<[Cell<u64>]>,
     /// When to compile.
     hot: Hot,
     known: Arc<Known>,
@@ -253,6 +269,10 @@ impl Hot {
     const KNOWN: u32 = 8;
 }
 
+/// Alone in its cache line, as all code reads it all the time.
+#[repr(align(64))]
+struct Epoch(Cell<u64>);
+
 impl Default for Jit {
     fn default() -> Self {
         Self {
@@ -260,6 +280,8 @@ impl Default for Jit {
             slots: Box::new([const { None }; COUNT]),
             pending: None,
             regs: 0,
+            epoch: Box::new(Epoch(Cell::new(1))),
+            linked: (0..Links::BLOCKS).map(|_| Cell::new(0)).collect(),
             hot: Hot::MODULES,
             known: Arc::default(),
             hashes: Vec::new(),
@@ -269,7 +291,13 @@ impl Default for Jit {
 }
 
 impl Jit {
+    /// What compiled code keeps about blocks is not right any more.
+    fn changed(&self) {
+        self.epoch.0.set(self.epoch.0.get() + 1);
+    }
+
     fn replace(&mut self, index: usize, slot: Option<Box<Slot>>) {
+        self.changed();
         self.retired.retain(|slot| slot.calls.get() > 0);
         self.retired
             .extend(std::mem::replace(&mut self.slots[index], slot).filter(|slot| slot.calls.get() > 0));
@@ -303,7 +331,13 @@ impl Host {
         const CHAINS: i32 = 512;
         // There are some more, which we do not have.
 
-        let links = Links { code: self.jit.slots.as_ptr() as usize, first: FIRST_SLOT, count: COUNT as u32 };
+        let links = Links {
+            code: self.jit.slots.as_ptr() as usize,
+            first: FIRST_SLOT,
+            count: COUNT as u32,
+            epoch: self.jit.epoch.0.as_ptr() as usize,
+            linked: self.jit.linked.as_ptr() as usize,
+        };
         let env = Env { memory: self.memory.address(), size: self.memory.len(), call: call::<Host>, links };
         let calls = &mut self.calls;
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
@@ -353,6 +387,7 @@ impl Host {
     /// Instead of kwemu's `emitModule`: whether it is done. If so, `result` is the size of
     /// the module, and that there was no error.
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
+        self.jit.changed();
         self.hash_blocks(cpu as u32, block as u32, region as u32);
         self.jit.pending = None;
         self.jit.pending = self.jit_directly(result, [cpu, block, region], limit);
@@ -382,6 +417,10 @@ impl Host {
     /// kwemu has decoded a block. Returns how many instructions have to run in it before it
     /// is compiled.
     pub(crate) fn jit_decoded(&mut self, cpu: i64, block: i64) -> i32 {
+        // What was there before may have been compiled.
+        if self.jit.linked[block as usize / 8 % Links::BLOCKS].get() == self.jit.epoch.0.get() {
+            self.jit.changed();
+        }
         self.set_hot(cpu);
         let hot = self.memory.read_u32((cpu as u32 as usize).saturating_add(INSTRUCTIONS)).unwrap_or(0);
         // 0 means never: there is no compiler.

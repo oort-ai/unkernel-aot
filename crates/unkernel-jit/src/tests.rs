@@ -8,7 +8,7 @@ mod vectors;
 
 const PAGE: usize = 65536;
 
-const NO_LINKS: Links = Links { code: 0, first: 0, count: 0 };
+const NO_LINKS: Links = Links { code: 0, first: 0, count: 0, epoch: 0, linked: 0 };
 
 /// What `call` finds at the context's address.
 #[repr(C)]
@@ -109,7 +109,13 @@ fn compile_linked(module: &[u8], memory: &mut [u8], features: arch::Features) ->
         size: memory.len() as u64,
         threads: false,
         call,
-        links: Links { code: links.as_ptr() as usize, first: FIRST_LINKED, count: links.len() as u32 },
+        links: Links {
+            code: links.as_ptr() as usize,
+            count: links.len() as u32,
+            first: FIRST_LINKED,
+            epoch: 0,
+            linked: 0,
+        },
     };
     let mut compiler = Compiler::new(env).unwrap();
     compiler.compiler = compile::Compiler::new(features);
