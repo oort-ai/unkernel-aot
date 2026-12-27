@@ -225,7 +225,19 @@ is not there: the host uses its code instead. The kernel itself is the same.
 - **It is tested against the interpreter**, with random programs, and with all other test suites.
   Some of the programs are all about infinities, NaNs and what is close to a limit.
 
-These are from x86-64. We have not measured AArch64: we only had an emulator of one, and CI.
+On a Mac with Apple silicon, from one run each of `cargo run --release --example bench`, with either
+feature:
+
+| With a boot (medians) | Interpreted | `jit` | `jit-direct` | From `jit` |
+| --- | --- | --- | --- | --- |
+| `sha256sum` of 8 MiB | 1247 ms | 222 ms | 110 ms | −50% |
+| Shell loop, 20,000 turns | 1496 ms | 533 ms | 212 ms | −60% |
+| `awk`, 20,000 turns | 429 ms | 188 ms | 95 ms | −50% |
+| `seq 20000 \| sort -r \| gzip` | 644 ms | 297 ms | 136 ms | −54% |
+| 200 times `/bin/true` | 62 ms | 63 ms | 56 ms | −11% |
+| Boot, `true`, power off | 20 ms | 20 ms | 18 ms | −10% |
+
+The others are from x86-64:
 
 | With a boot (medians of 22 pairs) | `jit` | `jit-direct` | |
 | --- | --- | --- | --- |
