@@ -354,6 +354,59 @@ A program in Go is full of atomic instructions (medians of four to six runs, x86
 
 These vary by a quarter from run to run. The last one has no such instructions.
 
+### What earlier machines found out
+
+Each machine starts without compiled code. The obvious way to help one that runs the same
+programs as another is to keep the code. But that would save little, because compiling is quick:
+
+| Of the time of a run | `jit` | `jit-direct` |
+| --- | --- | --- |
+| Shell loop, 20,000 turns | 20 of 905 ms | 9 of 390 ms |
+| `awk`, 20,000 turns | 7 of 344 ms | 3 of 170 ms |
+| `seq 20000 \| sort -r \| gzip` | 18 of 552 ms | 5 of 240 ms |
+
+It would also have a price. The code has addresses of its machine in it, and the numbers of
+kwemu's operations. These are in the modules too, so that only a quarter to a half of those are the same
+the next time, even at the same addresses. And machines would have to trust code that is there
+because of another guest.
+
+What takes longer is to find out what to compile: a block is interpreted until 16,384 instructions
+have run in it, or 65,536 with modules. A machine [knows what it compiled itself](#code-that-is-known),
+but the next one starts with nothing, unless it is restored from a snapshot. So a `JitProfile` ([`profile.rs`](../crates/unkernel-aot/src/profile.rs))
+keeps that, and no code. When kwemu is about to have a block compiled, its fingerprint
+goes there: a hash of its instructions and their address. When kwemu has decoded a block that the
+machine itself does not know, the host looks there. If the profile knows the fingerprint, the block
+only has to run 2048 instructions, or 8192 with modules, which is the same eighth.
+
+- **Not at once.** kwemu compiles blocks together that go on in each other, and has to have seen
+  them for that.
+- **Once for each block and processor.** After that, it is up to what the machine itself knows.
+- **Only at the same address.** We tried it without addresses, when machines did not know their own
+  code yet: programs at random ones gained nothing.
+- **Nothing depends on it being right.** A wrong or missing fingerprint only changes when a
+  block is compiled. The compiler reads the guest's memory as always.
+- **It is bounded**, as guests decide what goes there: two generations of 65,536 fingerprints, of
+  which the older one is dropped when the newer one is full.
+
+| With a boot, or restored (medians, x86-64) | `jit` | With a profile | `jit-direct` | With a profile |
+| --- | --- | --- | --- | --- |
+| Boot, `true`, power off | 45 ms | 44 ms | 51 ms | 52 ms |
+| 200 times `/bin/true` | 119 ms | 111 ms | 128 ms | 114 ms |
+| Shell loop, 2,000 turns | 271 ms | 240 ms | 115 ms | 102 ms |
+| The same in a restored shell | 201 ms | 198 ms | 79 ms | 69 ms |
+| Shell loop, 20,000 turns | 1296 ms | 1272 ms | 518 ms | 470 ms |
+| `awk`, 20,000 turns | 561 ms | 558 ms | 189 ms | 196 ms |
+| `seq 20000 \| sort -r \| gzip` | 648 ms | 634 ms | 279 ms | 263 ms |
+| `sha256sum` of 8 MiB | 484 ms | 493 ms | 243 ms | 245 ms |
+| `json` in a restored Python | 175 ms | 173 ms | 87 ms | 88 ms |
+
+All have fixed addresses, except for the restored ones. The runs with and without took turns, for 7 s
+each, so the slow ones ran only 5 to 8 times, on a host that was not quiet: differences of 5% are
+noise. The short shell loop took 11 to 17% less with `jit-direct` each time that we measured. Before
+machines knew their own code, a profile took almost half off it, but that is now mostly there
+without one. At random addresses, a profile does not help: 200 processes took from 4% less to 12%
+more.
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's
@@ -538,7 +591,7 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   64 blocks. The first one has the digest of an image, as its UUID; for other disks,
   this is no proof. A machine that can write to
   a disk has to end with its snapshot, because the kernel has parts of the file
-  system in memory, which must match the disk.
+  system in memory, which must match the disk. For [layers](#layers), we can tell.
 - **Network** connections end, since the sockets on the host cannot be saved. The new
   stack does not know them, and answers with a reset. The guest may be waiting for
   data and not send anything, so we send it something that does not fit first.
@@ -546,7 +599,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
-- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known).
+- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known). A
+  [profile](#what-earlier-machines-found-out) can add what other machines compiled.
   The kernel asks again whether there is a compiler, so builds with and without the feature `jit` can read each other's. With and
   without `smp`, they cannot: that is another kernel.
 
@@ -790,5 +844,19 @@ The guest's changes go to the upper directory of an overlay. That is in memory, 
 - **It is locked**, as two kernels with the same ext4 would destroy it. The lock ends with the
   machine, however that ends. After a crash, ext4's journal takes care: we killed processes that were
   writing, and all that the guest had synced was there.
+- **A snapshot needs the layer as it was.** The guest does not have to write anything out for that: its
+  requests are done when the call returns, so once all tasks are parked, its memory and the file
+  together are exact. But if the file has changed since, the kernel would go on with an ext4 that is
+  not there any more, and destroy it. 64 blocks of 8 GiB would not tell. So the file gets a random
+  number when the program is suspended, and loses it before the next write, whoever makes that. It
+  is in the first bytes, which ext4 leaves to boot loaders. The guest has them in its cache with the
+  superblock, so it reads zeros there, and what it writes there is dropped. After a power failure of
+  the host, the number can be there although a write was not lost: to sync it would cost each
+  restored program some milliseconds.
+- **Copies share blocks** where the host can do that: `FICLONE` on Linux, `clonefile` on macOS.
+  Otherwise, we copy what is not a hole. Windows is not asked where those are, so all of the file is
+  read there, but zeros are not written. The first block comes last, so that half a copy is not taken
+  for a layer.
 
-It adds 5 ms to a boot, and 10% to writing 200 MB.
+It adds 5 ms to a boot, and 10% to writing 200 MB. A copy takes 0.2 ms on btrfs, and a shell
+that was restored with it has answered after 10 ms.

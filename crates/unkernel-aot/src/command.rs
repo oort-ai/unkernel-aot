@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::child::{Child, ChildOutput, ChildStdin, Input, Source};
+use crate::layer::LayerDisk;
 use crate::share::{self, Share};
-use crate::snapshot::Data;
+use crate::snapshot::{Data, Disk};
 use crate::terminal::{Screen, Writer};
 use crate::vsock::Stream;
-use crate::{Error, FileDisk, Image, Layer, Machine, MachineBuilder, Network, Snapshot, cpio, host};
+use crate::{Error, Image, Layer, Machine, MachineBuilder, Network, Snapshot, cpio, host};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
@@ -40,6 +41,8 @@ pub struct Command {
     timeout: Option<Duration>,
     #[cfg(feature = "jit")]
     jit: bool,
+    #[cfg(feature = "jit")]
+    jit_profile: Option<crate::JitProfile>,
     max_output: usize,
     restored: Option<Snapshot>,
 }
@@ -126,15 +129,19 @@ impl Command {
             timeout: None,
             #[cfg(feature = "jit")]
             jit: false,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
             max_output: 256 << 20,
             restored: None,
         }
     }
 
-    /// Continues a program where [`Child::snapshot`] saved it, in a machine of its
-    /// own.
+    /// Continues a program where [`Child::snapshot`] or [`Child::suspend`] saved it, in a
+    /// machine of its own.
     ///
-    /// If the saved program had an image, it needs [the same](Self::image). It
+    /// If the saved program had an image, it needs [the same](Self::image), and if it had a
+    /// [layer](Self::layer), that or a [copy](Layer::clone_to), as it was when the program was
+    /// saved. It changes it, so each restored program needs a copy of its own. It
     /// needs a [network](Self::network) if it had one, which can allow something else.
     /// If its input was [piped](Self::stdin_piped) and is still open, it now comes from
     /// [`stdin`](Self::stdin) or [`stdin_piped`](Self::stdin_piped), and ends at once
@@ -201,8 +208,12 @@ impl Command {
     /// failure.
     ///
     /// One machine at a time can use a layer: another one fails with [`Error::Config`], and so
-    /// does one with another image, because the layer only has the differences. Copy the file to
-    /// have two. Programs with a layer cannot be [saved](Child::snapshot).
+    /// does one with another image, because the layer only has the differences.
+    /// [`Layer::clone_to`] makes a copy, for another machine.
+    ///
+    /// To save a program with a layer, [suspend](Child::suspend) it. To
+    /// [restore](Self::restore) it, give it the same layer, if nobody has used that since, or a
+    /// copy from before that.
     pub fn layer(mut self, layer: impl Into<Layer>) -> Self {
         self.layer = Some(layer.into());
         self
@@ -346,6 +357,16 @@ impl Command {
         self
     }
 
+    /// Compiles sooner what ran often in other machines with this [profile](crate::JitProfile),
+    /// and adds to it what does here (default: none). It makes no difference without
+    /// [`jit`](Self::jit), and little without [`fixed_addresses`](Self::fixed_addresses), unless
+    /// the machines are [restored](Self::restore).
+    #[cfg(feature = "jit")]
+    pub fn jit_profile(mut self, profile: &crate::JitProfile) -> Self {
+        self.jit_profile = Some(profile.clone());
+        self
+    }
+
     /// Has programs in the guest always use the same addresses (default: no). Compiled code
     /// is for some address, so many processes of one program, as shell scripts start them,
     /// can then share it: such scripts take up to half the time, with `jit`.
@@ -397,7 +418,7 @@ impl Command {
             machine = machine.disk(image.disk());
         }
         if let Some(layer) = layer {
-            machine = machine.disk(layer);
+            machine = machine.layer(layer);
         }
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
@@ -409,6 +430,9 @@ impl Command {
         #[cfg(feature = "jit")]
         {
             machine = machine.jit(self.jit);
+            if let Some(profile) = &self.jit_profile {
+                machine = machine.jit_profile(profile);
+            }
         }
         let (mut machine, (stdin, stdout, stderr, status, servers)) = machine.spawn_with(|shared| {
             if let (Some(screen), Some((cols, rows))) = (&screen, self.terminal) {
@@ -446,14 +470,22 @@ impl Command {
         })
     }
 
-    fn open_layer(&self) -> Result<Option<FileDisk>, Error> {
+    fn open_layer(&self) -> Result<Option<LayerDisk>, Error> {
+        if let Some(snapshot) = &self.restored {
+            match (snapshot.data().disks.iter().any(Disk::is_layer), &self.layer) {
+                (true, None) => {
+                    return Err(Error::Config(
+                        "the program had a layer, and needs it again, or a copy".into(),
+                    ));
+                }
+                (false, Some(_)) => return Err(Error::Config("the program had no layer".into())),
+                _ => {}
+            }
+        }
         match (&self.layer, &self.image) {
             (None, _) => Ok(None),
-            (Some(_), _) if self.restored.is_some() => {
-                Err(Error::Config("a restored program cannot have a layer".into()))
-            }
             (Some(_), None) => Err(Error::Config("a layer is for the files of an image".into())),
-            (Some(layer), Some(image)) => layer.open(image).map(Some),
+            (Some(layer), Some(image)) => layer.open(image, self.restored.is_none()).map(Some),
         }
     }
 

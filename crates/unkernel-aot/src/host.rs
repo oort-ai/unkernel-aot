@@ -14,13 +14,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unkernel_kernel::{Fault, HostCalls, Memory, PAGE_SIZE, Parking, SharedMemory};
 
+use crate::disk::Attached;
 use crate::fiber::{self, Current};
 use crate::net::{self, Link};
 use crate::share::{self, Served};
 use crate::shm;
-use crate::snapshot::{self, Data, Disk, Snapshot};
+use crate::snapshot::{self, Data, Snapshot};
 use crate::vsock::{self, Vsock};
-use crate::{BlockDevice, Error, Exit};
+use crate::{Error, Exit};
 #[cfg(feature = "smp")]
 use unkernel_kernel::Kernel;
 
@@ -340,6 +341,8 @@ pub struct Common {
     pub threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     #[cfg(feature = "jit")]
     pub jit: Option<crate::jit::Start>,
+    #[cfg(feature = "jit")]
+    pub jit_profile: Option<crate::JitProfile>,
 }
 
 impl Common {
@@ -356,6 +359,8 @@ impl Common {
             threads: Arc::default(),
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
         }
     }
 
@@ -399,7 +404,7 @@ pub struct HostState {
     /// NUL-terminated.
     args: Vec<Vec<u8>>,
     initrd: Vec<u8>,
-    disks: Vec<Box<dyn BlockDevice>>,
+    disks: Vec<Attached>,
     fds: BTreeMap<i32, Fd>,
     /// The bits of the others that the first one has started.
     #[cfg(feature = "smp")]
@@ -411,7 +416,7 @@ pub struct HostState {
 
 impl HostState {
     /// The first processor.
-    pub fn new(common: Common, cmdline: &str, initrd: Vec<u8>, disks: Vec<Box<dyn BlockDevice>>) -> Self {
+    pub fn new(common: Common, cmdline: &str, initrd: Vec<u8>, disks: Vec<Attached>) -> Self {
         Self {
             common,
             cpu: 0,
@@ -674,8 +679,7 @@ impl HostState {
         }
         let mut disks = Vec::new();
         for disk in &mut self.disks {
-            disk.flush()?;
-            disks.push(Disk::new(disk.as_mut())?);
+            disks.push(disk.save()?);
         }
         // Before anything here is locked, because it waits for their threads.
         let served = self.common.shared.shares.get().map_or(&[][..], |served| served);
@@ -1188,6 +1192,6 @@ impl HostCalls for HostState {
 
     #[cfg(feature = "jit")]
     fn jit(&mut self, env: unkernel_kernel::jit::Env) -> Option<Box<dyn unkernel_kernel::jit::Compiler>> {
-        self.common.jit?(env, self.common.shared.jit.clone())
+        self.common.jit?(env, self.common.shared.jit.clone(), self.common.jit_profile.clone())
     }
 }
