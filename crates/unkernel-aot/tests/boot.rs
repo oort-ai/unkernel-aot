@@ -245,3 +245,13 @@ fn supplementary_groups() {
     let out = command.output().unwrap();
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("0 70\n{groups}1\n"));
 }
+
+#[test]
+fn addresses_are_random_unless_told() {
+    let script = "for i in 1 2 3; do head -n 1 /proc/self/maps | cut -d ' ' -f 1; done | sort -u | wc -l";
+    let command = Command::new("sh").args(["-c", script]).with_features();
+    for (command, expected) in [(command.clone(), "3\n"), (command.fixed_addresses(true), "1\n")] {
+        let out = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}

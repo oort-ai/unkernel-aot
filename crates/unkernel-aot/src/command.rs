@@ -28,6 +28,7 @@ pub struct Command {
     stdin: Stdin,
     /// Its columns and rows.
     terminal: Option<(u16, u16)>,
+    fixed_addresses: bool,
     files: Vec<(String, u32, Vec<u8>)>,
     shares: Vec<Shared>,
     network: Network,
@@ -111,6 +112,7 @@ impl Command {
             image: None,
             stdin: Stdin::Null,
             terminal: None,
+            fixed_addresses: false,
             files: Vec::new(),
             shares: Vec::new(),
             network: Network::new(),
@@ -302,6 +304,18 @@ impl Command {
         self
     }
 
+    /// Has programs in the guest always use the same addresses (default: no). Compiled code
+    /// is for some address, so many processes of one program, as shell scripts start them,
+    /// can then share it: such scripts take up to half the time, with [`jit`](Self::jit).
+    /// Others are as fast as before.
+    ///
+    /// Linux makes addresses random so that bugs of a program are harder to exploit. Leave that
+    /// on if the program takes input that you do not trust.
+    pub fn fixed_addresses(mut self, on: bool) -> Self {
+        self.fixed_addresses = on;
+        self
+    }
+
     /// How much [`output`](Self::output) and [`Child::wait_with_output`] collect
     /// of each stream, before they stop the machine and fail with
     /// [`Error::TooMuchOutput`] (default 256 MiB). It bounds what a guest can make
@@ -400,7 +414,13 @@ impl Command {
         initrd.file(&format!("{DIR}/init"), 0o700, include_bytes!("guest/init.sh"));
         // The kernel starts the others when it is idle for the first time. The program is not
         // to see fewer than there will be.
-        let cmdline = if self.cpus > 1 { format!("{CMDLINE} kw.smp=boot") } else { CMDLINE.into() };
+        let mut cmdline = CMDLINE.to_string();
+        if self.cpus > 1 {
+            cmdline += " kw.smp=boot";
+        }
+        if self.fixed_addresses {
+            cmdline += " norandmaps";
+        }
         let machine = Machine::builder().cmdline(cmdline).initrd(initrd.finish()).memory_mib(self.memory_mib);
         Ok((machine, shares))
     }

@@ -3,7 +3,8 @@
 //! `cargo run --release --example oci -- alpine:3.22 cat /etc/os-release`
 //!
 //! Without a program, it runs the image's default. Instead of a name, it takes a
-//! file that `unkernel-oci` converted.
+//! file that `unkernel-oci` converted. A name is only looked up in its registry the first
+//! time. With `--pull` before the image, that happens again.
 //!
 //! The program has no network, unless `--net` comes before the image: with `all`,
 //! or a destination, such as `pypi.org:443`, as often as needed.
@@ -17,6 +18,9 @@
 //! The program gets the input of this one. If that and the output are a terminal, the
 //! program has one, too, so that `alpine:3.22 sh` is a shell with a prompt. Ctrl-C then goes to
 //! the program. `-it`, as Docker has it, is not needed, and does nothing.
+//!
+//! With `--fixed-addresses` before the image, scripts that start many processes are faster with
+//! the feature `jit`, but programs are easier to attack.
 //!
 //! With `cargo run --features jit`, guest code that runs often is compiled, and with
 //! `--features smp`, `--cpus 4` before the image gives it four processors.
@@ -34,15 +38,29 @@ use unkernel_aot::{Image, Network};
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
-    let usage = "usage: oci [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT]... \
+    let usage = "usage: oci [--pull] [--fixed-addresses] [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT]... \
                  [-v HOST_DIR:GUEST_DIR[:rw]]... [--cpus N] IMAGE [ARG]...";
     let (mut all, mut destinations, mut ports, mut shares) = (false, Vec::new(), Vec::new(), Vec::new());
     let mut cpus = 1;
-    while let Some(option) =
-        args.next_if(|a| matches!(&**a, "--net" | "-p" | "-v" | "--cpus" | "-i" | "-t" | "-it"))
-    {
-        if matches!(&*option, "-i" | "-t" | "-it") {
-            continue;
+    let (mut pull, mut fixed) = (false, false);
+    let is_option = |a: &String| {
+        matches!(
+            &**a,
+            "--pull" | "--fixed-addresses" | "--net" | "-p" | "-v" | "--cpus" | "-i" | "-t" | "-it"
+        )
+    };
+    while let Some(option) = args.next_if(is_option) {
+        match &*option {
+            "-i" | "-t" | "-it" => continue,
+            "--pull" => {
+                pull = true;
+                continue;
+            }
+            "--fixed-addresses" => {
+                fixed = true;
+                continue;
+            }
+            _ => {}
         }
         match args.next().ok_or(usage)? {
             a if option == "-v" => shares.push(a),
@@ -57,7 +75,13 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let network = ports.into_iter().fold(network, |n, (host, guest)| n.publish_on(host, guest));
 
     let name = args.next().ok_or(usage)?;
-    let image = if Path::new(&name).is_file() { Image::open(name)? } else { Image::pull(&name)? };
+    let image = if Path::new(&name).is_file() {
+        Image::open(name)?
+    } else if pull {
+        Image::pull(&name)?
+    } else {
+        Image::pull_missing(&name)?
+    };
     let command = if args.peek().is_some() { image.command_with(args)? } else { image.command()? };
     let command = shares.iter().try_fold(command, |command, share| {
         let (paths, writable) = share.strip_suffix(":rw").map_or((&**share, false), |paths| (paths, true));
@@ -65,6 +89,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let (host, guest) = paths.rsplit_once(':').ok_or(usage)?;
         Ok::<_, &str>(if writable { command.share_writable(host, guest) } else { command.share(host, guest) })
     })?;
+    let command = command.fixed_addresses(fixed);
     #[cfg(feature = "jit")]
     let command = command.jit(true);
     #[cfg(feature = "smp")]

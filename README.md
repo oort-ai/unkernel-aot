@@ -14,7 +14,7 @@ use unkernel_aot::Command;
 let out = Command::new("uname").arg("-sm").output()?;
 assert_eq!(out.stdout, b"Linux aarch64\n");
 
-let python = unkernel_aot::Image::pull("python:3.13-slim")?;
+let python = unkernel_aot::Image::pull_missing("python:3.13-slim")?;
 let out = python.command_with(["python", "-c", "print(6 * 7)"])?.output()?;
 assert_eq!(out.stdout, b"42\n");
 
@@ -90,10 +90,14 @@ make `Command`s with the image's entry point, environment, working directory and
 user. An image is converted once, to a single file, and is not changed by the
 machines that use it. Images for anything but `linux/arm64` are refused.
 
+`Image::pull` asks the registry each time whether the name stands for another image by now.
+`Image::pull_missing` does so only if it was never pulled, which saves up to a second for each
+run, and works without a network. It is to `pull` what `docker run` is to `docker pull`.
+
 ```rust
 // A private image, with what `docker login` has saved.
 let image = Image::pull_with(&Registry::new().docker_credentials(), "ghcr.io/me/app:1")?;
-// Deletes what was not pulled for 30 days.
+// Deletes what was not used for 30 days.
 Image::prune(Duration::from_secs(30 * 24 * 60 * 60))?;
 ```
 
@@ -197,6 +201,15 @@ short ones as fast as before. It needs a host that allows making code at run tim
 still no WebAssembly engine, but it is a compiler that takes input from the guest: leave
 it out if you do not trust your guests.
 [How it works](docs/design.md#compiling-guest-code).
+
+Scripts that start many processes gain the most if those can share compiled code. For that,
+`Command::fixed_addresses(true)` turns off that Linux has each at random addresses, which is
+there to make attacks harder:
+
+| 400 times `/bin/true` in a shell, with `jit-direct` | |
+|---|---|
+| By default | 0.52 s |
+| With fixed addresses | 0.26 s |
 
 `jit-direct` instead of `jit` takes another half off most programs, but is younger, and
 [an experiment](docs/design.md#without-the-modules).
