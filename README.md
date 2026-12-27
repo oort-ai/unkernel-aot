@@ -192,6 +192,25 @@ it out if you do not trust your guests.
 cargo run --release --features jit --example oci -- python:3.13-alpine python -c 'print(sum(range(10**7)))'
 ```
 
+### Several processors
+
+A machine has one processor, unless it is built with the feature `smp` and told
+otherwise:
+
+```rust
+command.cpus(4)
+```
+
+Each is a thread of the host. Programs with several threads or processes then use as
+many. It needs another kernel, which is a little slower: a program that has no use for
+them takes 3 to 6% longer, or 10% if it is interpreted, and each one adds about 10 ms to
+the boot. So leave out the feature if you do not need it.
+[How it works](docs/design.md#several-processors).
+
+```bash
+cargo run --release --features smp,jit --example oci -- --cpus 4 alpine:3.22 nproc
+```
+
 ### Images without a registry
 
 [`unkernel-oci`](crates/unkernel-oci) does the conversion, and does not contain
@@ -231,7 +250,6 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
 - **Terminals** for a `Command`: its streams are pipes. `Machine`'s console is a
   terminal.
-- **More than one CPU** per machine. Machines run in parallel with each other.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.
 - **A native stack overflow in the kernel ends the host process.** Each kernel

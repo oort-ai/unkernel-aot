@@ -81,6 +81,8 @@ pub struct Env {
     pub memory: usize,
     /// Its size in bytes, at most 4 GiB.
     pub size: u64,
+    /// Whether other threads use it, too. Modules say themselves where that matters.
+    pub threads: bool,
     pub call: Call,
     pub links: Links,
 }
@@ -90,6 +92,7 @@ pub struct Env {
 #[repr(u32)]
 pub enum Trap {
     Unreachable = 1,
+    /// Also of an atomic access whose address is not a multiple of its size.
     OutOfBounds = 2,
     DivideByZero = 3,
     /// Of a division, or because a float does not fit in an integer.
@@ -219,7 +222,7 @@ impl Compiler {
     #[cfg(all(feature = "direct", not(windows)))]
     pub fn compile_direct(
         &mut self,
-        memory: &[u8],
+        memory: direct::Read,
         request: &direct::Request,
     ) -> Result<(Code, usize, usize), direct::Refusal> {
         use direct::{Refusal, layout};

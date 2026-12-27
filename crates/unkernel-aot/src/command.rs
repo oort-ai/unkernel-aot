@@ -29,6 +29,7 @@ pub struct Command {
     shares: Vec<Shared>,
     network: Network,
     memory_mib: usize,
+    cpus: usize,
     timeout: Option<Duration>,
     #[cfg(feature = "jit")]
     jit: bool,
@@ -110,6 +111,7 @@ impl Command {
             shares: Vec::new(),
             network: Network::new(),
             memory_mib: 256,
+            cpus: 1,
             timeout: None,
             #[cfg(feature = "jit")]
             jit: false,
@@ -134,7 +136,12 @@ impl Command {
     ///
     /// The rest is as it was. To set it is an [`Error::Config`].
     pub fn restore(snapshot: &Snapshot) -> Self {
-        Self { memory_mib: snapshot.memory_mib(), restored: Some(snapshot.clone()), ..Self::new("") }
+        Self {
+            memory_mib: snapshot.memory_mib(),
+            cpus: snapshot.data().cpus,
+            restored: Some(snapshot.clone()),
+            ..Self::new("")
+        }
     }
 
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
@@ -248,6 +255,14 @@ impl Command {
         self
     }
 
+    /// How many processors the program can use (default 1, at most 16). Each is a thread
+    /// of the host.
+    #[cfg(feature = "smp")]
+    pub fn cpus(mut self, cpus: usize) -> Self {
+        self.cpus = cpus;
+        self
+    }
+
     /// Stops the machine and fails with [`Error::TimedOut`] after this long,
     /// boot included (default: never).
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -302,6 +317,10 @@ impl Command {
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
         }
+        #[cfg(feature = "smp")]
+        {
+            machine = machine.cpus(self.cpus);
+        }
         #[cfg(feature = "jit")]
         {
             machine = machine.jit(self.jit);
@@ -345,7 +364,10 @@ impl Command {
         initrd.file(&format!("{DIR}/prepare"), 0o600, include_bytes!("guest/prepare.sh"));
         initrd.file(&format!("{DIR}/start"), 0o600, include_bytes!("guest/start.sh"));
         initrd.file(&format!("{DIR}/init"), 0o700, include_bytes!("guest/init.sh"));
-        let machine = Machine::builder().cmdline(CMDLINE).initrd(initrd.finish()).memory_mib(self.memory_mib);
+        // The kernel starts the others when it is idle for the first time. The program is not
+        // to see fewer than there will be.
+        let cmdline = if self.cpus > 1 { format!("{CMDLINE} kw.smp=boot") } else { CMDLINE.into() };
+        let machine = Machine::builder().cmdline(cmdline).initrd(initrd.finish()).memory_mib(self.memory_mib);
         Ok((machine, shares))
     }
 

@@ -85,7 +85,13 @@ struct Outcome {
 }
 
 fn try_compile(module: &[u8], memory: &mut [u8]) -> Result<Code, Error> {
-    let env = Env { memory: memory.as_mut_ptr() as usize, size: memory.len() as u64, call, links: NO_LINKS };
+    let env = Env {
+        memory: memory.as_mut_ptr() as usize,
+        size: memory.len() as u64,
+        threads: false,
+        call,
+        links: NO_LINKS,
+    };
     Compiler::new(env).unwrap().compile(module)
 }
 
@@ -101,6 +107,7 @@ fn compile_linked(module: &[u8], memory: &mut [u8], features: arch::Features) ->
     let env = Env {
         memory: memory.as_mut_ptr() as usize,
         size: memory.len() as u64,
+        threads: false,
         call,
         links: Links { code: links.as_ptr() as usize, first: FIRST_LINKED, count: links.len() as u32 },
     };
@@ -197,12 +204,16 @@ fn module(body: &str) -> Vec<u8> {
 
 /// Runs both, on memory with something in it.
 fn check(body: &str, args: [i64; 4]) -> Outcome {
-    let module = module(body);
+    check_as(body, body, args)
+}
+
+/// The same, but the interpreter runs another function.
+fn check_as(body: &str, interpreted: &str, args: [i64; 4]) -> Outcome {
     let mut memory: Vec<u8> = (0..PAGE as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let before = memory.clone();
     let mut expected_memory = memory.clone();
-    let expected = interpret(&module, &mut expected_memory, args);
-    let codes = compile_twice(&module, &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
+    let expected = interpret(&module(interpreted), &mut expected_memory, args);
+    let codes = compile_twice(&module(body), &mut memory).unwrap_or_else(|e| panic!("{e}\n{body}"));
     for code in codes {
         memory.copy_from_slice(&before);
         let outcome = run(&code.code, args);
@@ -1095,7 +1106,7 @@ fn long_jumps() {
 #[test]
 fn room_is_used_again() {
     let mut memory = [0u8; 0];
-    let env = Env { memory: memory.as_mut_ptr() as usize, size: 0, call, links: NO_LINKS };
+    let env = Env { memory: memory.as_mut_ptr() as usize, size: 0, threads: false, call, links: NO_LINKS };
     let mut compiler = Compiler::new(env).unwrap();
     const SIZE: usize = 1 << 20;
     compiler.arena = Arena::new(SIZE).unwrap();
@@ -1117,4 +1128,134 @@ fn room_is_used_again() {
     for (i, code) in codes.iter().enumerate() {
         assert_eq!(run(code, [1, 0, 0, 0]).result, Ok(i as i64));
     }
+}
+
+/// The interpreter has no atomic instructions, so it runs what does the same with others.
+#[test]
+fn atomic_operations() {
+    const SIZES: [(&str, &str, &str, u32); 7] = [
+        ("i32", "", "", 4),
+        ("i32", "8", "_u", 1),
+        ("i32", "16", "_u", 2),
+        ("i64", "", "", 8),
+        ("i64", "8", "_u", 1),
+        ("i64", "16", "_u", 2),
+        ("i64", "32", "_u", 4),
+    ];
+    let changes = ["add", "sub", "and", "or", "xor", "xchg"];
+    // With and without what makes the bounds check known, and so that values are in
+    // registers, the frame, and locals which are the result.
+    let addresses = ["(local.get 0)", "(i64.and (local.get 0) (i64.const 0xfff8))", "(i64.const 48)"];
+    for (ty, size, u, bytes) in SIZES {
+        let int = |local: &str| if ty == "i32" { format!("(i32.wrap_i64 {local})") } else { local.into() };
+        let long = |value: String| if ty == "i32" { format!("(i64.extend_i32_u {value})") } else { value };
+        for (address, offset) in addresses.iter().flat_map(|a| [0, 8, 24].map(|offset| (a, offset))) {
+            let at = format!("offset={offset} (i32.wrap_i64 {address})");
+            // What the instruction leaves goes to a local, and is used twice.
+            let whole = |value: String| {
+                format!(
+                    "(local {ty} i64) (local.set 5 (i64.load {at})) (local.set 4 {value})
+                     (i64.xor (i64.mul {} (i64.const 31)) (i64.add {} (local.get 5)))",
+                    long("(local.get 4)".into()),
+                    long("(local.get 4)".into()),
+                )
+            };
+            let load = format!("({ty}.load{size}{u} {at})");
+            let mut pairs = vec![(whole(format!("({ty}.atomic.load{size}{u} {at})")), whole(load.clone()))];
+            let new = int("(i64.rotl (local.get 1) (i64.const 1))");
+            for change in changes {
+                let value = match change {
+                    "xchg" => new.clone(),
+                    _ => format!("({ty}.{change} (local.get 4) {new})"),
+                };
+                pairs.push((
+                    whole(format!("({ty}.atomic.rmw{size}.{change}{u} {at} {new})")),
+                    whole(format!("(local.tee 4 {load}) ({ty}.store{size} {at} {value})")),
+                ));
+            }
+            // With what is there, and that plus something, which can be beyond the size.
+            let expected = format!("({ty}.add {load} {})", int("(local.get 2)"));
+            pairs.push((
+                whole(format!("({ty}.atomic.rmw{size}.cmpxchg{u} {at} {expected} {new})")),
+                whole(format!(
+                    "(if ({ty}.eq {load} {expected}) (then (local.set 4 {load}) ({ty}.store{size} {at} {new}))
+                      (else (local.set 4 {load}))) (local.get 4)"
+                )),
+            ));
+            pairs.push((
+                format!("({ty}.atomic.store{size} {at} {new}) (atomic.fence) (local.get 1)"),
+                format!("({ty}.store{size} {at} {new}) (local.get 1)"),
+            ));
+            for (atomic, plain) in pairs {
+                for args in
+                    [[64, -3, 0, 0], [512, 0x1234_5678_9abc_def0, 1 << 32 | 1, 0], [128, 7, 1 << 16, 0]]
+                {
+                    check_as(&atomic, &plain, args);
+                }
+            }
+        }
+        // Not aligned, and beyond the end.
+        for (address, is_aligned) in [(4097, bytes == 1), (65536, false), (-8, false), (4100, bytes <= 4)] {
+            let body = |atomic: &str| long(format!("({ty}{atomic}{size}{u} (i32.wrap_i64 (local.get 2)))"));
+            let expected = if is_aligned { check(&body(".load"), [0, 0, address, 0]).result } else { Err(2) };
+            let module = module(&body(".atomic.load"));
+            let mut memory = vec![0; PAGE];
+            for (i, byte) in memory.iter_mut().enumerate() {
+                *byte = (i as u32).wrapping_mul(2_654_435_761).to_be_bytes()[0];
+            }
+            for code in compile_twice(&module, &mut memory).unwrap() {
+                assert_eq!(run(&code.code, [0, 0, address, 0]).result, expected, "{ty} {size} {address}");
+            }
+        }
+    }
+}
+
+/// Threads that change the same words.
+#[test]
+fn atomic_operations_of_threads() {
+    const THREADS: i64 = 4;
+    const TURNS: i64 = 20_000;
+    let loops = |body: &str| {
+        module(&format!(
+            "(local i64) (loop {body} (local.set 0 (i64.sub (local.get 0) (i64.const 1)))
+             (br_if 0 (i64.ne (local.get 0) (i64.const 0)))) (i64.const 0)"
+        ))
+    };
+    let exchange = "(local.set 4 (i64.atomic.load32_u (i32.const 16)))
+        (block (loop (br_if 1 (i64.eq (local.get 4) (local.tee 4 (i64.atomic.rmw32.cmpxchg_u (i32.const 16)
+            (local.get 4) (i64.and (i64.add (local.get 4) (i64.const 1)) (i64.const 0xffffffff))))))
+            (br 0)))";
+    // The block above compares with what `local.tee` has changed: with two locals.
+    let exchange = &exchange.replace("(local.tee 4 (i64.atomic", "(local.tee 3 (i64.atomic");
+    let exchange = &exchange.replace("(br 0)", "(local.set 4 (local.get 3)) (br 0)");
+    let modules = [
+        "(drop (i64.atomic.rmw.add (i32.const 0) (i64.const 3)))",
+        "(drop (i32.atomic.rmw16.sub_u (i32.const 8) (i32.const 1)))",
+        "(drop (i64.atomic.rmw.xor (i32.const 24) (i64.rotl (local.get 1) (local.get 0))))",
+        exchange,
+    ]
+    .map(loops);
+    let mut memory = vec![0u64; PAGE / 8];
+    let address = memory.as_mut_ptr() as usize;
+    std::thread::scope(|s| {
+        for thread in 0..THREADS {
+            let modules = &modules;
+            s.spawn(move || {
+                let env = Env { memory: address, size: PAGE as u64, threads: true, call, links: NO_LINKS };
+                let mut compiler = Compiler::new(env).unwrap();
+                for module in modules {
+                    let code = compiler.compile(module).unwrap();
+                    let outcome = run(&code, [TURNS, 0x0123_4567 << thread, 0, 0]);
+                    assert_eq!(outcome.result, Ok(0));
+                }
+            });
+        }
+    });
+    let mut bits = 0;
+    for thread in 0..THREADS {
+        (1..=TURNS).for_each(|i| bits ^= (0x0123_4567u64 << thread).rotate_left(i as u32 % 64));
+    }
+    let count = THREADS * TURNS;
+    let expected = [3 * count as u64, u64::from((count as u16).wrapping_neg()), count as u64, bits];
+    assert_eq!(memory[..4], expected);
 }

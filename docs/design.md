@@ -6,7 +6,7 @@ machine with 4 cores and 16 GB, rustc 1.100, with `unkernel` 0.3.0-261211 and
 
 ## The module
 
-`unkernel.wasm` is the single-CPU kernel. Validation passes with WebAssembly 2.0
+`unkernel.wasm` is the kernel for one processor. Validation passes with WebAssembly 2.0
 features only: no threads, no memory64, no exceptions. (Pointers are 64-bit
 integers in the code, and are wrapped to 32 bits at each access.)
 
@@ -17,7 +17,7 @@ integers in the code, and are wrapped to 32 bits at each access.)
   the function table, and the addresses `wasm_host_irqs`, `linux_banner`, `_end`
   and `kw_prof`.
 - Custom sections carry the initramfs, the command line, and a patch that makes
-  the multi-CPU kernel. We use the first two.
+  the kernel for [several processors](#several-processors).
 
 The interface has no specification that we found; the npm package's JavaScript
 host is the reference for the semantics here.
@@ -183,7 +183,7 @@ shell loops and `sha256sum`. Vectors stay in the frame, except on the way from o
 the next.
 
 kwemu compiles a block when 131,072 instructions have run in it, which suits V8. This costs far
-less, so `build.rs` puts a call at the start of `kw_run`, that writes other numbers to kwemu's
+less, so when kwemu compiles its first block, we write other numbers to its
 state: 65,536, or 16,384 [without the modules](#without-the-modules). The tables above are
 from before that. It takes 10% off the shell loops with modules, and up to 37% without.
 With still less, short programs got slower, and the others no faster.
@@ -194,14 +194,14 @@ The feature `jit-direct` is an experiment. `unkernel-jit` then compiles the gues
 instructions themselves (`src/direct.rs`). On Windows, it has the same effect as `jit`.
 
 kwemu still finds what runs often, chooses the blocks that belong together, and notices when
-their code changes. `build.rs` puts another call to the host at the start of its `emitModule`. If the
+their code changes. `build.rs` puts a call to the host at the start of its `emitModule`. If the
 host has code for the blocks, kwemu emits nothing, and later asks to put a module in a slot that
 is not there: the host uses its code instead. The kernel itself is the same.
 
 - **The code follows kwemu's protocol**: where the registers are, what a result means, how to
   look up an address, when to stop for an interrupt or at the end of a budget, and what to check
-  before going on in another block. This only holds for one kernel. `build.rs` compares its hash,
-  and leaves others alone. The translator itself is written from Arm's manual.
+  before going on in another block. This only holds for the kernel that we know, and the one for
+  several processors. `build.rs` compares the hash, and leaves others alone. The translator itself is written from Arm's manual.
 - **Not all instructions.** If one of the blocks has one that is not known, all of them become a
   module, as before. Both kinds of code go on in each other. These are the cryptographic ones,
   those that saturate, most that halve or round, `ld2` to `ld4`, and estimates. For atomics and
@@ -287,8 +287,8 @@ has guard pages, and lets a panic (a trap) through to the scheduler. It supports
 Linux and macOS on x86-64 and AArch64, and Windows on x86-64. **It does not
 support Windows on AArch64**, so neither do we.
 
-[`fiber.rs`](../crates/unkernel-aot/src/fiber.rs) is the scheduler. A machine is
-one thread. A task gives up the thread by yielding what it wants to its
+[`fiber.rs`](../crates/unkernel-aot/src/fiber.rs) is the scheduler. A processor of a
+machine is one thread. A task gives up the thread by yielding what it wants to its
 scheduler, which resumes `next`, or starts it on a new stack.
 
 Each stack is 1 MiB. The tests pass with 16 KiB and crash with 8 KiB.
@@ -298,11 +298,60 @@ a time. Rust's aliasing model does not bless that. It holds in practice because 
 fiber is suspended only inside a call that the optimiser cannot see through, and
 that the instance's address was passed to.
 
+## Several processors
+
+With the feature `smp`, `build.rs` applies the patch that the module carries, and translates
+what comes out, instead of the other kernel. It has atomic instructions, and imports to start
+a processor and to wait for one. Each processor is an instance of the same module, on a thread
+of its own, and they share the memory. That is what unkernel's JavaScript host does with
+workers.
+
+- **It is another build**, not an option of the machine. Two kernels would double the time to
+  compile, and this one is slower.
+- **The memory is behind raw pointers**, as nobody can have a reference to what others change.
+  The kernel has plain loads where its source has `READ_ONCE`, so these are volatile here: the
+  compiler must not keep a value while the code waits for another. We tried relaxed atomics,
+  which would need a check that the address is aligned, and made the interpreter 10%
+  slower. Stores are atomic if they are aligned.
+- **A processor waits in two steps.** It spins for a few microseconds, and then sleeps
+  (`memory.atomic.wait32`) until another wakes it.
+  [`parking.rs`](../crates/unkernel-kernel/src/parking.rs) has the condition variables for that.
+  To stop a machine, we end all of these waits, for ever. The kernel's loop that only spins gets a
+  check of its own.
+- **All devices are the first processor's.** The kernel sends it what others want.
+- **Tasks move without their stacks.** A stack belongs to the thread that started it. The kernel
+  moves a task that can start again with an empty stack, and tells us to drop the old one. That
+  is the mechanism of [snapshots](#snapshots).
+- **They start late** in a stock machine: once it is idle, or after a second. A `Command` asks
+  for them during the boot (`kw.smp=boot`), so that its program finds all of them.
+- **Each processor compiles** for itself, and nothing is shared. The modules have atomic
+  instructions then. Without modules, `dmb` and `stlr` of the guest become what the host has for
+  them. A test that needs them to keep loads behind stores fails in 1 of 10 turns without, and in
+  none of 800,000 with them.
+- **A snapshot has all processors**, so the restored machine needs as many. To stop them takes the
+  kernel about 15 ms, instead of one or two.
+
+The host is the one from [above](#compiling-guest-code). These are medians of 11 runs, with a boot
+and with `jit-direct`:
+
+| | One processor | `smp`, 1 | 2 | 4 |
+| --- | --- | --- | --- | --- |
+| Four shell loops at once, 20,000 turns each | 1113 ms | 1134 ms | 633 ms | 693 ms |
+| Shell loop, 20,000 turns | 376 ms | 387 ms | 399 ms | 426 ms |
+| `sha256sum` of 8 MiB | 227 ms | 233 ms | 169 ms | 186 ms |
+| `awk`, 20,000 turns | 180 ms | 188 ms | 198 ms | 234 ms |
+| `seq 20000 \| sort -r \| gzip` | 232 ms | 239 ms | 223 ms | 242 ms |
+| 200 times `/bin/true` | 122 ms | 136 ms | 181 ms | 207 ms |
+| Boot, `true`, power off | 48 ms | 54 ms | 65 ms | 79 ms |
+
+More than two do not help here, and that is the host: four separate machines with one of these
+loops each take as long as one machine with four, and twice as long as two.
+
 ## Interrupts and time
 
-The kernel reads pending host interrupts from a word in its memory. Another
-thread must not write there while the kernel runs, so `Machine::write` sets a
-bit in an atomic, and the machine's thread moves it into guest memory at the
+The kernel reads pending host interrupts from a word in its memory. Only the threads of
+its processors touch that, so `Machine::write` sets a
+bit in an atomic, and the first processor's thread moves it into guest memory at the
 kernel's next `clock_time_get`, `poll_oneoff` or `sched_yield`. A busy guest gets
 there too, by its timer: a test stops a guest that spins.
 
@@ -363,7 +412,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
 - **Compiled code** is thrown away. The kernel asks again whether there is a
-  compiler, so builds with and without the feature `jit` can read each other's.
+  compiler, so builds with and without the feature `jit` can read each other's. With and
+  without `smp`, they cannot: that is another kernel.
 
 The kernel takes fresh random numbers when it is restored: a test compares what two
 copies read from `/dev/urandom`. Generators inside programs are copied with their

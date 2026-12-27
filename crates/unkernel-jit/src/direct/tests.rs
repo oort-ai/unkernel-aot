@@ -24,6 +24,16 @@ impl Random {
     }
 }
 
+fn reader(memory: &[u8]) -> impl Fn(u64, &mut [u8]) -> bool {
+    |at, out| match memory.get(at as usize..).and_then(|m| m.get(..out.len())) {
+        Some(bytes) => {
+            out.copy_from_slice(bytes);
+            true
+        }
+        None => false,
+    }
+}
+
 fn put(memory: &mut [u8], at: u32, bytes: &[u8]) {
     memory[at as usize..][..bytes.len()].copy_from_slice(bytes);
 }
@@ -57,11 +67,12 @@ fn guest(random: &mut Random, members: u32, length: u16, code: impl Fn(&mut Rand
 
 fn compile(memory: &[u8], region: u32) -> Result<usize, Refusal> {
     let links = Links { code: 0x1000, first: 0, count: 1024 };
-    let env = Env { memory: memory.as_ptr() as usize, size: memory.len() as u64, call, links };
-    let first = read32(memory, REGION + layout::region::MEMBERS).unwrap();
+    let env =
+        Env { memory: memory.as_ptr() as usize, size: memory.len() as u64, threads: false, call, links };
+    let first = read32(&reader(memory), REGION + layout::region::MEMBERS).unwrap();
     let block = CPU + layout::cpu::BLOCKS + first % 32768 * layout::block::SIZE;
     let request = Request { cpu: CPU, block, region, interpret: 1, regs: 0 };
-    Compiler::new(env).unwrap().compile_direct(memory, &request).map(|(_, _, length)| length)
+    Compiler::new(env).unwrap().compile_direct(&reader(memory), &request).map(|(_, _, length)| length)
 }
 
 /// Every instruction that is decoded has code, whatever its operands are.
@@ -103,7 +114,7 @@ fn garbage_is_refused() {
         return;
     }
     assert!(compile(&good, REGION).is_ok());
-    let first = read32(&good, REGION + layout::region::MEMBERS).unwrap();
+    let first = read32(&reader(&good), REGION + layout::region::MEMBERS).unwrap();
     let block = CPU + layout::cpu::BLOCKS + first * layout::block::SIZE;
     let fields = [
         CPU + layout::cpu::IRQ_PENDING,

@@ -7,13 +7,13 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::MaybeJit;
+use common::WithFeatures;
 use unkernel_aot::{Child, Command, Error, Machine, Network, Output};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
 fn sh(script: &str, network: Network) -> Command {
-    Command::new("sh").args(["-c", script]).network(network).timeout(LIMIT).maybe_jit()
+    Command::new("sh").args(["-c", script]).network(network).timeout(LIMIT).with_features()
 }
 
 fn text(out: &Output) -> (i32, &str, &str) {

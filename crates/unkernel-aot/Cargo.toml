@@ -14,6 +14,9 @@ default = ["pull"]
 pull = ["unkernel-oci/registry"]
 # `Command::jit`: compiles guest code that runs often.
 jit = ["dep:unkernel-jit", "unkernel-kernel/jit"]
+# `Command::cpus`: guests with several processors. That is another kernel, which is a bit
+# slower with one.
+smp = ["unkernel-kernel/smp"]
 # An experiment: `jit`, but it compiles most of the guest's code itself, instead of what
 # kwemu makes of it. On Windows, it is `jit`.
 jit-direct = ["jit", "unkernel-jit/direct"]

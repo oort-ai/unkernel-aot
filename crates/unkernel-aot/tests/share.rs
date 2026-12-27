@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::MaybeJit;
+use common::WithFeatures;
 use unkernel_aot::{Child, Command, Error, Snapshot};
 
 /// A new directory, which is removed at the end.
@@ -40,7 +40,7 @@ impl Drop for Temp {
 }
 
 fn sh(script: &str) -> Command {
-    Command::new("sh").args(["-c", script]).timeout(Duration::from_secs(60)).maybe_jit()
+    Command::new("sh").args(["-c", script]).timeout(Duration::from_secs(60)).with_features()
 }
 
 /// Runs it, and returns what it wrote to both streams.
@@ -163,7 +163,7 @@ fn start(command: Command) -> (Child, Snapshot) {
 }
 
 fn restore(snapshot: &Snapshot) -> Command {
-    Command::restore(snapshot).timeout(Duration::from_secs(60)).maybe_jit()
+    Command::restore(snapshot).timeout(Duration::from_secs(60)).with_features()
 }
 
 #[test]

@@ -284,6 +284,14 @@ pub enum VectorTernary {
     MulSub(Width),
 }
 
+/// What an atomic instruction does to the memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Alu(Alu),
+    /// Only stores the operand.
+    Swap,
+}
+
 /// An instruction of WebAssembly that is supported. `wasmparser` has a type for this,
 /// but moving its 56 bytes around took longer than all the rest.
 ///
@@ -326,6 +334,32 @@ pub enum Op {
         size: Size,
         offset: u32,
     },
+    /// The next ones are atomic: all threads see them in one order. What they load is
+    /// extended with zeros.
+    AtomicLoad {
+        size: Size,
+        ty: Type,
+        offset: u32,
+    },
+    AtomicStore {
+        size: Size,
+        offset: u32,
+    },
+    /// Leaves what was there before, like the next one.
+    AtomicChange {
+        op: AtomicOp,
+        size: Size,
+        ty: Type,
+        offset: u32,
+    },
+    /// `cmpxchg`
+    AtomicExchange {
+        size: Size,
+        ty: Type,
+        offset: u32,
+    },
+    /// Comes between what is before and after it, atomic or not.
+    Fence,
     /// Of an operand of this type, like the next two.
     IsZero(Type),
     Compare(Cond, Type),

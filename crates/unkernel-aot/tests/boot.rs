@@ -6,13 +6,13 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::MaybeJit;
+use common::WithFeatures;
 use unkernel_aot::{Command, Error, Exit, Machine, MemDisk};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
 fn sh(script: &str) -> Command {
-    Command::new("sh").arg("-c").arg(script).timeout(LIMIT).maybe_jit()
+    Command::new("sh").arg("-c").arg(script).timeout(LIMIT).with_features()
 }
 
 #[test]

@@ -9,9 +9,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use unkernel_kernel::PAGE_SIZE;
+use unkernel_kernel::{Fault, MAX_CPUS, Memory as Guest, PAGE_SIZE};
 
-use crate::mem::{self, Fault};
 use crate::net::Flow;
 use crate::share::{self, Saved};
 use crate::vsock;
@@ -21,7 +20,7 @@ use crate::{BlockDevice, Error};
 const PAGE: usize = 4096;
 
 /// Ends in the version of the format.
-const MAGIC: [u8; 8] = *b"UNKSNAP\x02";
+const MAGIC: [u8; 8] = *b"UNKSNAP\x03";
 
 /// More than any machine has.
 const MAX_CONNECTIONS: u32 = 1 << 10;
@@ -49,6 +48,8 @@ pub(crate) struct Data {
     /// The size of the memory, in pages of 64 KiB.
     pub pages: usize,
     pub memory: Memory,
+    /// How many processors it has.
+    pub cpus: usize,
     /// The guest's monotonic clock.
     pub clock: Duration,
     pub console_size: u32,
@@ -82,34 +83,35 @@ pub(crate) struct Memory {
 
 impl Memory {
     /// Copies the memory without the pages whose bits are set in `free`.
-    pub fn save(mem: &[u8], free: &[u8]) -> Self {
+    pub fn save(mem: Guest<'_>, free: &[u8]) -> Self {
         let is_free = |page: usize| free.get(page / 8).is_some_and(|bits| bits & 1 << (page % 8) != 0);
         let mut runs: Vec<(u32, u32)> = Vec::new();
-        let mut count = 0;
-        for (i, page) in mem.as_chunks::<PAGE>().0.iter().enumerate() {
-            if is_free(i) || *page == [0; PAGE] {
+        let mut data = Vec::new();
+        let mut page = [0; PAGE];
+        for i in 0..mem.len() / PAGE {
+            if is_free(i) {
                 continue;
             }
-            count += 1;
+            mem.read(i * PAGE, &mut page).unwrap();
+            if page == [0; PAGE] {
+                continue;
+            }
+            data.extend_from_slice(&page);
             match runs.last_mut() {
                 Some((first, n)) if (*first + *n) as usize == i => *n += 1,
                 _ => runs.push((i as u32, 1)),
             }
         }
-        let mut data = Vec::with_capacity(count * PAGE);
-        for (first, n) in &runs {
-            let start = *first as usize * PAGE;
-            data.extend_from_slice(&mem[start..start + *n as usize * PAGE]);
-        }
+        data.shrink_to_fit();
         Self { runs, data }
     }
 
     /// Copies them to where they were. The rest of `mem` has to be zero.
-    pub fn restore(&self, mem: &mut [u8]) {
+    pub fn restore(&self, mem: Guest<'_>) {
         let mut data = &self.data[..];
         for (first, n) in &self.runs {
             let (run, rest) = data.split_at(*n as usize * PAGE);
-            mem[*first as usize * PAGE..][..run.len()].copy_from_slice(run);
+            mem.write(*first as usize * PAGE, run).expect("the memory is as large as it was");
             data = rest;
         }
     }
@@ -164,11 +166,13 @@ impl Snapshot {
     /// This makes large writes only, but for a few at the start, so there is no need
     /// for a [`BufWriter`](io::BufWriter). It does not compress.
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let Data { pages, memory, clock, console_size, input, disks, network, vsock, shares } = self.data();
+        let Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares } =
+            self.data();
         let mut w = Encoder(Vec::new());
         w.0.extend_from_slice(&MAGIC);
         w.0.extend_from_slice(&unkernel_kernel::ID);
         w.u32(*pages as u32);
+        w.u32(*cpus as u32);
         w.u64(clock.as_nanos() as u64);
         w.u32(*console_size);
         w.bytes(input);
@@ -219,6 +223,10 @@ impl Snapshot {
         if pages > 65536 {
             return Err(malformed("the snapshot has too much memory"));
         }
+        let cpus = r.u32()? as usize;
+        if !(1..=MAX_CPUS).contains(&cpus) {
+            return Err(malformed("the snapshot has too many processors"));
+        }
         let clock = Duration::from_nanos(r.u64()?);
         let console_size = r.u32()?;
         let input = r.bytes()?;
@@ -250,7 +258,7 @@ impl Snapshot {
         }
         let data = r.take(count * PAGE)?;
         let memory = Memory { runs, data };
-        Ok(Self::new(Data { pages, memory, clock, console_size, input, disks, network, vsock, shares }))
+        Ok(Self::new(Data { pages, cpus, memory, clock, console_size, input, disks, network, vsock, shares }))
     }
 }
 
@@ -264,8 +272,8 @@ impl fmt::Debug for Snapshot {
 }
 
 /// The part of `mem` that is a map of `bits` bits.
-pub(crate) fn free_map(mem: &[u8], at: u64, bits: u64) -> Result<&[u8], Fault> {
-    mem::slice(mem, at as usize, (bits / 8) as usize)
+pub(crate) fn free_map(mem: Guest<'_>, at: u64, bits: u64) -> Result<Vec<u8>, Fault> {
+    mem.read_vec(at as usize, (bits / 8) as usize)
 }
 
 fn malformed(why: &str) -> Error {
@@ -346,24 +354,28 @@ impl<R: Read> Decoder<R> {
 
 #[cfg(test)]
 mod tests {
+    use unkernel_kernel::SharedMemory;
+
     use super::*;
     use crate::MemDisk;
 
     fn snapshot() -> Snapshot {
-        let mut mem = vec![0; PAGE_SIZE];
+        let saved = SharedMemory::new(1);
         for page in [1, 2, 3, 7, 15] {
-            mem[page * PAGE + 5] = page as u8;
+            saved.view().write_u8(page * PAGE + 5, page as u8).unwrap();
         }
         // Page 3 is free.
-        let memory = Memory::save(&mem, &[1 << 3]);
+        let memory = Memory::save(saved.view(), &[1 << 3]);
         assert_eq!(memory.runs, [(1, 2), (7, 1), (15, 1)]);
-        let mut restored = vec![0; PAGE_SIZE];
-        memory.restore(&mut restored);
-        mem[3 * PAGE + 5] = 0;
-        assert!(mem == restored);
+        let restored = SharedMemory::new(1);
+        memory.restore(restored.view());
+        saved.view().write_u8(3 * PAGE + 5, 0).unwrap();
+        let all = |memory: SharedMemory| memory.view().read_vec(0, PAGE_SIZE).unwrap();
+        assert!(all(saved) == all(restored));
 
         Snapshot::new(Data {
             pages: 1,
+            cpus: 1,
             memory,
             clock: Duration::from_nanos(123),
             console_size: 7,
@@ -387,8 +399,8 @@ mod tests {
         assert_eq!(input, b"more");
         let (a, b) = (saved.data(), read.data());
         assert_eq!(
-            (a.pages, a.clock, a.console_size, &a.network),
-            (b.pages, b.clock, b.console_size, &b.network)
+            (a.pages, a.cpus, a.clock, a.console_size, &a.network),
+            (b.pages, b.cpus, b.clock, b.console_size, &b.network)
         );
         assert!(a.input == b.input && a.disks == b.disks);
         assert!(a.memory.runs == b.memory.runs && a.memory.data == b.memory.data);

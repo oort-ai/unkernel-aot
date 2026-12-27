@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use unkernel_jit::Code;
+use unkernel_kernel::MAX_CPUS;
+#[cfg(all(feature = "jit-direct", not(windows)))]
+use unkernel_kernel::Memory;
 use unkernel_kernel::jit::{self, Compiler, Env};
 
 /// Makes a machine's code.
@@ -48,7 +51,8 @@ pub type Start = fn(Env, Arc<Counts>) -> Option<Box<dyn Compiler>>;
 pub fn start(env: Env, counts: Arc<Counts>) -> Option<Box<dyn Compiler>> {
     let jit::Links { code, first, count } = env.links;
     let links = unkernel_jit::Links { code, first, count };
-    let env = unkernel_jit::Env { memory: env.memory, size: env.size as u64, call: env.call, links };
+    let jit::Env { memory, size, call, .. } = env;
+    let env = unkernel_jit::Env { memory, size: size as u64, threads: MAX_CPUS > 1, call, links };
     let compiler = unkernel_jit::Compiler::new(env).ok()?;
     Some(Box::new(Jit { compiler, counts }))
 }
@@ -73,11 +77,12 @@ impl Compiler for Jit {
     }
 
     #[cfg(all(feature = "jit-direct", not(windows)))]
-    fn compile_directly(&mut self, memory: &[u8], blocks: jit::Blocks) -> Option<(jit::Code, usize)> {
+    fn compile_directly(&mut self, memory: Memory<'_>, blocks: jit::Blocks) -> Option<(jit::Code, usize)> {
         let jit::Blocks { cpu, block, region, interpret, regs } = blocks;
         let request = unkernel_jit::direct::Request { cpu, block, region, interpret, regs };
         // If it has instructions that this does not know, kwemu may know them.
-        let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile_direct(memory, &request)));
+        let read = |at, out: &mut [u8]| memory.read(at as usize, out).is_ok();
+        let code = catch_unwind(AssertUnwindSafe(|| self.compiler.compile_direct(&read, &request)));
         let (code, fast, length) = code.ok()?.ok()?;
         self.counts.direct.fetch_add(1, Ordering::Relaxed);
         self.counts.compiled.fetch_add(1, Ordering::Relaxed);

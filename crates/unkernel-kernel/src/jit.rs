@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 
 use crate::kernel::{Imports, Instance};
-use crate::{Host, Trap};
+use crate::{Host, Memory, Trap};
 
 include!(concat!(env!("OUT_DIR"), "/jit_slots.rs"));
 
@@ -62,7 +62,7 @@ pub trait Compiler {
 
     /// Compiles the guest's code itself, before kwemu makes a module of it. Also returns
     /// how many instructions that is. `None` makes kwemu emit the module.
-    fn compile_directly(&mut self, _memory: &[u8], _blocks: Blocks) -> Option<(Code, usize)> {
+    fn compile_directly(&mut self, _memory: Memory<'_>, _blocks: Blocks) -> Option<(Code, usize)> {
         None
     }
 }
@@ -214,6 +214,8 @@ impl Host {
         const AVAILABLE: i32 = 1;
         // The memory has 32-bit addresses. That is not a wish: the kernel is built so.
         const MEMORY32: i32 = 2;
+        // Several threads use the memory.
+        const SHARED: i32 = 8;
         const TABLE: i32 = 16;
         const VECTORS: i32 = 32;
         const MULTIPLY_ADD: i32 = 64;
@@ -223,14 +225,16 @@ impl Host {
         // There are some more, which we do not have.
 
         let links = Links { code: self.jit.slots.as_ptr() as usize, first: FIRST_SLOT, count: COUNT as u32 };
-        let env =
-            Env { memory: self.memory.as_ptr() as usize, size: self.memory.len(), call: call::<Host>, links };
+        let env = Env { memory: self.memory.address(), size: self.memory.len(), call: call::<Host>, links };
         let calls = &mut self.calls;
         let compiler = self.jit.compiler.get_or_insert_with(|| calls.jit(env));
         let Some(compiler) = compiler else { return 0 };
         let Features { vectors, multiply_add, direct } = compiler.features();
         self.jit.hot = if direct { Hot::DIRECT } else { Hot::MODULES };
         let mut caps = AVAILABLE | MEMORY32 | TABLE | TAIL_CALLS | CHAINS;
+        if cfg!(feature = "smp") {
+            caps |= SHARED;
+        }
         if vectors {
             caps |= VECTORS;
         }
@@ -241,7 +245,7 @@ impl Host {
     }
 
     /// Returns -1 if there will be no code. A positive number would say how slow compiling
-    /// is, for kwemu to change what [`jit_run`](Self::jit_run) wrote.
+    /// is, for kwemu to change what [`set_hot`](Self::set_hot) wrote.
     pub(crate) fn jit_compile(&mut self, module: i64, len: i64, slot: i32) -> i32 {
         let pending = self.jit.pending.take();
         let code = || {
@@ -249,9 +253,9 @@ impl Host {
                 return Some((slot_index(slot)?, code));
             }
             let compiler = self.jit.compiler.as_mut()?.as_mut()?;
-            let start = usize::try_from(module).ok()?;
-            let end = start.checked_add(usize::try_from(len).ok()?)?;
-            Some((slot_index(slot)?, compiler.compile(self.memory.get(start..end)?)?))
+            let (at, len) = (usize::try_from(module).ok()?, usize::try_from(len).ok()?);
+            let module = self.memory.read_vec(at, len).ok()?;
+            Some((slot_index(slot)?, compiler.compile(&module)?))
         };
         match { code }() {
             Some((index, Code { entry, direct, owner })) => {
@@ -268,6 +272,7 @@ impl Host {
     /// Instead of kwemu's `emitModule`: whether it is done. If so, `result` is the size of
     /// the module, and that there was no error.
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
+        self.set_hot(cpu);
         self.jit.pending = None;
         self.jit.pending = self.jit_directly(result, [cpu, block, region], limit);
         self.jit.pending.is_some()
@@ -282,15 +287,14 @@ impl Host {
         let blocks =
             Blocks { cpu: cpu.ok()?, block: block.ok()?, region: region.ok()?, interpret: INTERPRET, regs };
         let compiler = self.jit.compiler.as_mut()?.as_mut()?;
-        let (code, length) = compiler.compile_directly(&self.memory, blocks)?;
+        let (code, length) = compiler.compile_directly(self.memory, blocks)?;
         // The operations of the block, all of which are compiled.
-        let ops = *self.memory.get(blocks.block as usize + 36..)?.first_chunk::<2>()?;
-        let ops = u64::from(u16::from_le_bytes(ops));
+        let ops = self.memory.read_u16(blocks.block as usize + 36).ok()?.into();
         let size = (length * SIZE).min(32 << 10) as u64;
         for (at, value) in [(limit, ops), (result, size)] {
-            *self.memory.get_mut(at as u32 as usize..)?.first_chunk_mut()? = value.to_le_bytes();
+            self.memory.write_u64(at as u32 as usize, value).ok()?;
         }
-        *self.memory.get_mut(result as u32 as usize + 8..)?.first_chunk_mut()? = 0u16.to_le_bytes();
+        self.memory.write_u16(result as u32 as usize + 8, 0).ok()?;
         Some(code)
     }
 
@@ -299,22 +303,18 @@ impl Host {
         self.jit.regs = regs as u32;
     }
 
-    /// Before kwemu runs a program: says how hot blocks have to be, if it has just
-    /// started, or a snapshot did.
-    #[inline(always)]
-    pub(crate) fn jit_run(&mut self, cpu: i64) {
+    /// Says how hot blocks have to be from now on, if kwemu has just started, or a
+    /// snapshot did.
+    fn set_hot(&mut self, cpu: i64) {
         // Where these are in its state. There is no other way to change them.
         const INSTRUCTIONS: usize = 9_292_116;
         const EXITS: usize = 9_292_140;
         let at = |offset| cpu as u32 as usize + offset;
-        let word = |offset| self.memory.get(at(offset)..)?.first_chunk();
-        if word(INSTRUCTIONS) == Some(&Hot::KWEMU.to_le_bytes()) {
+        if self.memory.read_u32(at(INSTRUCTIONS)) == Ok(Hot::KWEMU) {
             let Hot { instructions, exits } = self.jit.hot;
-            for (offset, value) in [(INSTRUCTIONS, instructions), (EXITS, exits)] {
-                if let Some(word) = self.memory.get_mut(at(offset)..).and_then(<[u8]>::first_chunk_mut) {
-                    *word = value.to_le_bytes();
-                }
-            }
+            // It is in memory, like what comes next.
+            let _ = self.memory.write_u32(at(INSTRUCTIONS), instructions);
+            let _ = self.memory.write_u32(at(EXITS), exits);
         }
     }
 

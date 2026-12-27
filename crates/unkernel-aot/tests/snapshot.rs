@@ -8,17 +8,17 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::MaybeJit;
+use common::WithFeatures;
 use unkernel_aot::{Child, Command, Error, Exit, Machine, MemDisk, Network, Snapshot};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
 fn sh(script: &str) -> Command {
-    Command::new("sh").args(["-c", script]).timeout(LIMIT).maybe_jit()
+    Command::new("sh").args(["-c", script]).timeout(LIMIT).with_features()
 }
 
 fn restore(snapshot: &Snapshot) -> Command {
-    Command::restore(snapshot).timeout(LIMIT).maybe_jit()
+    Command::restore(snapshot).timeout(LIMIT).with_features()
 }
 
 /// Starts it, and waits for it to write `text`.
@@ -121,7 +121,10 @@ fn saves_a_program_from_start_to_end() {
     for run in 0..4 {
         let mut child = sh("cat; echo end; exit 3").stdin("hello\n").spawn().unwrap();
         loop {
-            std::thread::sleep(Duration::from_micros(700 + run * 200));
+            // To stop all tasks takes the kernel for several processors 15 ms, most of
+            // it without any program. A restored one would never get on.
+            let pause = if cfg!(feature = "smp") && run % 2 == 0 { 25_000 } else { 700 };
+            std::thread::sleep(Duration::from_micros(pause + run * 200));
             match child.snapshot() {
                 Ok(snapshot) if run % 2 == 0 => child = restore(&snapshot).spawn().unwrap(),
                 Ok(_) => {}
@@ -136,13 +139,13 @@ fn saves_a_program_from_start_to_end() {
 
 #[test]
 fn saves_busy_programs() {
-    let script = "echo ready; i=0; while [ $i -lt 5000 ]; do i=$((i + 1)); done & \
-                  seq 10000 | sort -n | md5sum; wait; echo $i";
+    let script = "echo ready; i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done & \
+                  seq 20000 | sort -n | md5sum; wait; echo $i";
     let child = start(sh(script), "ready\n");
     let rest = |out: unkernel_aot::Output| (out.code, String::from_utf8(out.stdout).unwrap());
     let snapshots: Vec<_> = (0..3)
         .map(|_| {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
             child.snapshot().unwrap()
         })
         .collect();

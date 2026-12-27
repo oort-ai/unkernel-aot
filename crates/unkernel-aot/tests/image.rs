@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::MaybeJit;
+use common::WithFeatures;
 use sha2::{Digest, Sha256};
 use tar::{Builder, EntryType, Header};
 use unkernel_aot::{Command, Image, unkernel_oci};
@@ -127,7 +127,7 @@ fn image(name: &str, layers: Vec<Layer>, config: serde_json::Value) -> PathBuf {
 }
 
 fn run(command: Command) -> String {
-    let out = command.timeout(LIMIT).maybe_jit().output().unwrap();
+    let out = command.timeout(LIMIT).with_features().output().unwrap();
     assert!(out.success() && out.stderr.is_empty(), "{out:?}\n{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
@@ -211,7 +211,7 @@ fn supplementary_groups() {
     let refused = image.program("true").file("/etc/group", 0o644, many).timeout(LIMIT).output();
     assert!(refused.unwrap_err().to_string().contains("more than 31 groups"));
     let ids = |user: &str| {
-        let command = image.program("sh").args(["-c", script]).user(user).timeout(LIMIT).maybe_jit();
+        let command = image.program("sh").args(["-c", script]).user(user).timeout(LIMIT).with_features();
         let out = command.output().unwrap();
         assert_eq!((out.code, &*out.stderr), (0, &b"x\n"[..]), "{out:?}");
         String::from_utf8(out.stdout).unwrap().replace('\n', "|")
@@ -253,7 +253,7 @@ fn snapshots_need_their_image() {
     let file = image("saved", vec![l], serde_json::json!({}));
     let (image, again) = (Image::open(&file).unwrap(), Image::open(&file).unwrap());
     let script = "echo mine > /mine; echo ready; read x; cat /mine /data";
-    let command = image.program("sh").args(["-c", script]).stdin_piped().timeout(LIMIT).maybe_jit();
+    let command = image.program("sh").args(["-c", script]).stdin_piped().timeout(LIMIT).with_features();
     let mut child = command.spawn().unwrap();
     child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
     let snapshot = child.snapshot().unwrap();

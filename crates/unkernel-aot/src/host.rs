@@ -1,24 +1,29 @@
 //! The kernel's host calls: a small WASI preview 1, and the block, network
 //! and socket drivers.
+//!
+//! Each of the guest's processors has a thread and a [`HostState`]. All devices are the
+//! first one's.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use unkernel_kernel::{HostCalls, PAGE_SIZE};
+use unkernel_kernel::{Fault, HostCalls, Memory, PAGE_SIZE, Parking, SharedMemory};
 
+#[cfg(feature = "smp")]
+use crate::fiber;
 use crate::fiber::Current;
-use crate::mem::{self, Fault};
 use crate::net::{self, Link};
 use crate::share::{self, Served};
-use crate::snapshot::{self, Data, Disk, Memory, Snapshot};
+use crate::snapshot::{self, Data, Disk, Snapshot};
 use crate::vsock::{self, Vsock};
 use crate::{BlockDevice, Error, Exit};
+#[cfg(feature = "smp")]
+use unkernel_kernel::Kernel;
 
 /// WASI errnos.
 mod errno {
@@ -40,6 +45,8 @@ const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const EROFS: i32 = 30;
+#[cfg(feature = "smp")]
+const ENOSYS: i32 = 38;
 const EOPNOTSUPP: i32 = 95;
 
 /// The bit of the interrupt word for console input and size changes.
@@ -94,11 +101,20 @@ enum Answer {
 pub struct Shared {
     input: Mutex<VecDeque<u8>>,
     wake: Condvar,
-    /// Interrupts that the kernel has not been told of. Only the machine's
-    /// thread touches guest memory, so it moves them to the interrupt word, in
-    /// the kernel's next host call.
+    /// The first processor waits for `wake`, or is about to. It only changes with `input`
+    /// locked.
+    sleeping: AtomicBool,
+    /// Interrupts that the kernel has not been told of. Only the threads of processors
+    /// touch guest memory, so the first one moves them to the interrupt word, in the
+    /// kernel's next host call.
     irqs: AtomicU32,
+    /// The address of that word, once there is a kernel.
+    pub irq_word: AtomicUsize,
     stop: AtomicBool,
+    /// Where the other processors wait.
+    parking: Arc<Parking>,
+    /// How the machine ended, by the processor that was first.
+    exit: Mutex<Option<Exit>>,
     /// Rows in the high half, columns in the low.
     console_size: AtomicU32,
     request: Mutex<Request>,
@@ -116,8 +132,18 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(deadline: Option<Instant>, net: Option<Link>) -> Self {
-        Self { deadline, net, ..Self::default() }
+    pub fn new(deadline: Option<Instant>, parking: Arc<Parking>, net: Option<Link>) -> Self {
+        Self { deadline, parking, net, ..Self::default() }
+    }
+
+    /// A processor has ended, and with it the machine.
+    pub fn end(&self, exit: Exit) {
+        self.exit().get_or_insert(exit);
+        self.stop();
+    }
+
+    pub fn exit(&self) -> MutexGuard<'_, Option<Exit>> {
+        self.exit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The machine has ended. Lets go of what depends on it.
@@ -214,6 +240,17 @@ impl Shared {
         self.stop.store(true, Ordering::Relaxed);
         drop(input);
         self.wake.notify_all();
+        self.parking.close();
+    }
+
+    /// Wakes the first processor, if it waits, because the interrupt word has changed.
+    fn wake_first(&self) {
+        let input = self.input();
+        let sleeping = self.sleeping.load(Ordering::Relaxed);
+        drop(input);
+        if sleeping {
+            self.wake.notify_all();
+        }
     }
 }
 
@@ -234,77 +271,147 @@ enum Fd {
 
 pub type ConsoleSink = Box<dyn FnMut(&[u8]) + Send>;
 
-pub struct HostState {
-    pub shared: Arc<Shared>,
-    pub current: Current,
-    /// Known once the kernel is instantiated.
-    pub irq_word: Rc<Cell<usize>>,
-    /// NUL-terminated.
-    args: Vec<Vec<u8>>,
-    initrd: Vec<u8>,
-    console: ConsoleSink,
-    disks: Vec<Box<dyn BlockDevice>>,
+/// What the guest writes.
+pub struct Console {
+    pub sink: ConsoleSink,
     stderr: Vec<u8>,
-    fds: BTreeMap<i32, Fd>,
+}
+
+/// What all processors of a machine have in common.
+#[derive(Clone)]
+pub struct Common {
+    pub shared: Arc<Shared>,
+    #[cfg_attr(not(feature = "smp"), allow(dead_code))]
+    pub memory: SharedMemory,
+    console: Arc<Mutex<Console>>,
     started: Instant,
     /// What the guest's monotonic clock showed then.
     clock: Duration,
+    /// How many processors there are to be.
+    pub cpus: usize,
+    /// The machine goes on from a snapshot.
+    pub restored: bool,
+    /// The threads of all but the first.
+    pub threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     #[cfg(feature = "jit")]
     pub jit: Option<crate::jit::Start>,
 }
 
-impl HostState {
-    pub fn new(
-        shared: Arc<Shared>,
-        cmdline: &str,
-        initrd: Vec<u8>,
-        console: ConsoleSink,
-        disks: Vec<Box<dyn BlockDevice>>,
-        clock: Duration,
-    ) -> Self {
+impl Common {
+    pub fn new(shared: Arc<Shared>, memory: SharedMemory, sink: ConsoleSink, clock: Duration) -> Self {
         Self {
             shared,
-            current: Current::default(),
-            irq_word: Rc::default(),
-            args: vec![b"vmlinux\0".to_vec(), [cmdline.as_bytes(), b"\0"].concat()],
-            initrd,
-            console,
-            disks,
-            stderr: Vec::new(),
-            fds: [(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr), (3, Fd::Root)].into(),
+            memory,
+            console: Arc::new(Mutex::new(Console { sink, stderr: Vec::new() })),
             started: Instant::now(),
             clock,
+            cpus: 1,
+            restored: false,
+            threads: Arc::default(),
             #[cfg(feature = "jit")]
             jit: None,
         }
     }
 
+    fn monotonic(&self) -> Duration {
+        self.clock.saturating_add(self.started.elapsed())
+    }
+
+    fn console(&self) -> MutexGuard<'_, Console> {
+        self.console.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs one more processor.
+    #[cfg(feature = "smp")]
+    fn start_cpu(&self, cpu: usize, idle: i64) -> std::io::Result<()> {
+        let common = self.clone();
+        let run = move || {
+            let host = HostState::another(common.clone(), cpu);
+            let current = host.current.clone();
+            let exit = match Kernel::another(common.memory, Box::new(host)) {
+                Some(kernel) if common.restored => {
+                    fiber::run(kernel, &current, move |kernel| kernel.resume_cpu(idle))
+                }
+                Some(kernel) => fiber::run(kernel, &current, move |kernel| kernel.start_cpu(idle)),
+                None => Exit::Trap("the kernel starts a processor too early".into()),
+            };
+            common.shared.end(exit);
+        };
+        let thread = std::thread::Builder::new().name(format!("unkernel-{cpu}")).spawn(run)?;
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner).push(thread);
+        Ok(())
+    }
+}
+
+/// One processor.
+pub struct HostState {
+    common: Common,
+    cpu: usize,
+    pub current: Current,
+    /// NUL-terminated.
+    args: Vec<Vec<u8>>,
+    initrd: Vec<u8>,
+    disks: Vec<Box<dyn BlockDevice>>,
+    fds: BTreeMap<i32, Fd>,
+    /// The bits of the others that the first one has started.
+    #[cfg(feature = "smp")]
+    running: u32,
+    /// For data on its way between a device and the guest's memory, to which nobody can
+    /// have a reference: other processors use it.
+    buffer: Vec<u8>,
+}
+
+impl HostState {
+    /// The first processor.
+    pub fn new(common: Common, cmdline: &str, initrd: Vec<u8>, disks: Vec<Box<dyn BlockDevice>>) -> Self {
+        Self {
+            common,
+            cpu: 0,
+            current: Current::default(),
+            args: vec![b"vmlinux\0".to_vec(), [cmdline.as_bytes(), b"\0"].concat()],
+            initrd,
+            disks,
+            fds: [(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr), (3, Fd::Root)].into(),
+            #[cfg(feature = "smp")]
+            running: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// One that has no devices, as the kernel knows.
+    #[cfg(feature = "smp")]
+    fn another(common: Common, cpu: usize) -> Self {
+        let fds = [(1, Fd::Stdout), (2, Fd::Stderr)].into();
+        Self { cpu, args: Vec::new(), fds, ..Self::new(common, "", Vec::new(), Vec::new()) }
+    }
+
     /// Ends the machine if it was told to stop, and hands over interrupts.
-    fn poll_host(&mut self, mem: &mut [u8]) {
-        if self.shared.stop.load(Ordering::Relaxed) {
+    fn poll_host(&mut self, mem: Memory<'_>) {
+        if self.common.shared.stop.load(Ordering::Relaxed) {
             self.current.exit(Exit::Stopped);
         }
-        if self.shared.is_late() {
+        if self.cpu != 0 {
+            return;
+        }
+        if self.common.shared.is_late() {
             self.current.exit(Exit::TimedOut);
         }
-        if self.shared.irqs.load(Ordering::Relaxed) != 0 {
+        if self.common.shared.irqs.load(Ordering::Relaxed) != 0 {
             self.take_irqs(mem);
         }
     }
 
-    fn take_irqs(&mut self, mem: &mut [u8]) -> bool {
-        let irqs = self.shared.irqs.swap(0, Ordering::Relaxed);
-        let at = self.irq_word.get();
-        let pending = mem::read_u32(mem, at).expect("the interrupt word is in memory");
-        mem::write_u32(mem, at, pending | irqs).unwrap();
-        irqs != 0
+    fn take_irqs(&mut self, mem: Memory<'_>) {
+        let irqs = self.common.shared.irqs.swap(0, Ordering::Relaxed);
+        let at = self.common.shared.irq_word.load(Ordering::Relaxed);
+        mem.fetch_or_u32(at, irqs).expect("the interrupt word is in memory");
     }
 
     /// Nanoseconds; `None` for a clock that does not exist.
     fn clock(&self, id: u32) -> Option<u64> {
         let t = match id {
             0 => SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(),
-            1..=3 => self.clock.saturating_add(self.started.elapsed()),
+            1..=3 => self.common.monotonic(),
             _ => return None,
         };
         Some(t.as_nanos() as u64)
@@ -312,21 +419,23 @@ impl HostState {
 
     fn try_fd_write(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         fd: i32,
         iovs: i32,
         n: i32,
     ) -> Result<Result<u32, i32>, Fault> {
         let mut total = 0;
         for i in 0..n as u32 as usize {
-            let data = iovec(mem, iovs, i)?;
-            let data = mem::slice(mem, data.0, data.1)?;
+            let (at, len) = iovec(mem, iovs, i)?;
+            let data = mem.read_vec(at, len)?;
+            let mut console = self.common.console();
+            let Console { sink, stderr } = &mut *console;
             match self.fds.get(&fd) {
-                Some(Fd::Stdout) => (self.console)(data),
+                Some(Fd::Stdout) => sink(&data),
                 Some(Fd::Stderr) => {
-                    self.stderr.extend_from_slice(data);
-                    let excess = self.stderr.len().saturating_sub(STDERR_KEPT);
-                    self.stderr.drain(..excess);
+                    stderr.extend_from_slice(&data);
+                    let excess = stderr.len().saturating_sub(STDERR_KEPT);
+                    stderr.drain(..excess);
                 }
                 _ => return Ok(Err(errno::BADF)),
             }
@@ -335,18 +444,23 @@ impl HostState {
         Ok(Ok(total))
     }
 
-    fn try_fd_read(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32) -> Result<Result<u32, i32>, Fault> {
+    fn try_fd_read(
+        &mut self,
+        mem: Memory<'_>,
+        fd: i32,
+        iovs: i32,
+        n: i32,
+    ) -> Result<Result<u32, i32>, Fault> {
         let mut total = 0;
         for i in 0..n as u32 as usize {
             let (at, len) = iovec(mem, iovs, i)?;
-            let out = mem::slice_mut(mem, at, len)?;
+            mem.check(at, len)?;
             let got = match self.fds.get_mut(&fd) {
                 Some(Fd::Stdin) => {
-                    let mut input = self.shared.input();
+                    let mut input = self.common.shared.input();
                     let got = input.len().min(len);
-                    for (o, b) in out.iter_mut().zip(input.drain(..got)) {
-                        *o = b;
-                    }
+                    let data: Vec<u8> = input.drain(..got).collect();
+                    mem.write(at, &data)?;
                     if got == 0 && len != 0 && total == 0 {
                         return Ok(Err(errno::AGAIN));
                     }
@@ -355,7 +469,7 @@ impl HostState {
                 Some(Fd::Initrd { pos }) => {
                     let rest = &self.initrd[*pos..];
                     let got = rest.len().min(len);
-                    out[..got].copy_from_slice(&rest[..got]);
+                    mem.write(at, &rest[..got])?;
                     *pos += got;
                     got
                 }
@@ -371,7 +485,7 @@ impl HostState {
 
     fn try_poll(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         subs: i32,
         events: i32,
         n: i32,
@@ -382,7 +496,7 @@ impl HostState {
             return Ok(errno::INVAL);
         }
         // Checks the whole array, so that `n` is sane.
-        mem::slice(mem, addr(subs), n.checked_mul(SUB_SIZE).ok_or(Fault)?)?;
+        mem.check(addr(subs), n.checked_mul(SUB_SIZE).ok_or(Fault)?)?;
         let subs = (0..n)
             .map(|i| self.subscription(mem, addr(subs) + SUB_SIZE * i))
             .collect::<Result<Vec<_>, _>>()?;
@@ -396,56 +510,65 @@ impl HostState {
             });
             // How long until the first of them, on its own clock.
             let wait = deadline.map(|(id, at)| at.saturating_sub(self.clock(id).unwrap_or(at))).min();
-            self.sleep(wait.map(Duration::from_nanos));
+            self.sleep(mem, wait.map(Duration::from_nanos));
             self.poll_host(mem);
             ready = self.ready(&subs);
         }
 
         for (i, (userdata, tag, error, nbytes)) in ready.iter().enumerate() {
             let at = addr(events) + EVENT_SIZE * i;
-            mem::slice_mut(mem, at, EVENT_SIZE)?.fill(0);
-            mem::write_u64(mem, at, *userdata)?;
-            mem::write_u16(mem, at + 8, *error as u16)?;
-            mem::write_u8(mem, at + 10, *tag)?;
-            mem::write_u64(mem, at + 16, *nbytes)?;
+            mem.fill(at, EVENT_SIZE, 0)?;
+            mem.write_u64(at, *userdata)?;
+            mem.write_u16(at + 8, *error as u16)?;
+            mem.write_u8(at + 10, *tag)?;
+            mem.write_u64(at + 16, *nbytes)?;
         }
-        mem::write_u32(mem, addr(nevents), ready.len() as u32)?;
+        mem.write_u32(addr(nevents), ready.len() as u32)?;
         Ok(errno::SUCCESS)
     }
 
     /// Blocks the thread until an interrupt, a stop, or for `timeout`. The
     /// kernel only waits when it is idle, so there is no other task to run.
-    fn sleep(&self, timeout: Option<Duration>) {
+    fn sleep(&self, mem: Memory<'_>, timeout: Option<Duration>) {
         let until = timeout.and_then(|t| Instant::now().checked_add(t));
-        let until = until.into_iter().chain(self.shared.deadline).min();
-        let mut input = self.shared.input();
-        while self.shared.irqs.load(Ordering::Relaxed) == 0 && !self.shared.stop.load(Ordering::Relaxed) {
+        let until = until.into_iter().chain(self.common.shared.deadline).min();
+        let shared = &self.common.shared;
+        // Other processors change this, and call `wake_first` then.
+        let word = shared.irq_word.load(Ordering::Relaxed);
+        let interrupted = || cfg!(feature = "smp") && mem.read_u32(word) != Ok(0);
+        let mut input = shared.input();
+        shared.sleeping.store(true, Ordering::Relaxed);
+        while shared.irqs.load(Ordering::Relaxed) == 0
+            && !shared.stop.load(Ordering::Relaxed)
+            && !interrupted()
+        {
             input = match until {
-                None => self.shared.wake.wait(input).unwrap_or_else(PoisonError::into_inner),
+                None => shared.wake.wait(input).unwrap_or_else(PoisonError::into_inner),
                 Some(until) => {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return;
+                        break;
                     }
-                    self.shared.wake.wait_timeout(input, left).unwrap_or_else(PoisonError::into_inner).0
+                    shared.wake.wait_timeout(input, left).unwrap_or_else(PoisonError::into_inner).0
                 }
             };
         }
+        shared.sleeping.store(false, Ordering::Relaxed);
     }
 
-    fn subscription(&self, mem: &[u8], at: usize) -> Result<Sub, Fault> {
-        let kind = match mem::read_u8(mem, at + 8)? {
+    fn subscription(&self, mem: Memory<'_>, at: usize) -> Result<Sub, Fault> {
+        let kind = match mem.read_u8(at + 8)? {
             0 => {
-                let id = mem::read_u32(mem, at + 16)?;
-                let timeout = mem::read_u64(mem, at + 24)?;
-                let absolute = mem::read_u16(mem, at + 40)? & 1 != 0;
+                let id = mem.read_u32(at + 16)?;
+                let timeout = mem.read_u64(at + 24)?;
+                let absolute = mem.read_u16(at + 40)? & 1 != 0;
                 let now = if absolute { 0 } else { self.clock(id).unwrap_or(0) };
                 SubKind::Clock { id, deadline: now.saturating_add(timeout) }
             }
-            1 => SubKind::Read(mem::read_u32(mem, at + 16)? as i32),
-            tag => SubKind::Write(tag, mem::read_u32(mem, at + 16)? as i32),
+            1 => SubKind::Read(mem.read_u32(at + 16)? as i32),
+            tag => SubKind::Write(tag, mem.read_u32(at + 16)? as i32),
         };
-        Ok(Sub { userdata: mem::read_u64(mem, at)?, kind })
+        Ok(Sub { userdata: mem.read_u64(at)?, kind })
     }
 
     /// `(userdata, tag, errno, nbytes)` of what has happened.
@@ -459,7 +582,7 @@ impl HostState {
                     None => (0, errno::INVAL, 0),
                 },
                 SubKind::Read(fd) => match self.fds.get(&fd) {
-                    Some(Fd::Stdin) => match self.shared.input().len() {
+                    Some(Fd::Stdin) => match self.common.shared.input().len() {
                         0 => continue,
                         n => (1, errno::SUCCESS, n as u64),
                     },
@@ -476,7 +599,7 @@ impl HostState {
         out
     }
 
-    fn save(&mut self, mem: &[u8], free: &[u8], last: bool) -> Result<Snapshot, Error> {
+    fn save(&mut self, mem: Memory<'_>, free: &[u8], last: bool) -> Result<Snapshot, Error> {
         if !last && self.disks.iter().any(|d| !d.read_only()) {
             // The guest has parts of the file system in memory. It would not match
             // what this machine writes from now on.
@@ -488,27 +611,28 @@ impl HostState {
             disks.push(Disk::new(disk.as_mut())?);
         }
         // Before anything here is locked, because it waits for their threads.
-        let served = self.shared.shares.get().map_or(&[][..], |served| served);
-        let (shares, vsock) = share::save(served, &self.shared.vsock);
+        let served = self.common.shared.shares.get().map_or(&[][..], |served| served);
+        let (shares, vsock) = share::save(served, &self.common.shared.vsock);
         Ok(Snapshot::new(Data {
             pages: mem.len() / PAGE_SIZE,
-            memory: Memory::save(mem, free),
-            clock: self.clock.saturating_add(self.started.elapsed()),
-            console_size: self.shared.console_size.load(Ordering::Relaxed),
-            input: self.shared.input().iter().copied().collect(),
+            memory: snapshot::Memory::save(mem, free),
+            cpus: self.common.cpus,
+            clock: self.common.monotonic(),
+            console_size: self.common.shared.console_size.load(Ordering::Relaxed),
+            input: self.common.shared.input().iter().copied().collect(),
             disks,
-            network: self.shared.net.as_ref().map(Link::connections),
+            network: self.common.shared.net.as_ref().map(Link::connections),
             vsock,
             shares,
         }))
     }
 
-    fn try_block_submit(&mut self, mem: &mut [u8], req: usize) -> Result<i32, Fault> {
-        let dev = mem::read_u32(mem, req)? as usize;
-        let op = mem::read_u32(mem, req + 4)?;
-        let sector = mem::read_u64(mem, req + 8)?;
-        let bytes = mem::read_u64(mem, req + 16)?;
-        let nseg = mem::read_u32(mem, req + 24)? as usize;
+    fn try_block_submit(&mut self, mem: Memory<'_>, req: usize) -> Result<i32, Fault> {
+        let dev = mem.read_u32(req)? as usize;
+        let op = mem.read_u32(req + 4)?;
+        let sector = mem.read_u64(req + 8)?;
+        let bytes = mem.read_u64(req + 16)?;
+        let nseg = mem.read_u32(req + 24)? as usize;
         let Some(disk) = self.disks.get_mut(dev) else { return Ok(-ENODEV) };
         if op == block::OP_FLUSH {
             return Ok(status(disk.flush()));
@@ -524,17 +648,23 @@ impl HostState {
         let Some(end) = end else { return Ok(-EIO) };
         for i in 0..nseg {
             let seg = req + block::REQ_SEGS + 16 * i;
-            let (at, len) = (mem::read_u64(mem, seg)? as usize, mem::read_u64(mem, seg + 8)? as usize);
+            let (at, len) = (mem.read_u64(seg)? as usize, mem.read_u64(seg + 8)? as usize);
             if len as u64 > end - offset {
                 return Ok(-EIO);
             }
-            let result = if op == block::OP_READ {
-                disk.read_at(offset, mem::slice_mut(mem, at, len)?)
+            mem.check(at, len)?;
+            self.buffer.resize(len.max(self.buffer.len()), 0);
+            let data = &mut self.buffer[..len];
+            if op == block::OP_READ {
+                if disk.read_at(offset, data).is_err() {
+                    return Ok(-EIO);
+                }
+                mem.write(at, data)?;
             } else {
-                disk.write_at(offset, mem::slice(mem, at, len)?)
-            };
-            if result.is_err() {
-                return Ok(-EIO);
+                mem.read(at, data)?;
+                if disk.write_at(offset, data).is_err() {
+                    return Ok(-EIO);
+                }
             }
             offset += len as u64;
         }
@@ -571,9 +701,9 @@ fn addr(p: i32) -> usize {
     p as u32 as usize
 }
 
-fn iovec(mem: &[u8], iovs: i32, i: usize) -> Result<(usize, usize), Fault> {
+fn iovec(mem: Memory<'_>, iovs: i32, i: usize) -> Result<(usize, usize), Fault> {
     let at = addr(iovs) + 8 * i;
-    Ok((mem::read_u32(mem, at)? as usize, mem::read_u32(mem, at + 4)? as usize))
+    Ok((mem.read_u32(at)? as usize, mem.read_u32(at + 4)? as usize))
 }
 
 fn status(r: std::io::Result<()>) -> i32 {
@@ -585,115 +715,150 @@ fn wasi(r: Result<i32, Fault>) -> i32 {
 }
 
 /// Stores the count of a read or write.
-fn counted(mem: &mut [u8], at: i32, r: Result<Result<u32, i32>, Fault>) -> i32 {
+fn counted(mem: Memory<'_>, at: i32, r: Result<Result<u32, i32>, Fault>) -> i32 {
     wasi(r.and_then(|r| match r {
-        Ok(total) => mem::write_u32(mem, addr(at), total).map(|()| errno::SUCCESS),
+        Ok(total) => mem.write_u32(addr(at), total).map(|()| errno::SUCCESS),
         Err(e) => Ok(e),
     }))
 }
 
 impl HostCalls for HostState {
-    fn switch_to(&mut self, _: &mut [u8], prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64 {
+    fn switch_to(&mut self, _: Memory<'_>, prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64 {
         self.current.switch(prev, next, is_new != 0, prev_dead != 0)
     }
 
-    fn console_size(&mut self, _: &mut [u8]) -> i32 {
-        self.shared.console_size.load(Ordering::Relaxed) as i32
+    #[cfg(feature = "smp")]
+    fn cpu_count(&mut self, _: Memory<'_>) -> i32 {
+        self.common.cpus as i32
     }
 
-    fn block_info(&mut self, mem: &mut [u8], dev: i32, info: i64) -> i32 {
+    #[cfg(feature = "smp")]
+    fn cpu_start(&mut self, _: Memory<'_>, cpu: i32, idle: i64) -> i32 {
+        let cpu = cpu as u32 as usize;
+        if self.cpu != 0 || !(1..self.common.cpus).contains(&cpu) {
+            return -ENOSYS;
+        }
+        if self.running & 1 << cpu != 0 {
+            return -EBUSY;
+        }
+        self.running |= 1 << cpu;
+        self.common.start_cpu(cpu, idle).map_or(-EAGAIN, |()| 0)
+    }
+
+    #[cfg(feature = "smp")]
+    fn stack_drop(&mut self, _: Memory<'_>, task: i64) {
+        self.current.drop_stack(task);
+    }
+
+    fn notified(&mut self, addr: u64) {
+        let shared = &self.common.shared;
+        if self.cpu != 0 && addr == shared.irq_word.load(Ordering::Relaxed) as u64 {
+            shared.wake_first();
+        }
+    }
+
+    fn closed(&mut self) -> ! {
+        self.current.exit(Exit::Stopped)
+    }
+
+    fn console_size(&mut self, _: Memory<'_>) -> i32 {
+        self.common.shared.console_size.load(Ordering::Relaxed) as i32
+    }
+
+    fn block_info(&mut self, mem: Memory<'_>, dev: i32, info: i64) -> i32 {
         let Some(disk) = self.disks.get(dev as u32 as usize) else { return -ENODEV };
         let mut flags = block::FLAG_FLUSH;
         if disk.read_only() {
             flags |= block::FLAG_READ_ONLY;
         }
         let at = info as usize;
-        let write = |mem: &mut [u8]| {
-            mem::write_u64(mem, at, disk.size())?;
-            mem::write_u32(mem, at + 8, flags)?;
-            mem::write_u32(mem, at + 12, 512)
+        let write = || {
+            mem.write_u64(at, disk.size())?;
+            mem.write_u32(at + 8, flags)?;
+            mem.write_u32(at + 12, 512)
         };
-        write(mem).map_or(-EFAULT, |()| 0)
+        write().map_or(-EFAULT, |()| 0)
     }
 
-    fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32 {
+    fn block_submit(&mut self, mem: Memory<'_>, req: i64) -> i32 {
         self.try_block_submit(mem, req as usize).unwrap_or(-EFAULT)
     }
 
-    fn net_init(&mut self, mem: &mut [u8], mac: i64) -> i64 {
-        if self.shared.net.is_none() {
+    fn net_init(&mut self, mem: Memory<'_>, mac: i64) -> i64 {
+        if self.common.shared.net.is_none() {
             return -i64::from(ENODEV);
         }
-        let Ok(out) = mem::slice_mut(mem, mac as usize, 6) else { return -i64::from(EFAULT) };
-        out.copy_from_slice(&net::GUEST_MAC);
-        0
+        mem.write(mac as usize, &net::GUEST_MAC).map_or(-i64::from(EFAULT), |()| 0)
     }
 
-    fn net_send(&mut self, mem: &mut [u8], buf: i64, len: i64) -> i64 {
-        let Ok(frame) = mem::slice(mem, buf as usize, len as usize) else { return -i64::from(EFAULT) };
-        if let Some(net) = &self.shared.net {
-            net.send(frame);
+    fn net_send(&mut self, mem: Memory<'_>, buf: i64, len: i64) -> i64 {
+        let Ok(frame) = mem.read_vec(buf as usize, len as usize) else { return -i64::from(EFAULT) };
+        if let Some(net) = &self.common.shared.net {
+            net.send(&frame);
         }
         len
     }
 
-    fn net_rx_len(&mut self, _: &mut [u8]) -> i64 {
-        self.shared.net.as_ref().map_or(0, |net| net.next_len() as i64)
+    fn net_rx_len(&mut self, _: Memory<'_>) -> i64 {
+        self.common.shared.net.as_ref().map_or(0, |net| net.next_len() as i64)
     }
 
-    fn net_recv(&mut self, mem: &mut [u8], buf: i64, max: i64) -> i64 {
-        let Some(frame) = self.shared.net.as_ref().and_then(Link::receive) else { return 0 };
+    fn net_recv(&mut self, mem: Memory<'_>, buf: i64, max: i64) -> i64 {
+        let Some(frame) = self.common.shared.net.as_ref().and_then(Link::receive) else { return 0 };
         if buf != 0 {
             let n = frame.len().min(max as usize);
-            let Ok(out) = mem::slice_mut(mem, buf as usize, n) else { return -i64::from(EFAULT) };
-            out.copy_from_slice(&frame[..n]);
+            if mem.write(buf as usize, &frame[..n]).is_err() {
+                return -i64::from(EFAULT);
+            }
         }
         frame.len() as i64
     }
 
-    fn vsock_init(&mut self, _: &mut [u8], _guest_cid: i32, max_packet: i32) -> i32 {
-        if self.shared.vsock.start(max_packet as u32) { 0 } else { -ENODEV }
+    fn vsock_init(&mut self, _: Memory<'_>, _guest_cid: i32, max_packet: i32) -> i32 {
+        if self.common.shared.vsock.start(max_packet as u32) { 0 } else { -ENODEV }
     }
 
-    fn vsock_send(&mut self, mem: &mut [u8], header: i64, data: i64, len: i32) -> i32 {
-        let header = mem::slice(mem, header as usize, vsock::HEADER);
+    fn vsock_send(&mut self, mem: Memory<'_>, header: i64, data: i64, len: i32) -> i32 {
+        let mut header_bytes = [0; vsock::HEADER];
+        let header = mem.read(header as usize, &mut header_bytes);
         // Without data, the pointer means nothing.
-        let data = if len == 0 { Ok(&[][..]) } else { mem::slice(mem, data as usize, addr(len)) };
-        let (Ok(header), Ok(data)) = (header, data) else { return -EFAULT };
+        let data = if len == 0 { Ok(Vec::new()) } else { mem.read_vec(data as usize, addr(len)) };
+        let (Ok(()), Ok(data)) = (header, data) else { return -EFAULT };
         let mut raise = false;
-        let taken = self.shared.vsock.send(header.try_into().unwrap(), data, &mut raise);
+        let taken = self.common.shared.vsock.send(&header_bytes, &data, &mut raise);
         if raise {
-            self.shared.raise(IRQ_VSOCK);
+            self.common.shared.raise(IRQ_VSOCK);
         }
         if taken { 0 } else { -EAGAIN }
     }
 
-    fn vsock_rx_len(&mut self, _: &mut [u8]) -> i32 {
-        self.shared.vsock.next_len() as i32
+    fn vsock_rx_len(&mut self, _: Memory<'_>) -> i32 {
+        self.common.shared.vsock.next_len() as i32
     }
 
-    fn vsock_recv(&mut self, mem: &mut [u8], buf: i64, max: i32) -> i32 {
+    fn vsock_recv(&mut self, mem: Memory<'_>, buf: i64, max: i32) -> i32 {
         let mut raise = false;
-        let packet = self.shared.vsock.receive(&mut raise);
+        let packet = self.common.shared.vsock.receive(&mut raise);
         if raise {
-            self.shared.raise(IRQ_VSOCK);
+            self.common.shared.raise(IRQ_VSOCK);
         }
         let Some(packet) = packet else { return 0 };
         if buf != 0 {
             let n = packet.len().min(addr(max));
-            let Ok(out) = mem::slice_mut(mem, buf as usize, n) else { return -EFAULT };
-            out.copy_from_slice(&packet[..n]);
+            if mem.write(buf as usize, &packet[..n]).is_err() {
+                return -EFAULT;
+            }
         }
         packet.len() as i32
     }
 
-    fn vsock_keep(&mut self, _: &mut [u8], guest_port: i32, host_port: i32) -> i32 {
-        self.shared.vsock.is_connected(guest_port as u32, host_port as u32).into()
+    fn vsock_keep(&mut self, _: Memory<'_>, guest_port: i32, host_port: i32) -> i32 {
+        self.common.shared.vsock.is_connected(guest_port as u32, host_port as u32).into()
     }
 
     fn snapshot_point(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         result: i32,
         blocker: i64,
         free_map: i64,
@@ -704,18 +869,18 @@ impl HostCalls for HostState {
             return -EBUSY;
         }
         if result != 0 {
-            let name = mem::slice(mem, blocker as usize, 64).unwrap_or_default();
+            let name = mem.read_vec(blocker as usize, 64).unwrap_or_default();
             let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default());
-            if let Request::Waiting { reply, .. } = &*self.shared.request() {
+            if let Request::Waiting { reply, .. } = &*self.common.shared.request() {
                 let why = format!("the guest's task {name:?} did not stop (error {})", -result);
                 let _ = reply.send(Answer::Running(why));
             }
             return 0;
         }
-        let request = std::mem::take(&mut *self.shared.request());
+        let request = std::mem::take(&mut *self.common.shared.request());
         let Request::Waiting { last, reply } = request else { return -EBUSY };
         let answer = match snapshot::free_map(mem, free_map as u64, free_bits as u64) {
-            Ok(free) => self.save(mem, free, last),
+            Ok(free) => self.save(mem, &free, last),
             Err(Fault) => return -EFAULT,
         };
         let done = answer.is_ok();
@@ -727,63 +892,66 @@ impl HostCalls for HostState {
         if done { 0 } else { -EIO }
     }
 
-    fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32 {
-        wasi(mem::slice_mut(mem, addr(buf), addr(len)).map(|out| match getrandom::fill(out) {
-            Ok(()) => errno::SUCCESS,
+    fn random_get(&mut self, mem: Memory<'_>, buf: i32, len: i32) -> i32 {
+        if mem.check(addr(buf), addr(len)).is_err() {
+            return errno::FAULT;
+        }
+        let mut bytes = vec![0; addr(len)];
+        match getrandom::fill(&mut bytes) {
+            Ok(()) => wasi(mem.write(addr(buf), &bytes).map(|()| errno::SUCCESS)),
             Err(_) => errno::IO,
-        }))
+        }
     }
 
-    fn clock_time_get(&mut self, mem: &mut [u8], id: i32, _precision: i64, time: i32) -> i32 {
+    fn clock_time_get(&mut self, mem: Memory<'_>, id: i32, _precision: i64, time: i32) -> i32 {
         self.poll_host(mem);
         match self.clock(id as u32) {
-            Some(now) => wasi(mem::write_u64(mem, addr(time), now).map(|()| errno::SUCCESS)),
+            Some(now) => wasi(mem.write_u64(addr(time), now).map(|()| errno::SUCCESS)),
             None => errno::INVAL,
         }
     }
 
-    fn proc_exit(&mut self, _: &mut [u8], code: i32) {
+    fn proc_exit(&mut self, _: Memory<'_>, code: i32) {
         self.current.exit(if code == EXIT_PANIC {
-            Exit::Panic(String::from_utf8_lossy(&self.stderr).trim().to_string())
+            Exit::Panic(String::from_utf8_lossy(&self.common.console().stderr).trim().to_string())
         } else {
             Exit::Halt(code)
         })
     }
 
-    fn fd_write(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nwritten: i32) -> i32 {
+    fn fd_write(&mut self, mem: Memory<'_>, fd: i32, iovs: i32, n: i32, nwritten: i32) -> i32 {
         let r = self.try_fd_write(mem, fd, iovs, n);
         counted(mem, nwritten, r)
     }
 
-    fn fd_read(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nread: i32) -> i32 {
+    fn fd_read(&mut self, mem: Memory<'_>, fd: i32, iovs: i32, n: i32, nread: i32) -> i32 {
         let r = self.try_fd_read(mem, fd, iovs, n);
         counted(mem, nread, r)
     }
 
-    fn poll_oneoff(&mut self, mem: &mut [u8], subs: i32, events: i32, n: i32, nevents: i32) -> i32 {
+    fn poll_oneoff(&mut self, mem: Memory<'_>, subs: i32, events: i32, n: i32, nevents: i32) -> i32 {
         wasi(self.try_poll(mem, subs, events, n, nevents))
     }
 
-    fn sched_yield(&mut self, mem: &mut [u8]) -> i32 {
+    fn sched_yield(&mut self, mem: Memory<'_>) -> i32 {
         std::thread::yield_now();
         self.poll_host(mem);
         errno::SUCCESS
     }
 
-    fn args_sizes_get(&mut self, mem: &mut [u8], argc: i32, size: i32) -> i32 {
+    fn args_sizes_get(&mut self, mem: Memory<'_>, argc: i32, size: i32) -> i32 {
         let total: usize = self.args.iter().map(Vec::len).sum();
         wasi(
-            mem::write_u32(mem, addr(argc), self.args.len() as u32)
-                .and_then(|()| mem::write_u32(mem, addr(size), total as u32))
+            mem.write_u32(addr(argc), self.args.len() as u32)
+                .and_then(|()| mem.write_u32(addr(size), total as u32))
                 .map(|()| errno::SUCCESS),
         )
     }
 
-    fn args_get(&mut self, mem: &mut [u8], argv: i32, buf: i32) -> i32 {
+    fn args_get(&mut self, mem: Memory<'_>, argv: i32, buf: i32) -> i32 {
         let mut at = addr(buf);
         for (i, arg) in self.args.iter().enumerate() {
-            let r = mem::write_u32(mem, addr(argv) + 4 * i, at as u32)
-                .and_then(|()| mem::slice_mut(mem, at, arg.len()).map(|out| out.copy_from_slice(arg)));
+            let r = mem.write_u32(addr(argv) + 4 * i, at as u32).and_then(|()| mem.write(at, arg));
             if r.is_err() {
                 return errno::FAULT;
             }
@@ -792,21 +960,21 @@ impl HostCalls for HostState {
         errno::SUCCESS
     }
 
-    fn fd_prestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32 {
+    fn fd_prestat_get(&mut self, mem: Memory<'_>, fd: i32, buf: i32) -> i32 {
         if !matches!(self.fds.get(&fd), Some(Fd::Root)) {
             return errno::BADF;
         }
         // A directory whose name, "/", has 1 byte.
         wasi(
-            mem::write_u32(mem, addr(buf), 0)
-                .and_then(|()| mem::write_u32(mem, addr(buf) + 4, 1))
+            mem.write_u32(addr(buf), 0)
+                .and_then(|()| mem.write_u32(addr(buf) + 4, 1))
                 .map(|()| errno::SUCCESS),
         )
     }
 
     fn path_open(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         dirfd: i32,
         _dirflags: i32,
         path: i32,
@@ -827,8 +995,8 @@ impl HostCalls for HostState {
         if oflags & CREATE_OR_TRUNCATE != 0 {
             return errno::ROFS;
         }
-        let Ok(name) = mem::slice(mem, addr(path), addr(path_len)) else { return errno::FAULT };
-        if name.strip_prefix(b"./").or(name.strip_prefix(b"/")).unwrap_or(name) != b"initrd"
+        let Ok(name) = mem.read_vec(addr(path), addr(path_len)) else { return errno::FAULT };
+        if name.strip_prefix(b"./").or(name.strip_prefix(b"/")).unwrap_or(&name) != b"initrd"
             || self.initrd.is_empty()
         {
             return errno::NOENT;
@@ -838,19 +1006,19 @@ impl HostCalls for HostState {
         }
         let fd = (4..).find(|fd| !self.fds.contains_key(fd)).unwrap();
         self.fds.insert(fd, Fd::Initrd { pos: 0 });
-        wasi(mem::write_u32(mem, addr(opened), fd as u32).map(|()| errno::SUCCESS))
+        wasi(mem.write_u32(addr(opened), fd as u32).map(|()| errno::SUCCESS))
     }
 
-    fn fd_close(&mut self, _: &mut [u8], fd: i32) -> i32 {
+    fn fd_close(&mut self, _: Memory<'_>, fd: i32) -> i32 {
         if !matches!(self.fds.get(&fd), Some(Fd::Initrd { .. })) {
             return errno::BADF;
         }
         self.fds.remove(&fd);
-        self.shared.booted.store(true, Ordering::Relaxed);
+        self.common.shared.booted.store(true, Ordering::Relaxed);
         errno::SUCCESS
     }
 
-    fn fd_filestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32 {
+    fn fd_filestat_get(&mut self, mem: Memory<'_>, fd: i32, buf: i32) -> i32 {
         let (filetype, size) = match self.fds.get(&fd) {
             Some(Fd::Initrd { .. }) => (4, self.initrd.len() as u64),
             Some(Fd::Root) => (3, 0),
@@ -858,18 +1026,18 @@ impl HostCalls for HostState {
             None => return errno::BADF,
         };
         let at = addr(buf);
-        let write = |mem: &mut [u8]| {
-            mem::slice_mut(mem, at, 64)?.fill(0);
-            mem::write_u8(mem, at + 16, filetype)?;
-            mem::write_u64(mem, at + 24, 1)?;
-            mem::write_u64(mem, at + 32, size)?;
+        let write = || {
+            mem.fill(at, 64, 0)?;
+            mem.write_u8(at + 16, filetype)?;
+            mem.write_u64(at + 24, 1)?;
+            mem.write_u64(at + 32, size)?;
             Ok(errno::SUCCESS)
         };
-        wasi(write(mem))
+        wasi(write())
     }
 
     #[cfg(feature = "jit")]
     fn jit(&mut self, env: unkernel_kernel::jit::Env) -> Option<Box<dyn unkernel_kernel::jit::Compiler>> {
-        self.jit?(env, self.shared.jit.clone())
+        self.common.jit?(env, self.common.shared.jit.clone())
     }
 }

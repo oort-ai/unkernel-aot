@@ -12,7 +12,7 @@ mod vector;
 use std::arch::is_x86_feature_detected;
 
 use crate::ops::{
-    Address, Alu, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
+    Address, Alu, AtomicOp, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
     Width::{self, W32, W64},
 };
 use crate::{Error, Links, Trap};
@@ -732,6 +732,130 @@ impl Asm {
             Size::B8 => self.op(NONE, true, 0x89, from.0, to, false),
             Size::B16 => unreachable!("a vector"),
         }
+    }
+
+    /// Jumps if the address is not a multiple of the size.
+    pub fn jump_if_unaligned(&mut self, size: Size, address: Address<Reg>, label: Label) {
+        let mask = size.bytes() - 1;
+        let low = match address.base {
+            Some(base) if address.offset & mask == 0 => base,
+            _ => {
+                self.mov(RCX, Imm(address.offset as i64));
+                if let Some(base) = address.base {
+                    self.op(NONE, true, 0x03, RCX.0, Place::Reg(base), false);
+                }
+                RCX
+            }
+        };
+        // `test low, mask`, of 8 bits
+        self.op(NONE, false, 0xf6, 0, Place::Reg(low), true);
+        self.code.push(mask as u8);
+        self.jump_on(cc::NE, label);
+    }
+
+    /// Every load is atomic, and none comes before an `xchg` or a `lock`.
+    pub fn atomic_load(&mut self, size: Size, to: Reg, from: Address<Reg>) {
+        self.load(size, false, W64, to, from);
+    }
+
+    pub fn atomic_store(&mut self, size: Size, from: Operand, to: Address<Reg>) {
+        self.mov(RAX, from);
+        let to = self.guest(to);
+        self.sized(NONE, 0x86, size, RAX, to);
+    }
+
+    /// An instruction whose opcode is this for 1 byte, and one more for others. `lock` is
+    /// what comes before it.
+    fn sized(&mut self, lock: u8, opcode: u32, size: Size, reg: Reg, place: Place) {
+        if lock != NONE {
+            self.code.push(lock);
+        }
+        let prefix = if size == Size::B2 { 0x66 } else { NONE };
+        let opcode = if size == Size::B1 { opcode } else { opcode + 1 };
+        self.op(prefix, size == Size::B8, opcode, reg.0, place, size == Size::B1);
+    }
+
+    /// What is in the lower bytes of `rax`, with zeros above.
+    fn extend_rax(&mut self, size: Size, to: Reg) {
+        let from = Place::Reg(RAX);
+        match size {
+            Size::B1 => self.op(NONE, false, 0x0fb6, to.0, from, false),
+            Size::B2 => self.op(NONE, false, 0x0fb7, to.0, from, false),
+            Size::B4 => self.op(NONE, false, 0x8b, to.0, from, false),
+            _ => self.mov(to, Operand::Reg(RAX)),
+        }
+    }
+
+    /// Puts what was there in `to`.
+    pub fn atomic_change(
+        &mut self,
+        op: AtomicOp,
+        size: Size,
+        to: Reg,
+        operand: Reg,
+        address: Address<Reg>,
+        _scratch: Reg,
+    ) {
+        const LOCK: u8 = 0xf0;
+        let at = self.guest(address);
+        match op {
+            AtomicOp::Swap => {
+                self.mov(RAX, Operand::Reg(operand));
+                self.sized(NONE, 0x86, size, RAX, at);
+            }
+            AtomicOp::Alu(Alu::Add | Alu::Sub) => {
+                self.mov(RAX, Operand::Reg(operand));
+                if op == AtomicOp::Alu(Alu::Sub) {
+                    self.op(NONE, true, 0xf7, 3, Place::Reg(RAX), false);
+                }
+                self.sized(LOCK, 0x0fc0, size, RAX, at);
+            }
+            AtomicOp::Alu(op) => {
+                self.sized(NONE, 0x8a, size, RAX, at);
+                let again = self.label();
+                self.bind(again);
+                self.alu(op, W64, RDX, Operand::Reg(RAX), Operand::Reg(operand));
+                // Puts what is there in `rax`, if that is something else.
+                self.sized(LOCK, 0x0fb0, size, RDX, at);
+                self.jump_on(cc::NE, again);
+            }
+        }
+        self.extend_rax(size, to);
+    }
+
+    /// Puts what was there in `to`, and stores `new` if that is `expected`, all of whose
+    /// bits count.
+    pub fn atomic_exchange(
+        &mut self,
+        size: Size,
+        to: Reg,
+        [expected, new]: [Reg; 2],
+        address: Address<Reg>,
+        _scratch: Reg,
+    ) {
+        const LOCK: u8 = 0xf0;
+        let at = self.guest(address);
+        let done = self.label();
+        if size != Size::B8 {
+            // The instruction only looks at the lower ones.
+            let equal = self.label();
+            self.mov(RAX, Operand::Reg(expected));
+            self.extend_rax(size, RDX);
+            self.op(NONE, true, 0x3b, RDX.0, Place::Reg(expected), false);
+            self.jump_on(cc::E, equal);
+            self.sized(NONE, 0x8a, size, RAX, at);
+            self.jump(done);
+            self.bind(equal);
+        }
+        self.mov(RAX, Operand::Reg(expected));
+        self.sized(LOCK, 0x0fb0, size, new, at);
+        self.bind(done);
+        self.extend_rax(size, to);
+    }
+
+    pub fn fence(&mut self) {
+        // `mfence`
+        self.code.extend([0x0f, 0xae, 0xf0]);
     }
 
     // Floats.

@@ -50,6 +50,7 @@ const PLAIN: &[(u32, u32)] = &[
     (0x7f00_0000, 0x1b00_0000), // madd and its like
     (0xff60_fc00, 0x9b40_7c00), // smulh, umulh
     (0x1f00_0000, 0x1000_0000), // adr, adrp
+    (0xffff_f0df, 0xd503_309f), // dsb, dmb
 ];
 
 /// Floats and vectors.

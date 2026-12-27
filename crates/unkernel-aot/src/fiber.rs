@@ -3,7 +3,9 @@
 //! Linux gives every task a kernel stack. In WebAssembly that is the engine's
 //! call stack, which a module cannot switch, so the kernel asks the host:
 //! `wasm_switch_to(prev, next, ..)`. Here each task is a stackful coroutine, and
-//! all of them run on one thread, under [`run`].
+//! all of them run on one thread, under [`run`]. If the guest has several processors,
+//! each has a thread, and tasks of its own: one that moves to another starts there on a
+//! new stack.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -26,7 +28,15 @@ const MAX_FREE_STACKS: usize = 32;
 
 /// What a fiber asks of the scheduler.
 pub enum Event {
-    Switch { prev: i64, next: i64, is_new: bool, prev_dead: bool },
+    Switch {
+        prev: i64,
+        next: i64,
+        is_new: bool,
+        prev_dead: bool,
+    },
+    /// Forget a task that is parked, and go on.
+    #[cfg(feature = "smp")]
+    Drop(i64),
     Exit(Exit),
 }
 
@@ -50,6 +60,11 @@ impl Current {
 
     pub fn switch(&self, prev: i64, next: i64, is_new: bool, prev_dead: bool) -> i64 {
         self.suspend(Event::Switch { prev, next, is_new, prev_dead })
+    }
+
+    #[cfg(feature = "smp")]
+    pub fn drop_stack(&self, task: i64) {
+        self.suspend(Event::Drop(task));
     }
 
     pub fn exit(&self, exit: Exit) -> ! {
@@ -93,8 +108,8 @@ impl Drop for Fiber {
 }
 
 /// Runs the kernel until the machine ends. `first` is the code of the first task:
-/// [`Kernel::start`] or [`Kernel::resume`].
-pub fn run(kernel: Kernel, current: &Current, first: fn(&mut Kernel)) -> Exit {
+/// [`Kernel::start`] or another function that does not return.
+pub fn run(kernel: Kernel, current: &Current, first: impl FnOnce(&mut Kernel) + 'static) -> Exit {
     // Every fiber has the kernel borrowed on its stack, so it is shared by raw
     // pointer. They never run at the same time, and a fiber is only left inside
     // `suspend`, an opaque call that the kernel's address has escaped to: no
@@ -106,9 +121,15 @@ pub fn run(kernel: Kernel, current: &Current, first: fn(&mut Kernel)) -> Exit {
     exit
 }
 
-fn schedule(kernel: *mut Kernel, current: &Current, first: fn(&mut Kernel)) -> Exit {
+fn schedule(kernel: *mut Kernel, current: &Current, first: impl FnOnce(&mut Kernel) + 'static) -> Exit {
     let mut free: Vec<DefaultStack> = Vec::new();
     let mut parked: HashMap<i64, Fiber> = HashMap::new();
+    let recycle = |free: &mut Vec<DefaultStack>, fiber: Fiber| {
+        let stack = fiber.into_stack();
+        if free.len() < MAX_FREE_STACKS {
+            free.push(stack);
+        }
+    };
     let new_stack = |free: &mut Vec<DefaultStack>| match free.pop() {
         Some(stack) => Ok(stack),
         None => DefaultStack::new(STACK_SIZE),
@@ -128,11 +149,21 @@ fn schedule(kernel: *mut Kernel, current: &Current, first: fn(&mut Kernel)) -> E
         };
         let (prev, next, is_new, prev_dead) = match event {
             Event::Exit(exit) => return exit,
+            #[cfg(feature = "smp")]
+            Event::Drop(task) => {
+                if let Some(fiber) = parked.remove(&task) {
+                    recycle(&mut free, fiber);
+                }
+                continue;
+            }
             Event::Switch { prev, next, is_new, prev_dead } => (prev, next, is_new, prev_dead),
         };
         let resumed = if is_new {
-            // A task that died without a last switch may have had this address.
-            parked.remove(&next);
+            // A task that died without a last switch may have had this address, or it was
+            // on another processor since.
+            if let Some(fiber) = parked.remove(&next) {
+                recycle(&mut free, fiber);
+            }
             match new_stack(&mut free) {
                 // SAFETY: see `run`.
                 Ok(stack) => Fiber::new(stack, current.clone(), move |prev| unsafe {
@@ -150,10 +181,7 @@ fn schedule(kernel: *mut Kernel, current: &Current, first: fn(&mut Kernel)) -> E
         if !prev_dead {
             parked.insert(prev, left);
         } else {
-            let stack = left.into_stack();
-            if free.len() < MAX_FREE_STACKS {
-                free.push(stack);
-            }
+            recycle(&mut free, left);
         }
         from = prev;
     }

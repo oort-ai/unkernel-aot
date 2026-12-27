@@ -852,6 +852,7 @@ impl<'a> Direct<'a> {
         self.translate(address, bytes.into(), store, ordered);
         let reg = if store { self.read(rt, T0) } else { self.destination(rt, T0) };
         if ordered {
+            // `ldar`, `stlr`
             self.asm.rrr(ADD, T3, MEMORY, T3);
             self.asm.put(at.raw & !0x3ff | u32::from(T3.0) << 5 | u32::from(reg.0));
         } else {
@@ -1008,6 +1009,11 @@ impl<'a> Direct<'a> {
         let (read, write) = (|reg, lsb| (reg, lsb, true, false), |reg, lsb| (reg, lsb, false, true));
         match at.inst {
             Inst::Nop => {}
+            Inst::Barrier(_) => {
+                if self.env.threads {
+                    self.asm.put(raw);
+                }
+            }
             Inst::Const { rd, value } => self.set(rd, value),
             Inst::Insert { rd, .. } => self.same(raw, &[(rd, 0, true, true)]),
             Inst::Add { rd, rn, y, .. } | Inst::Logic { rd, rn, y, .. } => match y {

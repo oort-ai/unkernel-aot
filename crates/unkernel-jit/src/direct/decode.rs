@@ -67,6 +67,16 @@ pub enum Address {
     At(u64),
 }
 
+/// What a barrier keeps in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barrier {
+    All,
+    /// Loads before it with everything after it.
+    Loads,
+    /// Stores before it with stores after it.
+    Stores,
+}
+
 /// What an access does with a register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -90,6 +100,8 @@ pub enum Test {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inst {
     Nop,
+    /// `dmb`, `dsb`
+    Barrier(Barrier),
     Const {
         rd: Reg,
         value: u64,
@@ -417,11 +429,16 @@ fn branch(raw: u32, relative: impl Fn(u32, u32) -> u64, zr: impl Fn(u32) -> Reg)
         return Inst::Syscall;
     }
     // Hints, but not the ones of pointer authentication that would do something, and
-    // barriers: there is a single processor.
-    if raw & 0xffff_f01f == 0xd503_201f
-        || matches!(raw & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf | 0xd503_30df)
-    {
+    // `isb`.
+    if raw & 0xffff_f01f == 0xd503_201f || raw & 0xffff_f0ff == 0xd503_30df {
         return Inst::Nop;
+    }
+    if raw & 0xffff_f0df == 0xd503_309f {
+        return Inst::Barrier(match bits(raw, 8, 2) {
+            1 => Barrier::Loads,
+            2 => Barrier::Stores,
+            _ => Barrier::All,
+        });
     }
     match raw & 0xffff_ffe0 {
         0xd53b_4400 => Inst::FloatMode { store: false, rt: zr(0) },
@@ -709,7 +726,7 @@ impl Inst {
             Address::At(_) => {}
         };
         match self {
-            Inst::Nop | Inst::Syscall | Inst::Other | Inst::Unknown => {}
+            Inst::Nop | Inst::Barrier(_) | Inst::Syscall | Inst::Other | Inst::Unknown => {}
             Inst::Floats(float) => float.registers(&mut f),
             Inst::Vectors(vector) => {
                 if let Some(a) = vector.address() {

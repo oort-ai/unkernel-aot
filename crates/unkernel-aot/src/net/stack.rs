@@ -793,8 +793,10 @@ mod tests {
 
     fn stack(network: &Network) -> Stack {
         let policy = Policy::new(network).unwrap().unwrap();
-        new_stack(policy, Published::listen(network).unwrap(), |link| Arc::new(Shared::new(None, Some(link))))
-            .unwrap()
+        new_stack(policy, Published::listen(network).unwrap(), |link| {
+            Arc::new(Shared::new(None, Arc::default(), Some(link)))
+        })
+        .unwrap()
     }
 
     /// What the guest gets for a frame.

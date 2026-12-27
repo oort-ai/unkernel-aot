@@ -6,6 +6,10 @@ The source files in this repository are under **MIT OR Apache-2.0**
 - `third_party/wasm2rs`, a build tool: MIT, copyright 2026 hirosassa
   ([LICENSE](third_party/wasm2rs/LICENSE)). Snippets of its runtime support are
   part of the code it generates.
+- `crates/unkernel-kernel/smp_patch.rs`, which makes the kernel for several
+  processors: translated from the tools and the JavaScript host of unkernel, which
+  are under MIT, copyright (C) 2026 Pooya Parsa <pooya@pi0.io>. The text of that
+  licence is in the file.
 - `LICENSE-GPL-2.0`, the text of that licence.
 
 **What you build from them is not.** `cargo xtask fetch` downloads a kernel, and
@@ -40,4 +44,6 @@ Upstream's repository describes how to build `unkernel.wasm` from source. To use
 a kernel of your own, set `UNKERNEL_WASM` to its path. `build.rs` changes it in
 these ways before the translation: custom sections are removed, the import module
 `wasi_snapshot_preview1` is renamed, and, without the feature `jit`, the body of the
-function `.La64.jit.emit.emitOp` is replaced with `unreachable`.
+function `.La64.jit.emit.emitOp` is replaced with `unreachable`. With the feature `smp`,
+it applies the patch in the custom section `unkernel.kernel.smp.kwpatch` first. What that makes has the
+SHA-256 `39989e29104ca630eeeecc370f903150cbed52e8d14d886deb19db63293f3c49`.

@@ -12,7 +12,7 @@ use crate::arch::{
     Asm, CALL_SLOTS, FLOAT_TEMPS, Features, FloatReg, LOCALS, Operand, Reg, TEMPS, is_volatile,
 };
 use crate::ops::{
-    Address, Alu, Cond, Count, FloatBinary, FloatCond, FloatUnary, Frame, Label, Op, Shift, Size,
+    Address, Alu, AtomicOp, Cond, Count, FloatBinary, FloatCond, FloatUnary, Frame, Label, Op, Shift, Size,
     Type::{self, I32, I64, V128},
     VectorBinary, VectorTernary, VectorUnary,
     Width::{W32, W64},
@@ -1192,6 +1192,72 @@ impl Compiler {
         self.release(&value);
     }
 
+    /// Like `access`, for atomic ones. They have to be aligned: otherwise some processors
+    /// would trap for us.
+    fn atomic_access(&mut self, offset: u32, size: Size) -> (Address<Reg>, Value) {
+        let (address, value) = self.access(offset, size.bytes());
+        if size != Size::B1 {
+            let trap = self.trap(Trap::OutOfBounds);
+            self.asm.jump_if_unaligned(size, address, trap);
+        }
+        (address, value)
+    }
+
+    fn atomic_load(&mut self, offset: u32, size: Size, ty: Type, next: Option<Op>) {
+        let (from, address) = self.atomic_access(offset, size);
+        let to = self.target(&[address], next);
+        self.asm.atomic_load(size, to.reg, from);
+        self.push_reg(to, ty, false, Self::range_of(size));
+    }
+
+    fn atomic_store(&mut self, offset: u32, size: Size) {
+        let value = self.pop();
+        let (to, address) = self.atomic_access(offset, size);
+        self.asm.atomic_store(size, self.operand(&value), to);
+        self.release(&address);
+        self.release(&value);
+    }
+
+    fn atomic_change(&mut self, op: AtomicOp, offset: u32, size: Size, ty: Type, next: Option<Op>) {
+        let mut operand = self.pop();
+        self.in_reg(&mut operand);
+        let (at, address) = self.atomic_access(offset, size);
+        let scratch = self.alloc();
+        self.free[temp(scratch)] = true;
+        let to = self.target(&[address, operand], next);
+        let Operand::Reg(operand) = self.operand(&operand) else { unreachable!("it was in one") };
+        self.asm.atomic_change(op, size, to.reg, operand, at, scratch);
+        self.push_reg(to, ty, false, Self::range_of(size));
+    }
+
+    fn atomic_exchange(&mut self, offset: u32, size: Size, ty: Type, next: Option<Op>) {
+        let (mut expected, mut new) = self.pop2();
+        if expected.dirty {
+            let from = self.operand(&expected);
+            self.release(&expected);
+            let to = self.alloc();
+            self.asm.zero_extend(to, from);
+            expected = Value { place: Place::Reg(to), dirty: false, ..expected };
+        }
+        self.in_reg(&mut expected);
+        self.in_reg(&mut new);
+        let (at, address) = self.atomic_access(offset, size);
+        let scratch = self.alloc();
+        self.free[temp(scratch)] = true;
+        let to = self.target(&[address, expected, new], next);
+        let [expected, new] = [expected, new].map(|value| match self.operand(&value) {
+            Operand::Reg(reg) => reg,
+            _ => unreachable!("it was in one"),
+        });
+        self.asm.atomic_exchange(size, to.reg, [expected, new], at, scratch);
+        self.push_reg(to, ty, false, Self::range_of(size));
+    }
+
+    /// Of an integer of this size, without a sign.
+    fn range_of(size: Size) -> Range {
+        Range::AtMost(u64::MAX >> (64 - 8 * size.bytes()))
+    }
+
     // Integers.
 
     fn max_of(ty: Type) -> u64 {
@@ -1644,6 +1710,11 @@ impl Compiler {
             }
             Op::Load { size, signed, ty, offset } => self.load(offset, size, signed, ty, next),
             Op::Store { size, offset } => self.store(offset, size),
+            Op::AtomicLoad { size, ty, offset } => self.atomic_load(offset, size, ty, next),
+            Op::AtomicStore { size, offset } => self.atomic_store(offset, size),
+            Op::AtomicChange { op, size, ty, offset } => self.atomic_change(op, offset, size, ty, next),
+            Op::AtomicExchange { size, ty, offset } => self.atomic_exchange(offset, size, ty, next),
+            Op::Fence => self.asm.fence(),
             Op::IsZero(ty) => self.is_zero(ty, next),
             Op::Compare(cond, ty) => self.compare(cond, ty, next),
             Op::FloatCompare(cond, ty) => self.float_compare(cond, ty, next),

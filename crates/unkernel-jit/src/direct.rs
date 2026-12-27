@@ -132,24 +132,27 @@ pub enum Refusal {
     Host,
 }
 
-fn read<const N: usize>(memory: &[u8], at: u64) -> Result<[u8; N], Refusal> {
-    let at = usize::try_from(at).map_err(|_| Refusal::Request)?;
-    let bytes = memory.get(at..).and_then(|m| m.first_chunk()).ok_or(Refusal::Request)?;
-    Ok(*bytes)
+/// Copies some of the guest's memory, which others can change meanwhile. Returns whether
+/// that is there.
+pub type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
+
+fn read<const N: usize>(memory: Read, at: u64) -> Result<[u8; N], Refusal> {
+    let mut bytes = [0; N];
+    if memory(at, &mut bytes) { Ok(bytes) } else { Err(Refusal::Request) }
 }
 
-fn read32(memory: &[u8], at: u32) -> Result<u32, Refusal> {
+fn read32(memory: Read, at: u32) -> Result<u32, Refusal> {
     read(memory, at.into()).map(u32::from_le_bytes)
 }
 
-fn read64(memory: &[u8], at: u32) -> Result<u64, Refusal> {
+fn read64(memory: Read, at: u32) -> Result<u64, Refusal> {
     read(memory, at.into()).map(u64::from_le_bytes)
 }
 
 /// Reads a block's instructions, in the order that they run in: kwemu follows jumps
 /// within a page. It has a copy of them, which it compares to the memory before it uses
 /// a block again: that is what counts, and not what the memory has now.
-fn read_block(memory: &[u8], cpu: u32, address: u32) -> Result<Block, Refusal> {
+fn read_block(memory: Read, cpu: u32, address: u32) -> Result<Block, Refusal> {
     use layout::block::*;
     let field = |offset| address.checked_add(offset).ok_or(Refusal::Request);
     let start = read64(memory, field(PC)?)?;
@@ -188,7 +191,7 @@ fn read_block(memory: &[u8], cpu: u32, address: u32) -> Result<Block, Refusal> {
 }
 
 /// Reads all blocks that belong together.
-pub fn read_blocks(memory: &[u8], request: &Request) -> Result<Vec<Block>, Refusal> {
+pub fn read_blocks(memory: Read, request: &Request) -> Result<Vec<Block>, Refusal> {
     if request.region == 0 {
         return Ok(vec![read_block(memory, request.cpu, request.block)?]);
     }
@@ -211,14 +214,14 @@ pub fn read_blocks(memory: &[u8], request: &Request) -> Result<Vec<Block>, Refus
 
 /// The address in the guest's memory of the word that is not 0 if there is an
 /// interrupt.
-pub fn irq_pending(memory: &[u8], cpu: u32) -> Result<u32, Refusal> {
+pub fn irq_pending(memory: Read, cpu: u32) -> Result<u32, Refusal> {
     let pointer = read64(memory, cpu.checked_add(layout::cpu::IRQ_PENDING).ok_or(Refusal::Request)?)?;
     u32::try_from(pointer).ok().filter(|p| *p != 0).ok_or(Refusal::Request)
 }
 
 /// Whether the program with these registers has floats that behave in another way than
 /// the code here expects.
-pub fn is_unusual(memory: &[u8], regs: u32) -> bool {
+pub fn is_unusual(memory: Read, regs: u32) -> bool {
     let fpcr = regs.checked_add(layout::regs::FPCR as u32).map(|at| read32(memory, at));
     regs != 0 && matches!(fpcr, Some(Ok(fpcr)) if fpcr & layout::regs::FPCR_UNUSUAL != 0)
 }

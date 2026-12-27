@@ -1,18 +1,18 @@
 use unkernel_aot::Command;
 
-/// With the feature `jit`, the tests also use it.
-pub trait MaybeJit {
-    fn maybe_jit(self) -> Self;
+/// With the features `jit` and `smp`, the tests also use them.
+pub trait WithFeatures {
+    fn with_features(self) -> Self;
 }
 
-impl MaybeJit for Command {
-    #[cfg(feature = "jit")]
-    fn maybe_jit(self) -> Self {
-        self.jit(true)
-    }
-
-    #[cfg(not(feature = "jit"))]
-    fn maybe_jit(self) -> Self {
-        self
+impl WithFeatures for Command {
+    fn with_features(self) -> Self {
+        #[cfg(feature = "jit")]
+        let this = self.jit(true);
+        #[cfg(not(feature = "jit"))]
+        let this = self;
+        #[cfg(feature = "smp")]
+        let this = this.cpus(2);
+        this
     }
 }

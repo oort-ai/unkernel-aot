@@ -8,14 +8,21 @@
 //!    become ordinary host calls that our runtime decides about.
 //! 3. Drop code that cannot run here (see `STUBS`).
 //! 4. Transpile.
-//! 5. With the feature `jit`, let the host replace functions (see `jit_hooks`).
-//! 6. Generate the `Imports` implementation for the concrete `Host` type.
+//! 5. Make the code use the memory in `src/memory.rs`.
+//! 6. With the feature `jit`, let the host replace functions (see `jit_hooks`).
+//! 7. Generate the `Imports` implementation for the concrete `Host` type.
+//!
+//! With the feature `smp`, all of this is done with another kernel, which the module
+//! carries as a patch (see `smp_patch`).
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "smp_patch.rs"]
+mod smp_patch;
 
 use sha2::{Digest, Sha256};
 use wasm2rs::{SplitOptions, TranspileOptions, Transpiler};
@@ -57,10 +64,18 @@ const HANDLED: &[(&str, &str)] = &[
     ("unkernel_wasi_preview1_fd_filestat_get", "fd_filestat_get"),
 ];
 
+/// The ones that only the kernel for several processors has.
+const HANDLED_SMP: &[(&str, &str)] = &[
+    ("unkernel_wasm_cpu_count", "cpu_count"),
+    ("unkernel_wasm_cpu_start", "cpu_start"),
+    ("unkernel_wasm_stack_drop", "stack_drop"),
+];
+
 /// Imports with a fixed answer.
 const CONSTANT: &[(&str, &str)] = &[
     // No block request is ever left pending, so there is none to reap.
     ("unkernel_wasm_driver_block_reap", "0"),
+    ("unkernel_wasm_init_flag", "kernel::INIT_FLAG"),
 ];
 
 /// Without the feature `jit`, there is no JIT: kwemu interprets.
@@ -86,24 +101,30 @@ const SLOT: &str = ".Lemu.jitcore.Stub(";
 /// What emits a module for some blocks, and what interprets an instruction for one.
 const EMIT: &str = ".Lemu.jitcore.Jit(a64.jit.emit).emitModule";
 const INTERPRET: &str = ".La64.opexec.jitGeneric";
-/// What runs the guest, until something happens.
-const RUN: &str = "kw_run";
+/// What waits for another processor calls this in a loop.
+const RELAX: &str = "kw_cpu_relax";
 
-/// The kernel that `unkernel-jit` knows where things are in, when it compiles the guest's
-/// code itself (`direct::layout`). Others always emit modules.
-const KNOWN: &str = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+/// The kernels that `unkernel-jit` knows where things are in, when it compiles the guest's
+/// code itself (`direct::layout`): for one processor, and for several. Others always emit
+/// modules.
+const KNOWN: [&str; 2] = [
+    "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b",
+    "39989e29104ca630eeeecc370f903150cbed52e8d14d886deb19db63293f3c49",
+];
 
 /// A function body: no locals, `unreachable`, `end`.
 const UNREACHABLE: &[u8] = &[0x00, 0x00, 0x0b];
 
 fn main() {
     let jit = env::var_os("CARGO_FEATURE_JIT").is_some();
+    let smp = env::var_os("CARGO_FEATURE_SMP").is_some();
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=smp_patch.rs");
     println!("cargo:rerun-if-env-changed=UNKERNEL_WASM");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let input = wasm_path();
     println!("cargo:rerun-if-changed={}", input.display());
-    let wasm = fs::read(&input).unwrap_or_else(|e| {
+    let mut wasm = fs::read(&input).unwrap_or_else(|e| {
         panic!(
             "cannot read the kernel {}: {e}\n\
              Run `cargo xtask fetch` to download it, or set UNKERNEL_WASM.",
@@ -111,11 +132,16 @@ fn main() {
         )
     });
 
+    if smp {
+        wasm = smp_patch::apply(&wasm).expect("the module has no kernel for several processors");
+    }
+
     // A plain array, since that is what the source of a constant can be.
     let id: Vec<u8> = Sha256::digest(&wasm).to_vec();
     fs::write(out.join("id.rs"), format!("{id:?}")).unwrap();
 
-    let is_known = id.iter().map(|b| format!("{b:02x}")).collect::<String>() == KNOWN;
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let is_known = KNOWN.contains(&&id[..]);
 
     let module = split(&wasm, if jit { &[] } else { STUBS });
     fs::write(out.join("initrd.cpio"), &module.initrd).unwrap();
@@ -138,6 +164,7 @@ fn main() {
 
     let generated = fs::read_to_string(dir.join("lib.rs")).unwrap();
     let accessors = accessors(&generated);
+    let generated = own_memory(&generated, smp);
     let mut hooks = 0;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -146,25 +173,31 @@ fn main() {
             // It would leave the copies that `cache_memory` makes dangling.
             assert!(!source.contains("memory_grow"), "the kernel grows its memory");
             let mut source = cache_memory(&source, &accessors);
+            if smp {
+                hook(&mut source, module.relax, "__inst.imports.relax();");
+            }
             if jit && is_known {
                 // Lets the host compile the guest's code before kwemu emits a module for it.
                 let emit = "if __inst.imports.compile_directly(l0, l1, l2, l3, l4) { return; }";
                 hooks += usize::from(hook(&mut source, module.emit, emit));
-                hooks += usize::from(hook(&mut source, module.run, "__inst.imports.run(l0);"));
             }
             fs::write(&path, source).unwrap();
         }
     }
-    assert_eq!(hooks, if jit && is_known { 2 } else { 0 }, "the kernel has another JIT");
+    assert_eq!(hooks, usize::from(jit && is_known), "the kernel has another JIT");
     let with_cached = generated.replacen(
         "pub trait Imports {\n",
-        "pub trait Imports {\n    fn cached(&self) -> crate::Memory;\n",
+        "pub trait Imports {\n    fn cached(&self) -> crate::Memory<'static>;\n    \
+         fn relax(&mut self);\n    \
+         fn wait(&mut self, addr: u64, expected: u64, width: usize, timeout: i64) -> i32;\n    \
+         fn notify(&mut self, addr: u64, count: u32) -> i32;\n",
         1,
     );
     assert_ne!(with_cached, generated, "no Imports trait");
     let library = if jit { jit_hooks(&with_cached, &module, &out) } else { with_cached };
     fs::write(dir.join("lib.rs"), library).unwrap();
-    fs::write(out.join("host_impl.rs"), host_impl(&generated, if jit { JIT_ON } else { JIT_OFF })).unwrap();
+    fs::write(out.join("host_impl.rs"), host_impl(&generated, smp, if jit { JIT_ON } else { JIT_OFF }))
+        .unwrap();
 }
 
 /// kwemu has a function for each block of compiled code, at a slot of the function
@@ -216,8 +249,7 @@ fn jit_hooks(library: &str, module: &Module, out: &Path) -> String {
         "pub trait Imports {\n",
         "pub trait Imports {\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<crate::jit::Slot>>;\n    \
          fn compile_directly(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool;\n    \
-         fn entered(&mut self, regs: i64);\n    \
-         fn run(&mut self, cpu: i64);\n",
+         fn entered(&mut self, regs: i64);\n",
         1,
     )
 }
@@ -241,10 +273,10 @@ struct Module {
     core: Vec<u8>,
     /// The indices of the functions that `SLOT` names.
     slots: BTreeSet<u32>,
-    /// Those of `EMIT`, `RUN` and `INTERPRET`.
+    /// Those of `EMIT`, `INTERPRET` and `RELAX`.
     emit: u32,
-    run: u32,
     interpret: u32,
+    relax: u32,
     initrd: Vec<u8>,
     cmdline: Vec<u8>,
 }
@@ -256,8 +288,8 @@ fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
         core: wasm[..8].to_vec(),
         slots: BTreeSet::new(),
         emit: 0,
-        run: 0,
         interpret: 0,
+        relax: 0,
         initrd: Vec::new(),
         cmdline: Vec::new(),
     };
@@ -285,10 +317,10 @@ fn split(wasm: &[u8], stubbed: &[&str]) -> Module {
                                 m.slots.insert(name.index);
                             } else if name.name == EMIT {
                                 m.emit = name.index;
-                            } else if name.name == RUN {
-                                m.run = name.index;
                             } else if name.name == INTERPRET {
                                 m.interpret = name.index;
+                            } else if name.name == RELAX {
+                                m.relax = name.index;
                             }
                         }
                     }
@@ -374,7 +406,34 @@ fn accessors(generated: &str) -> Vec<&str> {
         .map(|(name, _)| name)
         .collect();
     assert!(names.contains(&"r64") && names.contains(&"w64"), "wasm2rs changed its accessors: {names:?}");
-    names
+    [names, vec!["memory_fill", "memory_copy"]].concat()
+}
+
+/// Has the instance use `SharedMemory` of `src/memory.rs`. For the kernel for several
+/// processors, wasm2rs has a type of that name, which reserves 4 GiB, makes all atomic
+/// operations with a loop, and has no way to end a wait. For the other one, the memory is
+/// a `Vec`.
+fn own_memory(library: &str, smp: bool) -> String {
+    if !smp {
+        return library.replace("-> &mut Vec<u8>", "-> &mut [u8]");
+    }
+    let mut library = library.to_string();
+    for (theirs, ours, count) in [
+        ("    memory: SharedMemory,\n", "    memory: crate::SharedMemory,\n", 1),
+        ("(memory: SharedMemory, ", "(memory: crate::SharedMemory, ", 1),
+        ("(mem: SharedMemory, ", "(mem: crate::SharedMemory, ", 1),
+        ("-> SharedMemory { self.memory.clone() }", "-> crate::SharedMemory { self.memory.clone() }", 1),
+    ] {
+        assert_eq!(library.matches(theirs).count(), count, "wasm2rs changed its shared memory: {theirs}");
+        library = library.replace(theirs, ours);
+    }
+    // `pub fn __wasm_init_memory_flag(&self) -> i64 { self.g8 }` and `g8: 12075788i64,`
+    let (_, getter) = library.split_once("fn __wasm_init_memory_flag(&self) -> i64 { self.").unwrap();
+    let global = format!("            {}: ", getter.split_once(' ').unwrap().0);
+    let value = library.split_once(&global).unwrap().1.split_once(',').unwrap().0;
+    let flag =
+        format!("\n/// Where the state of the data segments is.\npub const INIT_FLAG: i64 = {value};\n");
+    library + &flag
 }
 
 /// Makes functions load and store through a local copy of the memory's address
@@ -399,6 +458,17 @@ fn cache_memory(source: &str, accessors: &[&str]) -> String {
         let mut rest = &*body;
         while let Some((before, after)) = rest.split_once("__inst.") {
             cached.push_str(before);
+            // Atomic ones. They go through the type of `own_memory`.
+            if let Some(after) = after.strip_prefix("memory.") {
+                let waits = after.starts_with("wait(") || after.starts_with("notify(");
+                cached.push_str(match () {
+                    () if after.starts_with("atomic_") => "__mem.",
+                    () if waits => "__inst.imports.",
+                    () => "__inst.memory.",
+                });
+                rest = after;
+                continue;
+            }
             let accesses = after.split_once('(').is_some_and(|(name, _)| accessors.contains(&name));
             cached.push_str(if accesses { "__mem." } else { "__inst." });
             rest = after;
@@ -413,7 +483,7 @@ fn cache_memory(source: &str, accessors: &[&str]) -> String {
 }
 
 /// Writes `impl Imports for Host` from the methods of the generated trait.
-fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
+fn host_impl(generated: &str, smp: bool, jit: &[(&str, &str)]) -> String {
     let mut out = String::from("#[allow(unused_variables)]\nimpl kernel::Imports for Host {\n");
     if jit == JIT_ON {
         out.push_str("    #[inline(always)]\n    fn compiled(&self, f: u32) -> Option<::std::ptr::NonNull<jit::Slot>> { self.compiled_code(f) }\n");
@@ -421,13 +491,16 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
         out.push_str(
             "    #[inline(always)]\n    fn entered(&mut self, regs: i64) { self.jit_entered(regs) }\n",
         );
-        out.push_str("    #[inline(always)]\n    fn run(&mut self, cpu: i64) { self.jit_run(cpu) }\n");
     }
-    out.push_str("    #[inline(always)]\n    fn cached(&self) -> crate::Memory { self.cached }\n");
-    out.push_str("    #[inline(always)]\n    fn memory(&self) -> &[u8] { &self.memory }\n");
-    out.push_str(
-        "    #[inline(always)]\n    fn memory_mut(&mut self) -> &mut Vec<u8> { &mut self.memory }\n",
-    );
+    out.push_str("    #[inline(always)]\n    fn cached(&self) -> Memory<'static> { self.memory }\n");
+    out.push_str("    #[inline(always)]\n    fn relax(&mut self) { self.relaxed() }\n");
+    out.push_str("    fn wait(&mut self, addr: u64, expected: u64, width: usize, timeout: i64) -> i32 { self.waited(addr, expected, width, timeout) }\n");
+    out.push_str("    fn notify(&mut self, addr: u64, count: u32) -> i32 { self.notified(addr, count) }\n");
+    if !smp {
+        out.push_str("    fn memory(&self) -> &[u8] { self.bytes() }\n");
+        out.push_str("    fn memory_mut(&mut self) -> &mut [u8] { self.bytes_mut() }\n");
+    }
+    let expected = [HANDLED, if smp { HANDLED_SMP } else { &[] }].concat();
     let mut handled = 0;
     let body = generated.split_once("pub trait Imports {").expect("no Imports trait").1;
     for line in body.lines().take_while(|l| *l != "}") {
@@ -443,15 +516,15 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
             .split(", ")
             .filter_map(|a| a.split_once(": ").map(|(n, _)| n))
             .collect();
-        let expr = if let Some((_, method)) = HANDLED.iter().find(|(n, _)| *n == name) {
+        let expr = if let Some((_, method)) = expected.iter().find(|(n, _)| *n == name) {
             handled += 1;
             let args: String = args.iter().map(|a| format!(", {a}")).collect();
-            format!("self.calls.{method}(&mut self.memory{args})")
+            format!("self.calls.{method}(self.memory{args})")
         } else if let Some((_, value)) = CONSTANT.iter().chain(jit).find(|(n, _)| *n == name) {
             (*value).to_string()
         } else if name == "unkernel_wasm_dump_stacktrace" {
             // An empty C string; `a1` is the buffer's size.
-            "if a1 > 0 && let Some(b) = self.memory.get_mut(a0 as usize) { *b = 0 }".to_string()
+            "if a1 > 0 { let _ = self.memory.write_u8(a0 as usize, 0); }".to_string()
         } else if name.starts_with("unkernel_wasm_driver_") && name.ends_with("_init") {
             format!("-{ENODEV}")
         } else {
@@ -460,6 +533,6 @@ fn host_impl(generated: &str, jit: &[(&str, &str)]) -> String {
         writeln!(out, "    fn {name}({rest} {{ {expr} }}").unwrap();
     }
     out.push_str("}\n");
-    assert_eq!(handled, HANDLED.len(), "the kernel's host interface changed");
+    assert_eq!(handled, expected.len(), "the kernel's host interface changed");
     out
 }

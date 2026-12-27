@@ -1,13 +1,16 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use unkernel_kernel::{Kernel, PAGE_SIZE};
+#[cfg(feature = "smp")]
+use unkernel_kernel::MAX_CPUS;
+use unkernel_kernel::{Kernel, PAGE_SIZE, SharedMemory};
 
-use crate::host::{ConsoleSink, HostState, Shared};
+use crate::host::{Common, ConsoleSink, HostState, Shared};
 use crate::net::{self, Policy, Published};
 use crate::snapshot::{Disk, Snapshot};
 use crate::{BlockDevice, Error, Network, fiber};
@@ -47,6 +50,7 @@ impl fmt::Display for Exit {
 /// Configures a [`Machine`].
 pub struct MachineBuilder {
     memory_mib: usize,
+    cpus: usize,
     cmdline: String,
     initrd: Vec<u8>,
     console: ConsoleSink,
@@ -68,6 +72,14 @@ impl MachineBuilder {
         self
     }
 
+    /// How many processors the guest has (default 1, at most 16). Each is a thread of the
+    /// host. All but the first start when the guest has booted.
+    #[cfg(feature = "smp")]
+    pub fn cpus(mut self, cpus: usize) -> Self {
+        self.cpus = cpus;
+        self
+    }
+
     /// Replaces the kernel command line.
     pub fn cmdline(mut self, cmdline: impl Into<String>) -> Self {
         self.cmdline = cmdline.into();
@@ -80,8 +92,8 @@ impl MachineBuilder {
         self
     }
 
-    /// Receives what the guest writes to its console (`hvc0`), on the machine's
-    /// thread. By default it is discarded.
+    /// Receives what the guest writes to its console (`hvc0`), on a thread of the
+    /// machine. By default it is discarded.
     pub fn console(mut self, sink: impl FnMut(&[u8]) + Send + 'static) -> Self {
         self.console = Box::new(sink);
         self
@@ -127,6 +139,10 @@ impl MachineBuilder {
         if self.memory_mib > 4096 {
             return Err(Error::Config("a guest can have at most 4096 MiB of memory".into()));
         }
+        #[cfg(feature = "smp")]
+        if !(1..=MAX_CPUS).contains(&self.cpus) {
+            return Err(Error::Config(format!("a guest can have 1 to {MAX_CPUS} processors")));
+        }
         if self.disks.len() > 16 {
             return Err(Error::Config("a guest can have at most 16 disks".into()));
         }
@@ -147,6 +163,8 @@ impl MachineBuilder {
             )));
         }
 
+        let memory = SharedMemory::new(pages);
+        let parking = memory.parking().clone();
         let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
         let old = self.restored.as_ref().and_then(|s| s.data().network.as_deref());
         let mut published = Vec::new();
@@ -154,11 +172,11 @@ impl MachineBuilder {
             Some(policy) => {
                 let ports = Published::listen(&self.network)?;
                 published.extend(ports.iter().map(|p| (p.guest_port, p.address)));
-                let shared = |link| Arc::new(Shared::new(deadline, Some(link)));
+                let shared = |link| Arc::new(Shared::new(deadline, parking.clone(), Some(link)));
                 let (shared, thread) = net::start(policy, ports, old, shared)?;
                 (shared, Some(thread))
             }
-            None => (Arc::new(Shared::new(deadline, None)), None),
+            None => (Arc::new(Shared::new(deadline, parking, None)), None),
         };
         // From here on, also if the thread cannot be started, or panics.
         let down = ShutDown(shared.clone());
@@ -171,27 +189,34 @@ impl MachineBuilder {
         let thread = std::thread::Builder::new().name("unkernel".into()).spawn(move || {
             let _down = down;
             let clock = self.restored.as_ref().map_or(Duration::ZERO, |s| s.data().clock_to_restore());
-            #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
-            let mut host =
-                HostState::new(for_thread, &self.cmdline, self.initrd, self.console, self.disks, clock);
+            let mut common = Common::new(for_thread.clone(), memory.clone(), self.console, clock);
+            common.cpus = self.cpus;
+            common.restored = self.restored.is_some();
             #[cfg(feature = "jit")]
             {
-                host.jit = self.jit;
+                common.jit = self.jit;
             }
+            let others = common.threads.clone();
+            let host = HostState::new(common, &self.cmdline, self.initrd, self.disks);
             let current = host.current.clone();
-            let irq_word = host.irq_word.clone();
             let host = Box::new(host);
             let (kernel, first): (_, fn(&mut Kernel)) = match self.restored {
                 Some(snapshot) => {
-                    let memory = &snapshot.data().memory;
-                    (Kernel::restore(pages, host, |mem| memory.restore(mem)), Kernel::resume)
+                    let saved = &snapshot.data().memory;
+                    (Kernel::restore(memory, host, |mem| saved.restore(mem)), Kernel::resume)
                 }
-                None => (Kernel::new(pages, host), Kernel::start),
+                None => (Kernel::new(memory, host), Kernel::start),
             };
-            irq_word.set(kernel.irq_word());
+            for_thread.irq_word.store(kernel.irq_word(), Ordering::Relaxed);
             debug_assert!(kernel.image_end() + floor <= pages * PAGE_SIZE);
+            for_thread.end(fiber::run(kernel, &current, first));
+            // This was the only one that starts them.
+            let others = std::mem::take(&mut *others.lock().unwrap_or_else(PoisonError::into_inner));
+            for thread in others {
+                let _ = thread.join();
+            }
             // The receiver is gone if the machine was dropped.
-            let _ = tx.send(fiber::run(kernel, &current, first));
+            let _ = tx.send(for_thread.exit().take().unwrap());
         })?;
         let machine = Machine {
             shared,
@@ -212,6 +237,9 @@ impl MachineBuilder {
         let config = |why: &str| Err(Error::Config(format!("the snapshot cannot be restored: {why}")));
         if self.memory_mib != snapshot.memory_mib() || !self.cmdline.is_empty() || !self.initrd.is_empty() {
             return config("its memory, command line and initramfs cannot be changed");
+        }
+        if self.cpus != snapshot.data().cpus {
+            return config("the number of its processors cannot be changed");
         }
         match (snapshot.data().vsock.is_used(), self.program) {
             (true, false) => return config("it is of a program, for `Command::restore`"),
@@ -263,6 +291,7 @@ impl Machine {
     pub fn builder() -> MachineBuilder {
         MachineBuilder {
             memory_mib: 256,
+            cpus: 1,
             cmdline: unkernel_kernel::CMDLINE.to_string(),
             initrd: unkernel_kernel::INITRD.to_vec(),
             console: Box::new(|_| {}),
@@ -281,7 +310,7 @@ impl Machine {
     ///
     /// It needs the same number of disks, with the same contents: only some blocks are
     /// compared. It needs a network if there was one, which can allow something else.
-    /// The memory, command line and initramfs cannot be set.
+    /// The memory, processors, command line and initramfs cannot be set.
     pub fn restore(snapshot: &Snapshot) -> MachineBuilder {
         Self::restore_any(snapshot, false)
     }
@@ -290,6 +319,7 @@ impl Machine {
     pub(crate) fn restore_any(snapshot: &Snapshot, program: bool) -> MachineBuilder {
         MachineBuilder {
             memory_mib: snapshot.memory_mib(),
+            cpus: snapshot.data().cpus,
             cmdline: String::new(),
             initrd: Vec::new(),
             restored: Some(snapshot.clone()),

@@ -18,18 +18,26 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}${{ matrix.jit && ', ' }}${{ matrix.jit }})
+    name: test (${{ matrix.os }}${{ matrix.features && ', ' }}${{ matrix.features }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        jit: ["", jit]
+        features: ["", jit]
         include:
           - os: ubuntu-latest
-            jit: jit-direct
+            features: jit-direct
           # AArch64
           - os: macos-latest
-            jit: jit-direct
+            features: jit-direct
+          - os: ubuntu-latest
+            features: smp
+          - os: ubuntu-latest
+            features: smp jit-direct
+          - os: macos-latest
+            features: smp jit-direct
+          - os: windows-latest
+            features: smp jit
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -40,12 +48,12 @@ jobs:
             ~/.cargo/registry
             artifacts
             target
-          key: ${{ matrix.os }}${{ matrix.jit && '-' }}${{ matrix.jit }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
+          key: ${{ matrix.os }}${{ matrix.features && '-' }}${{ matrix.features }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
       - run: cargo xtask fetch
-      - if: matrix.jit
+      - if: contains(matrix.features, 'jit')
         run: cargo test --locked -p unkernel-jit
-      - run: cargo test --locked ${{ matrix.jit && format('--features {0}', matrix.jit) }} --no-run
-      - run: cargo test --locked ${{ matrix.jit && format('--features {0}', matrix.jit) }} --no-fail-fast -- --test-threads=2
+      - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-run
+      - run: cargo test --locked ${{ matrix.features && format('--features "{0}"', matrix.features) }} --no-fail-fast -- --test-threads=2
 
   lint:
     runs-on: ubuntu-latest
@@ -58,3 +66,4 @@ jobs:
       - run: cargo clippy --locked -p unkernel-aot --no-default-features --lib --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot --features jit --lib --examples --tests --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot -p unkernel-jit --features unkernel-aot/jit-direct --lib --tests --no-deps -- -D warnings
+      - run: cargo clippy --locked -p unkernel-aot -p unkernel-kernel --features unkernel-aot/smp,unkernel-aot/jit --lib --examples --tests --no-deps -- -D warnings

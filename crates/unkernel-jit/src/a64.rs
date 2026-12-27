@@ -12,7 +12,7 @@ mod vector;
 
 use crate::ops::Operand::{Imm, Slot};
 use crate::ops::{
-    Address, Alu, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
+    Address, Alu, AtomicOp, Cond, FloatBinary, FloatCond, FloatUnary, Frame, Label, Shift, Size,
     Width::{self, W32, W64},
 };
 use crate::{Error, Links, Trap};
@@ -643,6 +643,111 @@ impl Asm {
     pub fn store(&mut self, size: Size, from: Operand, to: Address<Reg>) {
         let from = self.reg_or(from, T0);
         self.guest(0x3900_0000 | (size as u32) << 30, size, from.0, to);
+    }
+
+    /// Jumps if the address is not a multiple of the size.
+    pub fn jump_if_unaligned(&mut self, size: Size, address: Address<Reg>, label: Label) {
+        let mask = size.bytes() - 1;
+        let low = match address.base {
+            Some(base) if address.offset & mask == 0 => base,
+            Some(base) => {
+                self.alu(Alu::Add, W64, T0, Operand::Reg(base), Imm(address.offset as i64));
+                T0
+            }
+            None => {
+                self.constant(T0, address.offset);
+                T0
+            }
+        };
+        // `tst`
+        self.logical_constant(0x7200_0000, W64, ZERO, low, mask);
+        self.jump_on(cc::NE, label);
+    }
+
+    /// The address, for instructions that take no offset.
+    fn whole_address(&mut self, address: Address<Reg>) {
+        let base = match address.base {
+            Some(base) => {
+                self.rrr(0x8b00_0000, FAR, MEMORY, base);
+                FAR
+            }
+            None => MEMORY,
+        };
+        self.alu(Alu::Add, W64, FAR, Operand::Reg(base), Imm(address.offset as i64));
+    }
+
+    pub fn atomic_load(&mut self, size: Size, to: Reg, from: Address<Reg>) {
+        self.whole_address(from);
+        // `ldar`
+        self.rr(0x08df_fc00 | (size as u32) << 30, to, FAR);
+    }
+
+    pub fn atomic_store(&mut self, size: Size, from: Operand, to: Address<Reg>) {
+        // Uses `T1`, perhaps.
+        self.whole_address(to);
+        let from = self.reg_or(from, T0);
+        // `stlr`
+        self.rr(0x089f_fc00 | (size as u32) << 30, from, FAR);
+    }
+
+    /// Stores `T1` or another one, if nobody else has since `ldaxr`, and otherwise jumps.
+    fn store_exclusive(&mut self, size: Size, from: Reg, scratch: Reg, again: Label) {
+        // `stlxr`
+        self.rrr(0x0800_fc00 | (size as u32) << 30, from, FAR, scratch);
+        self.compare(W32, Operand::Reg(scratch), Imm(0));
+        self.jump_on(cc::NE, again);
+    }
+
+    /// Puts what was there in `to`.
+    pub fn atomic_change(
+        &mut self,
+        op: AtomicOp,
+        size: Size,
+        to: Reg,
+        operand: Reg,
+        address: Address<Reg>,
+        scratch: Reg,
+    ) {
+        self.whole_address(address);
+        let again = self.label();
+        self.bind(again);
+        // `ldaxr`
+        self.rr(0x085f_fc00 | (size as u32) << 30, T0, FAR);
+        let new = match op {
+            AtomicOp::Swap => operand,
+            AtomicOp::Alu(op) => {
+                self.alu(op, W64, T1, Operand::Reg(T0), Operand::Reg(operand));
+                T1
+            }
+        };
+        self.store_exclusive(size, new, scratch, again);
+        self.mov(to, Operand::Reg(T0));
+    }
+
+    /// Puts what was there in `to`, and stores `new` if that is `expected`, all of whose
+    /// bits count.
+    pub fn atomic_exchange(
+        &mut self,
+        size: Size,
+        to: Reg,
+        [expected, new]: [Reg; 2],
+        address: Address<Reg>,
+        scratch: Reg,
+    ) {
+        self.whole_address(address);
+        let (again, done) = (self.label(), self.label());
+        self.bind(again);
+        self.rr(0x085f_fc00 | (size as u32) << 30, T0, FAR);
+        self.compare(W64, Operand::Reg(T0), Operand::Reg(expected));
+        self.jump_on(cc::NE, done);
+        self.store_exclusive(size, new, scratch, again);
+        self.bind(done);
+        self.mov(to, Operand::Reg(T0));
+    }
+
+    pub fn fence(&mut self) {
+        // `dmb ish`
+        self.put(0xd503_3bbf);
     }
 
     // Floats.

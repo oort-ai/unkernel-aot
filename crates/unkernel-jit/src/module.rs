@@ -8,7 +8,7 @@ use wasmparser::{
 
 use crate::compile::Scan;
 use crate::ops::{
-    Alu, Cond, Count, FloatBinary, FloatCond, FloatUnary, Op, Shift, Size,
+    Alu, AtomicOp, Cond, Count, FloatBinary, FloatCond, FloatUnary, Op, Shift, Size,
     Type::{self, F32, F64, I32, I64, V128},
     VectorBinary, VectorTernary, VectorUnary,
     Width::{W32, W64},
@@ -21,7 +21,8 @@ const FEATURES: WasmFeatures = WasmFeatures::WASM1
     .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
     .union(WasmFeatures::TAIL_CALL)
     .union(WasmFeatures::SIMD)
-    .union(WasmFeatures::RELAXED_SIMD);
+    .union(WasmFeatures::RELAXED_SIMD)
+    .union(WasmFeatures::THREADS);
 
 /// Validates modules.
 #[derive(Default)]
@@ -237,6 +238,11 @@ fn supported(op: &Operator, scan: &mut Scan) -> Result<Op, Error> {
             Op::Store { size: Size::$size, offset: $arg.offset as u32 }
         };
     }
+    macro_rules! atomic {
+        ($op:ident, $size:ident, $ty:ident, $arg:ident $(, op: $change:expr)?) => {
+            Op::$op { size: Size::$size, ty: $ty, offset: $arg.offset as u32 $(, op: $change)? }
+        };
+    }
     macro_rules! divide {
         ($ty:ident, $signed:literal, $remainder:literal) => {
             Op::Divide { ty: $ty, signed: $signed, remainder: $remainder }
@@ -302,6 +308,71 @@ fn supported(op: &Operator, scan: &mut Scan) -> Result<Op, Error> {
         I32Store16 { memarg } | I64Store16 { memarg } => store!(B2, memarg),
         I32Store { memarg } | I64Store32 { memarg } | F32Store { memarg } => store!(B4, memarg),
         I64Store { memarg } | F64Store { memarg } => store!(B8, memarg),
+
+        I32AtomicLoad { memarg } => atomic!(AtomicLoad, B4, I32, memarg),
+        I64AtomicLoad { memarg } => atomic!(AtomicLoad, B8, I64, memarg),
+        I32AtomicLoad8U { memarg } => atomic!(AtomicLoad, B1, I32, memarg),
+        I32AtomicLoad16U { memarg } => atomic!(AtomicLoad, B2, I32, memarg),
+        I64AtomicLoad8U { memarg } => atomic!(AtomicLoad, B1, I64, memarg),
+        I64AtomicLoad16U { memarg } => atomic!(AtomicLoad, B2, I64, memarg),
+        I64AtomicLoad32U { memarg } => atomic!(AtomicLoad, B4, I64, memarg),
+        I32AtomicStore { memarg } => Op::AtomicStore { size: Size::B4, offset: memarg.offset as u32 },
+        I64AtomicStore { memarg } => Op::AtomicStore { size: Size::B8, offset: memarg.offset as u32 },
+        I32AtomicStore8 { memarg } => Op::AtomicStore { size: Size::B1, offset: memarg.offset as u32 },
+        I32AtomicStore16 { memarg } => Op::AtomicStore { size: Size::B2, offset: memarg.offset as u32 },
+        I64AtomicStore8 { memarg } => Op::AtomicStore { size: Size::B1, offset: memarg.offset as u32 },
+        I64AtomicStore16 { memarg } => Op::AtomicStore { size: Size::B2, offset: memarg.offset as u32 },
+        I64AtomicStore32 { memarg } => Op::AtomicStore { size: Size::B4, offset: memarg.offset as u32 },
+        I32AtomicRmwAdd { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I32AtomicRmwSub { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I32AtomicRmwAnd { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Alu(Alu::And)),
+        I32AtomicRmwOr { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I32AtomicRmwXor { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I32AtomicRmwXchg { memarg } => atomic!(AtomicChange, B4, I32, memarg, op: AtomicOp::Swap),
+        I32AtomicRmwCmpxchg { memarg } => atomic!(AtomicExchange, B4, I32, memarg),
+        I64AtomicRmwAdd { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I64AtomicRmwSub { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I64AtomicRmwAnd { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Alu(Alu::And)),
+        I64AtomicRmwOr { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I64AtomicRmwXor { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I64AtomicRmwXchg { memarg } => atomic!(AtomicChange, B8, I64, memarg, op: AtomicOp::Swap),
+        I64AtomicRmwCmpxchg { memarg } => atomic!(AtomicExchange, B8, I64, memarg),
+        I32AtomicRmw8AddU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I32AtomicRmw8SubU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I32AtomicRmw8AndU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Alu(Alu::And)),
+        I32AtomicRmw8OrU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I32AtomicRmw8XorU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I32AtomicRmw8XchgU { memarg } => atomic!(AtomicChange, B1, I32, memarg, op: AtomicOp::Swap),
+        I32AtomicRmw8CmpxchgU { memarg } => atomic!(AtomicExchange, B1, I32, memarg),
+        I32AtomicRmw16AddU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I32AtomicRmw16SubU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I32AtomicRmw16AndU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Alu(Alu::And)),
+        I32AtomicRmw16OrU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I32AtomicRmw16XorU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I32AtomicRmw16XchgU { memarg } => atomic!(AtomicChange, B2, I32, memarg, op: AtomicOp::Swap),
+        I32AtomicRmw16CmpxchgU { memarg } => atomic!(AtomicExchange, B2, I32, memarg),
+        I64AtomicRmw8AddU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I64AtomicRmw8SubU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I64AtomicRmw8AndU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Alu(Alu::And)),
+        I64AtomicRmw8OrU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I64AtomicRmw8XorU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I64AtomicRmw8XchgU { memarg } => atomic!(AtomicChange, B1, I64, memarg, op: AtomicOp::Swap),
+        I64AtomicRmw8CmpxchgU { memarg } => atomic!(AtomicExchange, B1, I64, memarg),
+        I64AtomicRmw16AddU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I64AtomicRmw16SubU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I64AtomicRmw16AndU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Alu(Alu::And)),
+        I64AtomicRmw16OrU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I64AtomicRmw16XorU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I64AtomicRmw16XchgU { memarg } => atomic!(AtomicChange, B2, I64, memarg, op: AtomicOp::Swap),
+        I64AtomicRmw16CmpxchgU { memarg } => atomic!(AtomicExchange, B2, I64, memarg),
+        I64AtomicRmw32AddU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Alu(Alu::Add)),
+        I64AtomicRmw32SubU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Alu(Alu::Sub)),
+        I64AtomicRmw32AndU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Alu(Alu::And)),
+        I64AtomicRmw32OrU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Alu(Alu::Or)),
+        I64AtomicRmw32XorU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Alu(Alu::Xor)),
+        I64AtomicRmw32XchgU { memarg } => atomic!(AtomicChange, B4, I64, memarg, op: AtomicOp::Swap),
+        I64AtomicRmw32CmpxchgU { memarg } => atomic!(AtomicExchange, B4, I64, memarg),
+        AtomicFence { .. } => Op::Fence,
 
         I32Eqz => Op::IsZero(I32),
         I64Eqz => Op::IsZero(I64),

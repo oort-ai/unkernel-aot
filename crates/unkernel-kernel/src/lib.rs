@@ -15,9 +15,12 @@ mod kernel {
 #[cfg(feature = "jit")]
 pub mod jit;
 mod memory;
+mod parking;
 
 pub use kernel::Wasm2RsTrap as Trap;
-use memory::Memory;
+pub use memory::{Fault, Memory, SharedMemory};
+pub use parking::Parking;
+use parking::Waited;
 
 /// The initramfs that unkernel bundles: an uncompressed `newc` cpio archive
 /// with busybox.
@@ -32,8 +35,14 @@ pub static ID: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/id.rs"));
 
 pub const PAGE_SIZE: usize = 65536;
 
+/// How many processors a guest can have.
+pub const MAX_CPUS: usize = if cfg!(feature = "smp") { 16 } else { 1 };
+
 /// The host interface of the kernel. Pointers are offsets into `mem`, the
-/// guest's memory, and come from the guest: check them.
+/// guest's memory, and come from the guest.
+///
+/// Each processor of the guest has a [`Kernel`], and a value of this. All but the first
+/// only use `switch_to` to `notified`, `random_get` to `fd_write`, `sched_yield` and `jit`.
 ///
 /// `clock_time_get` to `fd_filestat_get` are WASI preview 1 calls and return a
 /// WASI errno. The drivers return 0 or a negative Linux errno.
@@ -43,27 +52,44 @@ pub trait HostCalls {
     /// `is_new`, calls [`Kernel::ret_from_fork`] on a new stack. Returns when
     /// `prev` is switched to again, with the task that did so. If `prev_dead`,
     /// it never returns and the stack can be dropped.
-    fn switch_to(&mut self, mem: &mut [u8], prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64;
+    fn switch_to(&mut self, mem: Memory<'_>, prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64;
 
-    fn console_size(&mut self, mem: &mut [u8]) -> i32;
-    fn block_info(&mut self, mem: &mut [u8], dev: i32, info: i64) -> i32;
-    fn block_submit(&mut self, mem: &mut [u8], req: i64) -> i32;
+    /// How many processors to use, if this is the first.
+    #[cfg(feature = "smp")]
+    fn cpu_count(&mut self, mem: Memory<'_>) -> i32;
+    /// Calls [`Kernel::start_cpu`] with `idle`, in a new [`Kernel::another`] on another
+    /// thread, if this is the first processor. Returns 0, or a negative errno.
+    #[cfg(feature = "smp")]
+    fn cpu_start(&mut self, mem: Memory<'_>, cpu: i32, idle: i64) -> i32;
+    /// A task that `switch_to` has parked runs on another processor now. Its stack here
+    /// can be dropped.
+    #[cfg(feature = "smp")]
+    fn stack_drop(&mut self, mem: Memory<'_>, task: i64);
+    /// The guest wakes who waits for a change of this address: another processor, or the
+    /// first one in `poll_oneoff`, if it is that of [`Kernel::irq_word`].
+    fn notified(&mut self, addr: u64);
+    /// The memory's [`Parking`] is closed. Must not return.
+    fn closed(&mut self) -> !;
+
+    fn console_size(&mut self, mem: Memory<'_>) -> i32;
+    fn block_info(&mut self, mem: Memory<'_>, dev: i32, info: i64) -> i32;
+    fn block_submit(&mut self, mem: Memory<'_>, req: i64) -> i32;
     /// Writes the network device's address, of 6 bytes, to `mac`.
-    fn net_init(&mut self, mem: &mut [u8], mac: i64) -> i64;
-    fn net_send(&mut self, mem: &mut [u8], buf: i64, len: i64) -> i64;
+    fn net_init(&mut self, mem: Memory<'_>, mac: i64) -> i64;
+    fn net_send(&mut self, mem: Memory<'_>, buf: i64, len: i64) -> i64;
     /// The size of the frame that `net_recv` returns next, or 0.
-    fn net_rx_len(&mut self, mem: &mut [u8]) -> i64;
+    fn net_rx_len(&mut self, mem: Memory<'_>) -> i64;
     /// Returns the frame's size. If `buf` is 0, the frame is dropped.
-    fn net_recv(&mut self, mem: &mut [u8], buf: i64, max: i64) -> i64;
-    fn vsock_init(&mut self, mem: &mut [u8], guest_cid: i32, max_packet: i32) -> i32;
-    fn vsock_send(&mut self, mem: &mut [u8], header: i64, data: i64, len: i32) -> i32;
+    fn net_recv(&mut self, mem: Memory<'_>, buf: i64, max: i64) -> i64;
+    fn vsock_init(&mut self, mem: Memory<'_>, guest_cid: i32, max_packet: i32) -> i32;
+    fn vsock_send(&mut self, mem: Memory<'_>, header: i64, data: i64, len: i32) -> i32;
     /// The size of the packet that `vsock_recv` returns next, or 0.
-    fn vsock_rx_len(&mut self, mem: &mut [u8]) -> i32;
+    fn vsock_rx_len(&mut self, mem: Memory<'_>) -> i32;
     /// Returns the packet's size. If `buf` is 0, the packet is dropped.
-    fn vsock_recv(&mut self, mem: &mut [u8], buf: i64, max: i32) -> i32;
+    fn vsock_recv(&mut self, mem: Memory<'_>, buf: i64, max: i32) -> i32;
     /// Asked for each connection after [`Kernel::resume`]: whether the host still has
     /// it, or it is to be reset.
-    fn vsock_keep(&mut self, mem: &mut [u8], guest_port: i32, host_port: i32) -> i32;
+    fn vsock_keep(&mut self, mem: Memory<'_>, guest_port: i32, host_port: i32) -> i32;
 
     /// Bit 8 of the interrupt word asks for this. All tasks are parked such that
     /// [`Kernel::resume`] can go on with a copy of `mem`, if `result` is 0. Otherwise,
@@ -76,27 +102,27 @@ pub trait HostCalls {
     /// nobody has asked, which the guest can cause.
     fn snapshot_point(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         result: i32,
         blocker: i64,
         free_map: i64,
         free_bits: i64,
     ) -> i32;
 
-    fn random_get(&mut self, mem: &mut [u8], buf: i32, len: i32) -> i32;
-    fn clock_time_get(&mut self, mem: &mut [u8], id: i32, precision: i64, time: i32) -> i32;
+    fn random_get(&mut self, mem: Memory<'_>, buf: i32, len: i32) -> i32;
+    fn clock_time_get(&mut self, mem: Memory<'_>, id: i32, precision: i64, time: i32) -> i32;
     /// Must not return.
-    fn proc_exit(&mut self, mem: &mut [u8], code: i32);
-    fn fd_write(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nwritten: i32) -> i32;
-    fn fd_read(&mut self, mem: &mut [u8], fd: i32, iovs: i32, n: i32, nread: i32) -> i32;
-    fn poll_oneoff(&mut self, mem: &mut [u8], subs: i32, events: i32, n: i32, nevents: i32) -> i32;
-    fn sched_yield(&mut self, mem: &mut [u8]) -> i32;
-    fn args_sizes_get(&mut self, mem: &mut [u8], argc: i32, size: i32) -> i32;
-    fn args_get(&mut self, mem: &mut [u8], argv: i32, buf: i32) -> i32;
-    fn fd_prestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32;
+    fn proc_exit(&mut self, mem: Memory<'_>, code: i32);
+    fn fd_write(&mut self, mem: Memory<'_>, fd: i32, iovs: i32, n: i32, nwritten: i32) -> i32;
+    fn fd_read(&mut self, mem: Memory<'_>, fd: i32, iovs: i32, n: i32, nread: i32) -> i32;
+    fn poll_oneoff(&mut self, mem: Memory<'_>, subs: i32, events: i32, n: i32, nevents: i32) -> i32;
+    fn sched_yield(&mut self, mem: Memory<'_>) -> i32;
+    fn args_sizes_get(&mut self, mem: Memory<'_>, argc: i32, size: i32) -> i32;
+    fn args_get(&mut self, mem: Memory<'_>, argv: i32, buf: i32) -> i32;
+    fn fd_prestat_get(&mut self, mem: Memory<'_>, fd: i32, buf: i32) -> i32;
     fn path_open(
         &mut self,
-        mem: &mut [u8],
+        mem: Memory<'_>,
         dirfd: i32,
         dirflags: i32,
         path: i32,
@@ -107,8 +133,8 @@ pub trait HostCalls {
         fdflags: i32,
         opened: i32,
     ) -> i32;
-    fn fd_close(&mut self, mem: &mut [u8], fd: i32) -> i32;
-    fn fd_filestat_get(&mut self, mem: &mut [u8], fd: i32, buf: i32) -> i32;
+    fn fd_close(&mut self, mem: Memory<'_>, fd: i32) -> i32;
+    fn fd_filestat_get(&mut self, mem: Memory<'_>, fd: i32, buf: i32) -> i32;
 
     /// What compiles guest code for this kernel. Asked for once, when the emulator
     /// starts. If there is none, it interprets.
@@ -119,9 +145,9 @@ pub trait HostCalls {
 /// The memory is a field, not a method of `dyn HostCalls`: every guest load and
 /// store goes through it.
 struct Host {
-    /// The guest's memory. Its size does not change, see [`Memory`].
-    memory: Vec<u8>,
-    cached: Memory,
+    /// Of `owner`.
+    memory: Memory<'static>,
+    owner: SharedMemory,
     calls: Box<dyn HostCalls>,
     #[cfg(feature = "jit")]
     jit: jit::Jit,
@@ -135,30 +161,70 @@ fn absent_device(import: &str) -> ! {
     panic!("the kernel called {import}, of a device this host does not have")
 }
 
-/// An instantiated kernel.
+impl Host {
+    fn new(owner: SharedMemory, calls: Box<dyn HostCalls>) -> Self {
+        Self {
+            // SAFETY: nothing keeps a copy of this for longer than the host is there.
+            memory: unsafe { std::mem::transmute::<Memory<'_>, Memory<'static>>(owner.view()) },
+            owner,
+            calls,
+            #[cfg(feature = "jit")]
+            jit: jit::Jit::default(),
+        }
+    }
+
+    /// The kernel looks whether another processor has done something, in a loop. It may
+    /// never do that, if the machine ends.
+    #[inline(always)]
+    fn relaxed(&mut self) {
+        std::hint::spin_loop();
+        if self.owner.parking().is_closed() {
+            self.calls.closed();
+        }
+    }
+
+    fn waited(&mut self, addr: u64, expected: u64, width: usize, timeout: i64) -> i32 {
+        match self.owner.wait(addr, expected, width, timeout) {
+            Waited::Closed => self.calls.closed(),
+            waited => waited as i32,
+        }
+    }
+
+    fn notified(&mut self, addr: u64, count: u32) -> i32 {
+        let woken = self.owner.notify(addr, count);
+        self.calls.notified(addr);
+        woken as i32
+    }
+}
+
+/// What the generated code uses while it starts, before anything else can.
+#[cfg(not(feature = "smp"))]
+impl Host {
+    fn bytes(&self) -> &[u8] {
+        self.memory.bytes()
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.memory.bytes_mut()
+    }
+}
+
+/// An instantiated kernel, for one processor of a guest.
 pub struct Kernel {
     instance: kernel::Instance<Host>,
 }
 
 impl Kernel {
-    /// Instantiates the kernel in `pages` pages (of 64 KiB) of zeroed memory,
-    /// which is all it will ever have.
+    /// Instantiates the kernel in zeroed memory, for the first processor.
     ///
     /// # Panics
     ///
-    /// If there are not enough pages for the kernel image, or more than 65536.
-    pub fn new(pages: usize, calls: Box<dyn HostCalls>) -> Self {
-        assert!(pages <= 65536, "the guest is limited to 4 GiB");
-        let mut memory = vec![0; pages * PAGE_SIZE];
-        let cached = Memory::new(&mut memory);
-        let host = Host {
-            memory,
-            cached,
-            calls,
-            #[cfg(feature = "jit")]
-            jit: jit::Jit::default(),
-        };
-        Self { instance: kernel::Instance::new(host) }
+    /// If the memory is too small for the kernel image.
+    pub fn new(memory: SharedMemory, calls: Box<dyn HostCalls>) -> Self {
+        #[cfg(feature = "smp")]
+        let instance = kernel::Instance::new(memory.clone(), Host::new(memory, calls));
+        #[cfg(not(feature = "smp"))]
+        let instance = kernel::Instance::new(Host::new(memory, calls));
+        Self { instance }
     }
 
     /// Instantiates the kernel with the memory of an earlier one, which `fill` copies
@@ -168,15 +234,37 @@ impl Kernel {
     /// # Panics
     ///
     /// Like [`new`](Self::new).
-    pub fn restore(pages: usize, calls: Box<dyn HostCalls>, fill: impl FnOnce(&mut [u8])) -> Self {
-        let mut kernel = Self::new(pages, calls);
+    pub fn restore(memory: SharedMemory, calls: Box<dyn HostCalls>, fill: impl FnOnce(Memory<'_>)) -> Self {
+        let kernel = Self::new(memory.clone(), calls);
+        let memory = memory.view();
         // The image that the instance starts with, whose data has changed since.
-        let (end, irqs) = (kernel.image_end(), kernel.irq_word());
-        let memory = kernel.instance.memory();
-        memory[..end].fill(0);
+        let end = kernel.image_end().next_multiple_of(PAGE_SIZE).min(memory.len());
+        memory.fill(0, end, 0).unwrap();
         fill(memory);
-        memory[irqs..irqs + 4].fill(0);
+        memory.write_u32(kernel.irq_word(), 0).unwrap();
         kernel
+    }
+
+    /// Another processor, for [`start_cpu`](Self::start_cpu) or
+    /// [`resume_cpu`](Self::resume_cpu). `None` if the first one has not started: this
+    /// one would overwrite the kernel's data.
+    #[cfg(feature = "smp")]
+    pub fn another(memory: SharedMemory, calls: Box<dyn HostCalls>) -> Option<Self> {
+        const INITIALIZED: u64 = 2;
+        let is_initialized = memory.view().atomic_load(kernel::INIT_FLAG as u64, 4) == INITIALIZED;
+        is_initialized.then(|| Self::new(memory, calls))
+    }
+
+    /// What another processor does. Does not return.
+    #[cfg(feature = "smp")]
+    pub fn start_cpu(&mut self, idle: i64) {
+        self.instance.kw_secondary_entry(idle);
+    }
+
+    /// Like [`start_cpu`](Self::start_cpu), if the first one did [`resume`](Self::resume).
+    #[cfg(feature = "smp")]
+    pub fn resume_cpu(&mut self, idle: i64) {
+        self.instance.kw_secondary_resume(idle);
     }
 
     /// Continues what [`HostCalls::snapshot_point`] saw. Does not return, like
@@ -195,7 +283,8 @@ impl Kernel {
         self.instance.ret_from_fork(prev, next);
     }
 
-    /// The address of the 32-bit word of pending host interrupts.
+    /// The address of the 32-bit word of pending host interrupts. It is the first
+    /// processor's.
     pub fn irq_word(&self) -> usize {
         self.instance.wasm_host_irqs() as usize
     }

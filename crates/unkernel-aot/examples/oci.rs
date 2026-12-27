@@ -17,7 +17,8 @@
 //! The program gets the input of this one. It has no terminal, so a shell shows a prompt
 //! only if it is told to: `alpine:3.22 sh -i`.
 //!
-//! With `cargo run --features jit`, guest code that runs often is compiled.
+//! With `cargo run --features jit`, guest code that runs often is compiled, and with
+//! `--features smp`, `--cpus 4` before the image gives it four processors.
 
 use std::io::{Read, Write, copy, stderr, stdin, stdout};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -29,11 +30,13 @@ use unkernel_aot::{Image, Network};
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let usage = "usage: oci [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT]... \
-                 [-v HOST_DIR:GUEST_DIR[:rw]]... IMAGE [ARG]...";
+                 [-v HOST_DIR:GUEST_DIR[:rw]]... [--cpus N] IMAGE [ARG]...";
     let (mut all, mut destinations, mut ports, mut shares) = (false, Vec::new(), Vec::new(), Vec::new());
-    while let Some(option) = args.next_if(|a| matches!(&**a, "--net" | "-p" | "-v")) {
+    let mut cpus = 1;
+    while let Some(option) = args.next_if(|a| matches!(&**a, "--net" | "-p" | "-v" | "--cpus")) {
         match args.next().ok_or(usage)? {
             a if option == "-v" => shares.push(a),
+            a if option == "--cpus" => cpus = a.parse()?,
             a if option == "-p" => ports.push(port(&a).ok_or(usage)?),
             a if a == "all" => all = true,
             a => destinations.push(a),
@@ -54,6 +57,12 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     })?;
     #[cfg(feature = "jit")]
     let command = command.jit(true);
+    #[cfg(feature = "smp")]
+    let command = command.cpus(cpus);
+    #[cfg(not(feature = "smp"))]
+    if cpus != 1 {
+        return Err("for more than one processor, use `cargo run --features smp`".into());
+    }
     let mut child = command.network(network).memory_mib(1024).stdin_piped().spawn()?;
     let mut input = child.stdin.take().unwrap();
     // It ends with the process, at the latest.

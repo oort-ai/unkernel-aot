@@ -17,7 +17,7 @@ use super::{
     cc,
 };
 use crate::direct::decode::{
-    self, Access, Address, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
+    self, Access, Address, Barrier, Extend, Inst, Logic, Operand as Y, Shift, Test, Unary, ZR,
 };
 use crate::direct::{At, Block, code, layout};
 use crate::ops::Label;
@@ -1571,7 +1571,13 @@ impl<'a> Direct<'a> {
         let second = Place::Mem { base, index, scale, offset: offset + i32::from(bytes) };
         let second = [place, second];
         for (rt, place) in rt.into_iter().flatten().zip(second) {
-            if is_store {
+            if is_store && ordered && self.env.threads {
+                // No `ldar` after it may come before it. `xchg`
+                let from = self.read(rt, RCX);
+                self.asm.op(NONE, true, 0x8b, RCX.0, Place::Reg(from), false);
+                let (prefix, opcode) = (if bytes == 2 { 0x66 } else { NONE }, 0x86 | u32::from(bytes > 1));
+                self.asm.op(prefix, bytes == 8, opcode, RCX.0, place, bytes == 1);
+            } else if is_store {
                 self.store(bytes, rt, place);
             } else if rt == ZR {
                 self.load(bytes, access, RCX, place);
@@ -1709,6 +1715,10 @@ impl<'a> Direct<'a> {
         let next = at.pc.wrapping_add(4);
         match at.inst {
             Inst::Nop => {}
+            // The processor keeps all other pairs in order: only loads can come before
+            // stores to elsewhere.
+            Inst::Barrier(Barrier::All) if self.env.threads => self.asm.fence(),
+            Inst::Barrier(_) => {}
             Inst::Const { rd, value } => {
                 let to = self.destination(rd);
                 self.asm.constant(to, value);
