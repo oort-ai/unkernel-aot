@@ -73,7 +73,22 @@ pub trait Compiler {
     fn compile_directly(&mut self, _memory: Memory<'_>, _blocks: Blocks) -> Option<(Code, usize)> {
         None
     }
+
+    /// This block has run often enough to be compiled.
+    fn is_hot(&mut self, _block: Fingerprint) {}
+
+    /// How many instructions have to run in a block that is new to kwemu before it is
+    /// compiled: at least 1. Usually that is `usual`. `block` takes a moment to find out.
+    fn countdown(&mut self, _block: &dyn Fn() -> Option<Fingerprint>, usual: u32) -> u32 {
+        usual
+    }
 }
+
+/// Says which block of a guest's code it is, by its instructions and their address. In another
+/// machine, the same code at the same address has the same. So may other code, but only by
+/// accident, or if a guest wants that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fingerprint(pub u64);
 
 /// What kwemu is about to make a module of: addresses of its own state. As they come
 /// from the guest's memory, so does all that is there: do not trust it.
@@ -287,6 +302,41 @@ fn slot_index(slot: i32) -> Option<usize> {
     (slot as u32).checked_sub(FIRST_SLOT).map(|i| i as usize).filter(|i| *i < COUNT)
 }
 
+/// Of the instructions of a block that kwemu has decoded. Where they are does not
+/// matter, as that is another place in each program.
+fn hash(memory: Memory<'_>, cpu: u32, block: u32) -> Option<u64> {
+    const OPS: u64 = 2_525_456;
+    const MAX_LENGTH: usize = 64;
+    let read = |at: u32, offset: u32| memory.read_u64(at.wrapping_add(offset) as usize).ok();
+    // Its first operation, how many it has, and how many instructions.
+    let block = read(block, 32)?;
+    let (op, ops, length) = (block & 0xffff_ffff, block >> 32 & 0xffff, (block >> 48) as usize);
+    // Operations are numbered. From one number on, the places for them are used again.
+    let first_kept = read(cpu, 144)?;
+    let index = match op.checked_sub(first_kept) {
+        Some(kept) => first_kept.wrapping_add(kept & read(cpu, 168)?),
+        None => op,
+    };
+    // Each has 16 bytes. The instructions come after those of the block.
+    let at = u64::from(cpu) + OPS + index.checked_add(ops).filter(|i| *i < 1 << 28)? * 16;
+    let mut code = [0; 4 * MAX_LENGTH];
+    let code = code.get_mut(..4 * length)?;
+    memory.read(usize::try_from(at).ok()?, code).ok()?;
+    let mut hash = length as u64;
+    for word in code.chunks(4) {
+        let word = u32::from_le_bytes(word.try_into().unwrap());
+        hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    // The upper bits are the better ones, and 0 stands for none.
+    Some((hash ^ hash >> 32).max(1))
+}
+
+/// The same with where they are in the program, for other machines.
+fn fingerprint(memory: Memory<'_>, cpu: u32, block: u32) -> Option<Fingerprint> {
+    let pc = memory.read_u64(block as usize).ok()?;
+    Some(Fingerprint(hash(memory, cpu, block)?.rotate_left(1) ^ pc))
+}
+
 /// The imports of kwemu.
 impl Host {
     pub(crate) fn jit_caps(&mut self) -> i32 {
@@ -355,6 +405,11 @@ impl Host {
     pub(crate) fn jit_direct(&mut self, result: i64, cpu: i64, block: i64, region: i64, limit: i64) -> bool {
         self.hash_blocks(cpu as u32, block as u32, region as u32);
         self.jit.pending = None;
+        if let Some(Some(compiler)) = &mut self.jit.compiler
+            && let Some(block) = fingerprint(self.memory, cpu as u32, block as u32)
+        {
+            compiler.is_hot(block);
+        }
         self.jit.pending = self.jit_directly(result, [cpu, block, region], limit);
         self.jit.pending.is_some()
     }
@@ -384,39 +439,20 @@ impl Host {
     pub(crate) fn jit_decoded(&mut self, cpu: i64, block: i64) -> i32 {
         self.set_hot(cpu);
         let hot = self.memory.read_u32((cpu as u32 as usize).saturating_add(INSTRUCTIONS)).unwrap_or(0);
-        // 0 means never: there is no compiler.
-        let is_known =
-            hot != 0 && self.hash(cpu as u32, block as u32).is_some_and(|hash| self.jit.known.has(hash));
-        (if is_known { hot.div_ceil(Hot::KNOWN) } else { hot }) as i32
-    }
-
-    /// Of the instructions of a block that kwemu has decoded. Where they are does not
-    /// matter, as that is another place in each program.
-    fn hash(&self, cpu: u32, block: u32) -> Option<u64> {
-        const OPS: u64 = 2_525_456;
-        const MAX_LENGTH: usize = 64;
-        let read = |at: u32, offset: u32| self.memory.read_u64(at.wrapping_add(offset) as usize).ok();
-        // Its first operation, how many it has, and how many instructions.
-        let block = read(block, 32)?;
-        let (op, ops, length) = (block & 0xffff_ffff, block >> 32 & 0xffff, (block >> 48) as usize);
-        // Operations are numbered. From one number on, the places for them are used again.
-        let first_kept = read(cpu, 144)?;
-        let index = match op.checked_sub(first_kept) {
-            Some(kept) => first_kept.wrapping_add(kept & read(cpu, 168)?),
-            None => op,
-        };
-        // Each has 16 bytes. The instructions come after those of the block.
-        let at = u64::from(cpu) + OPS + index.checked_add(ops).filter(|i| *i < 1 << 28)? * 16;
-        let mut code = [0; 4 * MAX_LENGTH];
-        let code = code.get_mut(..4 * length)?;
-        self.memory.read(usize::try_from(at).ok()?, code).ok()?;
-        let mut hash = length as u64;
-        for word in code.chunks(4) {
-            let word = u32::from_le_bytes(word.try_into().unwrap());
-            hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (cpu, block) = (cpu as u32, block as u32);
+        let memory = self.memory;
+        match &mut self.jit.compiler {
+            // 0 means never, and less is for blocks that are compiled.
+            Some(Some(compiler)) if hot != 0 => {
+                if hash(memory, cpu, block).is_some_and(|hash| self.jit.known.has(hash)) {
+                    hot.div_ceil(Hot::KNOWN) as i32
+                } else {
+                    // Perhaps it is from other machines.
+                    compiler.countdown(&|| fingerprint(memory, cpu, block), hot).clamp(1, hot) as i32
+                }
+            }
+            _ => hot as i32,
         }
-        // The upper bits are the better ones, and 0 stands for none.
-        Some((hash ^ hash >> 32).max(1))
     }
 
     /// Notes what is about to be compiled: a block, or all those of a region.
@@ -426,12 +462,14 @@ impl Host {
         const MAX_MEMBERS: u32 = 16;
         let mut hashes = std::mem::take(&mut self.jit.hashes);
         hashes.clear();
-        hashes.extend(self.hash(cpu, block));
+        hashes.extend(hash(self.memory, cpu, block));
         if region != 0 {
             let read = |offset: u32| self.memory.read_u32(region.wrapping_add(offset) as usize).ok();
             for i in 0..read(8).unwrap_or(0).min(MAX_MEMBERS) {
                 let member = read(24 + 4 * i).filter(|i| *i < 1 << 15);
-                hashes.extend(member.and_then(|i| self.hash(cpu, cpu.wrapping_add(BLOCKS + i * BLOCK_SIZE))));
+                hashes.extend(
+                    member.and_then(|i| hash(self.memory, cpu, cpu.wrapping_add(BLOCKS + i * BLOCK_SIZE))),
+                );
             }
         }
         self.jit.hashes = hashes;

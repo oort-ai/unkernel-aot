@@ -318,6 +318,8 @@ pub struct Common {
     pub threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     #[cfg(feature = "jit")]
     pub jit: Option<crate::jit::Start>,
+    #[cfg(feature = "jit")]
+    pub jit_profile: Option<crate::JitProfile>,
 }
 
 impl Common {
@@ -333,6 +335,8 @@ impl Common {
             threads: Arc::default(),
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
         }
     }
 
@@ -1128,6 +1132,6 @@ impl HostCalls for HostState {
 
     #[cfg(feature = "jit")]
     fn jit(&mut self, env: unkernel_kernel::jit::Env) -> Option<Box<dyn unkernel_kernel::jit::Compiler>> {
-        self.common.jit?(env, self.common.shared.jit.clone())
+        self.common.jit?(env, self.common.shared.jit.clone(), self.common.jit_profile.clone())
     }
 }

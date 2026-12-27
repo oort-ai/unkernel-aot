@@ -352,6 +352,59 @@ A program in Go is full of atomic instructions (medians of four to six runs, x86
 
 These vary by a quarter from run to run. The last one has no such instructions.
 
+### What earlier machines found out
+
+Each machine starts without compiled code. The obvious way to help one that runs the same
+programs as another is to keep the code. But that would save little, because compiling is quick:
+
+| Of the time of a run | `jit` | `jit-direct` |
+| --- | --- | --- |
+| Shell loop, 20,000 turns | 20 of 905 ms | 9 of 390 ms |
+| `awk`, 20,000 turns | 7 of 344 ms | 3 of 170 ms |
+| `seq 20000 \| sort -r \| gzip` | 18 of 552 ms | 5 of 240 ms |
+
+It would also have a price. The code has addresses of its machine in it, and the numbers of
+kwemu's operations. These are in the modules too, so that only a quarter to a half of those are the same
+the next time, even at the same addresses. And machines would have to trust code that is there
+because of another guest.
+
+What takes longer is to find out what to compile: a block is interpreted until 16,384 instructions
+have run in it, or 65,536 with modules. A machine [knows what it compiled itself](#code-that-is-known),
+but the next one starts with nothing, unless it is restored from a snapshot. So a `JitProfile` ([`profile.rs`](../crates/unkernel-aot/src/profile.rs))
+keeps that, and no code. When kwemu is about to have a block compiled, its fingerprint
+goes there: a hash of its instructions and their address. When kwemu has decoded a block that the
+machine itself does not know, the host looks there. If the profile knows the fingerprint, the block
+only has to run 2048 instructions, or 8192 with modules, which is the same eighth.
+
+- **Not at once.** kwemu compiles blocks together that go on in each other, and has to have seen
+  them for that.
+- **Once for each block and processor.** After that, it is up to what the machine itself knows.
+- **Only at the same address.** We tried it without addresses, when machines did not know their own
+  code yet: programs at random ones gained nothing.
+- **Nothing depends on it being right.** A wrong or missing fingerprint only changes when a
+  block is compiled. The compiler reads the guest's memory as always.
+- **It is bounded**, as guests decide what goes there: two generations of 65,536 fingerprints, of
+  which the older one is dropped when the newer one is full.
+
+| With a boot, or restored (medians, x86-64) | `jit` | With a profile | `jit-direct` | With a profile |
+| --- | --- | --- | --- | --- |
+| Boot, `true`, power off | 45 ms | 44 ms | 51 ms | 52 ms |
+| 200 times `/bin/true` | 119 ms | 111 ms | 128 ms | 114 ms |
+| Shell loop, 2,000 turns | 271 ms | 240 ms | 115 ms | 102 ms |
+| The same in a restored shell | 201 ms | 198 ms | 79 ms | 69 ms |
+| Shell loop, 20,000 turns | 1296 ms | 1272 ms | 518 ms | 470 ms |
+| `awk`, 20,000 turns | 561 ms | 558 ms | 189 ms | 196 ms |
+| `seq 20000 \| sort -r \| gzip` | 648 ms | 634 ms | 279 ms | 263 ms |
+| `sha256sum` of 8 MiB | 484 ms | 493 ms | 243 ms | 245 ms |
+| `json` in a restored Python | 175 ms | 173 ms | 87 ms | 88 ms |
+
+All have fixed addresses, except for the restored ones. The runs with and without took turns, for 7 s
+each, so the slow ones ran only 5 to 8 times, on a host that was not quiet: differences of 5% are
+noise. The short shell loop took 11 to 17% less with `jit-direct` each time that we measured. Before
+machines knew their own code, a profile took almost half off it, but that is now mostly there
+without one. At random addresses, a profile does not help: 200 processes took from 4% less to 12%
+more.
+
 ## Host calls
 
 wasm2rs implements WASI preview 1 itself: `fd_write` goes to the process's
@@ -506,7 +559,8 @@ use, of which the kernel has a map, and not zero. The devices add what they know
   or has open. See [below](#shared-directories-in-snapshots).
 - **Clocks:** the monotonic one goes on from where it was, and the other one shows the
   present.
-- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known).
+- **Compiled code** is thrown away, but we save [which code that was](#code-that-is-known). A
+  [profile](#what-earlier-machines-found-out) can add what other machines compiled.
   The kernel asks again whether there is a compiler, so builds with and without the feature `jit` can read each other's. With and
   without `smp`, they cannot: that is another kernel.
 

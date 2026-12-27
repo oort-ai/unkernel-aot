@@ -63,6 +63,8 @@ pub struct MachineBuilder {
     program: bool,
     #[cfg(feature = "jit")]
     pub(crate) jit: Option<crate::jit::Start>,
+    #[cfg(feature = "jit")]
+    jit_profile: Option<crate::JitProfile>,
 }
 
 impl MachineBuilder {
@@ -131,6 +133,14 @@ impl MachineBuilder {
     #[cfg(feature = "jit")]
     pub fn jit(mut self, on: bool) -> Self {
         self.jit = on.then_some(crate::jit::start);
+        self
+    }
+
+    /// Compiles sooner what ran often in earlier machines, like
+    /// [`Command::jit_profile`](crate::Command::jit_profile).
+    #[cfg(feature = "jit")]
+    pub fn jit_profile(mut self, profile: &crate::JitProfile) -> Self {
+        self.jit_profile = Some(profile.clone());
         self
     }
 
@@ -213,6 +223,7 @@ impl MachineBuilder {
             #[cfg(feature = "jit")]
             {
                 common.jit = self.jit;
+                common.jit_profile = self.jit_profile;
             }
             let others = common.threads.clone();
             let host = HostState::new(common, &self.cmdline, self.initrd, self.disks);
@@ -332,6 +343,8 @@ impl Machine {
             program: false,
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_profile: None,
         }
     }
 
