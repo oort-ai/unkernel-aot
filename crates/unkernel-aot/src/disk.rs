@@ -127,7 +127,7 @@ impl FileDisk {
         Self::new(File::options().read(true).write(true).open(path)?, false)
     }
 
-    fn new(mut file: File, read_only: bool) -> io::Result<Self> {
+    pub(crate) fn new(mut file: File, read_only: bool) -> io::Result<Self> {
         let size = file.seek(SeekFrom::End(0))?;
         Ok(Self { file, size, read_only })
     }

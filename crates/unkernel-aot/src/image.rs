@@ -141,6 +141,13 @@ impl Image {
     pub fn disk(&self) -> impl BlockDevice + 'static {
         Disk { data: self.data.clone(), size: self.size }
     }
+
+    /// Tells it from others. It is in the superblock of the file system.
+    pub(crate) fn uuid(&self) -> io::Result<[u8; 16]> {
+        let mut uuid = [0; 16];
+        self.disk().read_at(1024 + 48, &mut uuid)?;
+        Ok(uuid)
+    }
 }
 
 struct Disk {

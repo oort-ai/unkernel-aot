@@ -72,6 +72,10 @@ cargo run --release --example oci -- -v .:/src alpine:3.22 ls -l /src
 cargo run --release --example oci -- -p 8080:80 nginx:alpine
 ```
 
+```bash
+cargo run --release --example oci -- --net all --layer dev.layer alpine:3.22 apk add git
+```
+
 The first build takes minutes and about 6 GB of memory, nearly all of it for one
 crate, `unkernel-kernel`. Later builds reuse it.
 
@@ -134,6 +138,18 @@ connections are reset, so wait for it or try again. Publishing a port does not a
 guest to connect to anything.
 
 The network needs no privileges. It carries TCP and UDP over IPv4.
+
+What a program changes in the files of its image is gone at the end, unless you give it a
+file to keep that in. Then what one installs, the next one has:
+
+```rust
+let install = image.command_with(["apk", "add", "curl"])?.network(Network::all());
+install.layer("curl.layer").output()?;
+let out = image.command_with(["curl", "--version"])?.layer("curl.layer").output()?;
+```
+
+The layer only has the differences, so it needs the same image each time. One machine at a
+time can use it. It takes about 5 ms more to boot.
 
 `Command::terminal` runs the program on a terminal, like `docker run -t`, instead of with
 pipes. Shells then have a prompt and job control:
@@ -274,7 +290,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 - **Shared directories:** no extended attributes, pipes, sockets or devices in them;
   on Windows, the guest cannot create symbolic links there either.
 - **Networking** beyond that: IPv6 in the guest, published UDP ports, `ping`.
-- **Snapshots** of programs on a terminal.
+- **Snapshots** of programs on a terminal, or with a layer.
 - **Speed**: a run takes about 40 ms, but guest programs are interpreted, unless you
   [compile them](#faster-programs). Even then they are far from native.
 - **A native stack overflow in the kernel ends the host process.** Each kernel

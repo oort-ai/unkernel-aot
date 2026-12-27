@@ -7,13 +7,14 @@ use crate::share::{self, Share};
 use crate::snapshot::Data;
 use crate::terminal::{Screen, Writer};
 use crate::vsock::Stream;
-use crate::{Error, Image, Machine, MachineBuilder, Network, Snapshot, cpio, host};
+use crate::{Error, FileDisk, Image, Layer, Machine, MachineBuilder, Network, Snapshot, cpio, host};
 
 /// Runs one program in a machine of its own, like [`std::process::Command`].
 ///
 /// The guest's root file system is the bundled initramfs, with busybox, or an
 /// [`Image`], plus the files that you [add](Self::file). Each run boots a new
-/// machine, so runs share nothing, and what they write is gone at the end.
+/// machine, so runs share nothing, and what they write is gone at the end, unless you give
+/// them a [`layer`](Self::layer) or a [directory](Self::share_writable).
 ///
 /// [`output`](Self::output) waits for the program to end. To talk to it while it
 /// runs, use [`spawn`](Self::spawn).
@@ -25,6 +26,7 @@ pub struct Command {
     cwd: String,
     user: String,
     image: Option<Image>,
+    layer: Option<Layer>,
     stdin: Stdin,
     /// Its columns and rows.
     terminal: Option<(u16, u16)>,
@@ -110,6 +112,7 @@ impl Command {
             cwd: "/".into(),
             user: "0".into(),
             image: None,
+            layer: None,
             stdin: Stdin::Null,
             terminal: None,
             fixed_addresses: false,
@@ -173,6 +176,33 @@ impl Command {
     /// commands do this, and apply the image's configuration as well.
     pub fn image(mut self, image: Image) -> Self {
         self.image = Some(image);
+        self
+    }
+
+    /// Keeps what the program changes in the root file system of its [image](Self::image) in this
+    /// file, for the next command that has the same layer. If there is no such file, this makes
+    /// one.
+    ///
+    /// ```no_run
+    /// use unkernel_aot::{Image, Network};
+    ///
+    /// let image = Image::pull_missing("alpine:3.22")?;
+    /// let install = image.command_with(["apk", "add", "curl"])?.network(Network::all());
+    /// install.layer("curl.layer").output()?;
+    /// let out = image.command_with(["curl", "--version"])?.layer("curl.layer").output()?;
+    /// # Ok::<(), unkernel_aot::Error>(())
+    /// ```
+    ///
+    /// All that was written is in the file once the program has ended by itself. If the machine
+    /// is stopped before, by a [`timeout`](Self::timeout) or because you drop the
+    /// [`Child`], or if the host crashes, the last seconds can be missing, like after a power
+    /// failure.
+    ///
+    /// One machine at a time can use a layer: another one fails with [`Error::Config`], and so
+    /// does one with another image, because the layer only has the differences. Copy the file to
+    /// have two. Programs with a layer cannot be [saved](Child::snapshot).
+    pub fn layer(mut self, layer: impl Into<Layer>) -> Self {
+        self.layer = Some(layer.into());
         self
     }
 
@@ -332,6 +362,7 @@ impl Command {
 
     /// Boots a machine and starts the program, without waiting for either.
     pub fn spawn(&self) -> Result<Child, Error> {
+        let layer = self.open_layer()?;
         let (machine, shares) = match &self.restored {
             Some(snapshot) => self.restored_machine(snapshot)?,
             None => self.new_machine()?,
@@ -352,6 +383,9 @@ impl Command {
         });
         if let Some(image) = &self.image {
             machine = machine.disk(image.disk());
+        }
+        if let Some(layer) = layer {
+            machine = machine.disk(layer);
         }
         if let Some(timeout) = self.timeout {
             machine = machine.timeout(timeout);
@@ -394,9 +428,21 @@ impl Command {
             machine,
             console,
             has_terminal: self.terminal.is_some(),
+            has_layer: self.layer.is_some(),
             max_output: self.max_output,
             code: None,
         })
+    }
+
+    fn open_layer(&self) -> Result<Option<FileDisk>, Error> {
+        match (&self.layer, &self.image) {
+            (None, _) => Ok(None),
+            (Some(_), _) if self.restored.is_some() => {
+                Err(Error::Config("a restored program cannot have a layer".into()))
+            }
+            (Some(_), None) => Err(Error::Config("a layer is for the files of an image".into())),
+            (Some(layer), Some(image)) => layer.open(image).map(Some),
+        }
     }
 
     fn new_machine(&self) -> Result<(MachineBuilder, Vec<Share>), Error> {
@@ -506,6 +552,7 @@ impl Command {
         for (name, value) in [
             ("image", image),
             ("stdin", stdin),
+            ("layer", if self.layer.is_some() { "1" } else { "" }),
             ("terminal", if self.terminal.is_some() { "1" } else { "" }),
             ("network", network),
             ("shares", shares),

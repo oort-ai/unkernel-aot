@@ -15,6 +15,9 @@
 //! It sees no files of the host, unless `-v HOST_DIR:GUEST_DIR` comes before the
 //! image, for reading, or `-v HOST_DIR:GUEST_DIR:rw`.
 //!
+//! What it changes in the image's files is gone at the end, unless `--layer FILE` comes
+//! before the image: the next run with the same file goes on from there.
+//!
 //! The program gets the input of this one. If that and the output are a terminal, the
 //! program has one, too, so that `alpine:3.22 sh` is a shell with a prompt. Ctrl-C then goes to
 //! the program. `-it`, as Docker has it, is not needed, and does nothing.
@@ -39,14 +42,23 @@ use unkernel_aot::{Image, Network};
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let usage = "usage: oci [--pull] [--fixed-addresses] [--net all|DESTINATION]... [-p [ADDRESS:]HOST_PORT:GUEST_PORT]... \
-                 [-v HOST_DIR:GUEST_DIR[:rw]]... [--cpus N] IMAGE [ARG]...";
+                 [-v HOST_DIR:GUEST_DIR[:rw]]... [--layer FILE] [--cpus N] IMAGE [ARG]...";
     let (mut all, mut destinations, mut ports, mut shares) = (false, Vec::new(), Vec::new(), Vec::new());
-    let mut cpus = 1;
+    let (mut layer, mut cpus) = (None, 1);
     let (mut pull, mut fixed) = (false, false);
     let is_option = |a: &String| {
         matches!(
             &**a,
-            "--pull" | "--fixed-addresses" | "--net" | "-p" | "-v" | "--cpus" | "-i" | "-t" | "-it"
+            "--pull"
+                | "--fixed-addresses"
+                | "--net"
+                | "-p"
+                | "-v"
+                | "--layer"
+                | "--cpus"
+                | "-i"
+                | "-t"
+                | "-it"
         )
     };
     while let Some(option) = args.next_if(is_option) {
@@ -64,6 +76,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         match args.next().ok_or(usage)? {
             a if option == "-v" => shares.push(a),
+            a if option == "--layer" => layer = Some(a),
             a if option == "--cpus" => cpus = a.parse()?,
             a if option == "-p" => ports.push(port(&a).ok_or(usage)?),
             a if a == "all" => all = true,
@@ -89,7 +102,10 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let (host, guest) = paths.rsplit_once(':').ok_or(usage)?;
         Ok::<_, &str>(if writable { command.share_writable(host, guest) } else { command.share(host, guest) })
     })?;
-    let command = command.fixed_addresses(fixed);
+    let mut command = command.fixed_addresses(fixed);
+    if let Some(layer) = layer {
+        command = command.layer(layer);
+    }
     #[cfg(feature = "jit")]
     let command = command.jit(true);
     #[cfg(feature = "smp")]

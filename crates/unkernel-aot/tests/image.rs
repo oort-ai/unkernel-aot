@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::WithFeatures;
 use sha2::{Digest, Sha256};
 use tar::{Builder, EntryType, Header};
-use unkernel_aot::{Command, Image, unkernel_oci};
+use unkernel_aot::{Command, Error, Image, Layer, unkernel_oci};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -32,9 +32,9 @@ fn busybox() -> Vec<u8> {
     }
 }
 
-struct Layer(Builder<Vec<u8>>);
+struct TarLayer(Builder<Vec<u8>>);
 
-impl Layer {
+impl TarLayer {
     fn new() -> Self {
         Self(Builder::new(Vec::new()))
     }
@@ -73,8 +73,8 @@ impl Layer {
 }
 
 /// busybox in `/usr/bin`, with `/bin` a link to that, as in distributions.
-fn base() -> Layer {
-    let mut l = Layer::new();
+fn base() -> TarLayer {
+    let mut l = TarLayer::new();
     l.dir("usr/bin", 0o755, 0);
     l.symlink("bin", "usr/bin");
     l.file("usr/bin/busybox", 0o755, busybox());
@@ -85,7 +85,7 @@ fn base() -> Layer {
 }
 
 /// Writes an OCI layout, and converts it. Every other layer is compressed.
-fn image(name: &str, layers: Vec<Layer>, config: serde_json::Value) -> PathBuf {
+fn image(name: &str, layers: Vec<TarLayer>, config: serde_json::Value) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     let blobs = dir.join("blobs/sha256");
@@ -150,7 +150,7 @@ fn layers_and_file_system() {
     for path in ["gone", "opaque/old", "opaque/sub/old", "replaced"] {
         one.file(path, 0o644, "old");
     }
-    let mut two = Layer::new();
+    let mut two = TarLayer::new();
     two.file(".wh.gone", 0, "");
     two.file("opaque/new", 0o644, "");
     two.file("opaque/.wh..wh..opq", 0, "");
@@ -289,4 +289,125 @@ fn file_capabilities() {
 fn rejects_other_files() {
     assert!(Image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).is_err());
     assert!(Image::embedded(b"").is_err());
+}
+
+/// A script in an image of its own, and the file for a layer that does not exist yet.
+fn layered(name: &str) -> (impl Fn(&str) -> Command, PathBuf) {
+    let mut l = base();
+    l.dir("data", 0o750, 7);
+    l.file("data/old", 0o644, "old\n");
+    l.file("data/gone", 0o644, "gone\n");
+    l.dir("data/dir", 0o755, 0);
+    l.file("data/dir/hidden", 0o644, "hidden\n");
+    let path = image(name, vec![l], serde_json::json!({}));
+    let layer = path.with_extension("layer");
+    let _ = std::fs::remove_file(&layer);
+    let image = Image::open(path).unwrap();
+    let sh = move |script: &str| {
+        image.program("/bin/sh").args(["-c", &format!("PATH=/bin; {script}")]).timeout(LIMIT).with_features()
+    };
+    (sh, layer)
+}
+
+fn text(command: &Command) -> String {
+    let out = command.output().unwrap();
+    assert_eq!((out.code, String::from_utf8_lossy(&out.stderr)), (0, "".into()));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn layers_keep_changes() {
+    let (sh, layer) = layered("layer-keeps");
+    let state = "cd /data; cat old new/file; readlink link; ls -A . dir; stat -c '%a %u %g' . new new/file";
+    let change = "cd /data; echo more >> old; busybox rm gone; busybox rm -r dir; busybox mkdir dir new;
+        echo new > new/file; busybox chmod 640 new/file; busybox chown 5:6 new/file; busybox ln -s new/file link;
+        busybox chmod 711 .";
+    let expected = "old\nmore\nnew\nnew/file\n.:\ndir\nlink\nnew\nold\n\ndir:\n711 7 7\n755 0 0\n640 5 6\n";
+    assert_eq!(text(&sh(&format!("{change}; {state}")).layer(&layer)), expected);
+    for _ in 0..2 {
+        assert_eq!(text(&sh(state).layer(&layer)), expected);
+    }
+    // The image is as before, and it is all in one file.
+    assert_eq!(text(&sh("cd /data; cat old gone dir/hidden; ls")), "old\ngone\nhidden\ndir\ngone\nold\n");
+    let copy = layer.with_extension("copy");
+    std::fs::rename(&layer, &copy).unwrap();
+    assert_eq!(text(&sh(state).layer(&copy)), expected);
+    // What the program leaves behind is saved whatever its exit code is.
+    let out = sh("echo end > /data/end; exit 3").layer(&copy).output().unwrap();
+    assert_eq!(out.code, 3);
+    assert_eq!(text(&sh("cat /data/end").layer(&copy)), "end\n");
+}
+
+/// Much more than what the guest has memory for, so that it has to be written meanwhile.
+#[test]
+fn layers_hold_large_files() {
+    let (sh, layer) = layered("layer-large");
+    let write = "i=0; while [ $i -lt 4 ]; do busybox seq 1$i 2000000 > /data/$i; i=$((i+1)); done; busybox sha256sum /data/[0-3]";
+    let hashes = text(&sh(write).memory_mib(64).layer(&layer));
+    assert_eq!(hashes.lines().count(), 4);
+    assert_eq!(text(&sh("busybox sha256sum /data/[0-3]").layer(&layer)), hashes);
+}
+
+/// The machine ends in the middle. What was synced before is there.
+#[test]
+fn layers_survive_crashes() {
+    let (sh, layer) = layered("layer-crashes");
+    for i in 0..4 {
+        let script = format!(
+            "cat /data/n* 2> /dev/null; echo {i} > /data/n{i}; busybox sync; echo ready;
+             while :; do echo $((n = n + 1)) > /data/other$n; done"
+        );
+        let mut child = sh(&script).layer(&layer).spawn().unwrap();
+        let mut expected: String = (0..i).map(|n| format!("{n}\n")).collect();
+        expected += "ready\n";
+        let mut read = vec![0; expected.len()];
+        child.stdout.as_mut().unwrap().read_exact(&mut read).unwrap();
+        assert_eq!(String::from_utf8_lossy(&read), expected);
+        drop(child);
+    }
+}
+
+#[test]
+fn layers_that_do_not_fit() {
+    let fails = |command: Command, why: &str| {
+        let error = command.output().unwrap_err();
+        assert!(matches!(error, Error::Config(_)) && error.to_string().contains(why), "{error:?}");
+    };
+    let (sh, layer) = layered("layer-wrong");
+    let mut child = sh("echo ready; cat").layer(&layer).stdin_piped().spawn().unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+    fails(sh("true").layer(&layer), "another machine");
+    let error = child.snapshot().map(|_| ()).unwrap_err();
+    assert!(matches!(&error, Error::Snapshot(why) if why.contains("layer")), "{error:?}");
+    assert_eq!(child.wait().unwrap(), 0);
+    text(&sh("true").layer(&layer));
+
+    let (other, _) = layered("layer-other");
+    text(&other("true").layer(&layer)); // It has the same contents, so it is the same image.
+    let mut l = base();
+    l.file("else", 0o644, "");
+    let another = Image::open(image("layer-another", vec![l], serde_json::json!({}))).unwrap();
+    fails(another.program("/bin/sh").layer(&layer), "another image");
+    fails(Command::new("true").layer(&layer), "an image");
+
+    let file = layer.with_extension("text");
+    for contents in ["mine".to_string(), "x".repeat(20 << 20)] {
+        std::fs::write(&file, &contents).unwrap();
+        fails(sh("true").layer(&file), "another kind of file");
+        assert!(std::fs::read_to_string(&file).unwrap() == contents);
+    }
+    let new = layer.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    for size in [0, 1 << 20, 1 << 50] {
+        fails(sh("true").layer(Layer::new(&new).size(size)), "bytes");
+    }
+    // Then it can have another size.
+    let small = Layer::new(&new).size(64 << 20);
+    let kib: u32 =
+        text(&sh("busybox df -k / | busybox awk 'END { print $2 }'").layer(small)).trim().parse().unwrap();
+    assert!((40 << 10..64 << 10).contains(&kib), "{kib}");
+    // When it is full, the program hears of it, and the rest is saved.
+    let full = "echo kept > /kept; busybox head -c 70000000 /dev/zero > /big 2> /dev/null || echo full";
+    assert_eq!(text(&sh(full).layer(&new)), "full\n");
+    assert_eq!(text(&sh("cat /kept").layer(&new)), "kept\n");
 }

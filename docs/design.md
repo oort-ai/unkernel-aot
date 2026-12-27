@@ -649,3 +649,25 @@ through `su`, as a user of our own with these groups.
 Converting took 1 to 2.4 s with the download, for seven images from Alpine (9 MB)
 to `node:22-slim` (262 MB), on a data centre's network. We checked the results with
 `fsck.erofs`, and compared Debian's 4,221 files with the layer's archive.
+
+### Layers
+
+The guest's changes go to the upper directory of an overlay. That is in memory, or with
+`Command::layer` on a second disk: a file of the host with ext4, which is in the kernel.
+
+- **We make the file system**, in [`ext4.rs`](../crates/unkernel-aot/src/ext4.rs), because the guest
+  has no `mkfs.ext4`, and other hosts than Linux do not either. An empty one is small: groups
+  that are not in use are marked so, and their tables as zeroed, which they are in a new file.
+  8 GiB take 200 KiB. `e2fsck` has nothing to say about it.
+- **The file is sparse.** Windows has to be asked for that. What the guest deletes is not given
+  back, as its disks have no way to say so.
+- **It is saved before the program's exit code is**, so that whoever waits for that can rely on it. If
+  something could not be written, for example because the host's disk is full, there is no exit
+  code, but an error: ext4 has `data_err=abort`, or it would not tell for the contents of files.
+- **It belongs to one image**, and has its UUID. On another one, a layer would hide some of its files
+  and miss others.
+- **It is locked**, as two kernels with the same ext4 would destroy it. The lock ends with the
+  machine, however that ends. After a crash, ext4's journal takes care: we killed processes that were
+  writing, and all that the guest had synced was there.
+
+It adds 5 ms to a boot, and 10% to writing 200 MB.

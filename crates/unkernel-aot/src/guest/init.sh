@@ -18,11 +18,20 @@ if [ "$image" ]; then
 	root=$own/root lower=$own/image upper=$own/upper
 	mkdir -p $root $lower $upper
 	mount -t erofs -o ro /dev/wda $lower || fail "the image cannot be mounted"
-	mount -t tmpfs -o mode=755 tmpfs $upper
-	mkdir $upper/files $upper/work
-	# The merged root directory gets its owner and mode from here.
-	chmod $(stat -c %a $lower) $upper/files
-	chown $(stat -c %u:%g $lower) $upper/files
+	if [ "$layer" ]; then
+		# It is of no use without all of its data.
+		mount -t ext4 -o data_err=abort /dev/wdb $upper || fail "the layer cannot be mounted"
+	else
+		mount -t tmpfs -o mode=755 tmpfs $upper
+	fi
+	# A layer has them already, unless it is new.
+	[ -d $upper/files ] || {
+		mkdir -p $upper/new $upper/work
+		# The merged root directory gets its owner and mode from here.
+		chmod $(stat -c %a $lower) $upper/new
+		chown $(stat -c %u:%g $lower) $upper/new
+		mv $upper/new $upper/files
+	}
 	mount -t overlay -o lowerdir=$lower,upperdir=$upper/files,workdir=$upper/work overlay $root ||
 		fail "the overlay cannot be mounted"
 	cd $root
@@ -120,5 +129,11 @@ export image own box root groups ids home dir in
 $as unshare -m -p -f sh $own/start < /dev/null > /dev/null 2>&1
 c=$?
 [ "$terminal" ] || wait $out $err
+[ "$layer" ] && {
+	# Before the host hears that the program has ended. This fails if something could not be
+	# written.
+	echo $c > $upper/last && fsync $upper/last && sync && mount -o remount,ro $upper ||
+		fail "the layer cannot be written"
+}
 echo $c | port 4 > /dev/null
 poweroff -f

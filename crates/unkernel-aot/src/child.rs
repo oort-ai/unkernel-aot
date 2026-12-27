@@ -26,6 +26,7 @@ pub struct Child {
     /// The end of the console's output.
     pub(crate) console: Arc<Mutex<Vec<u8>>>,
     pub(crate) has_terminal: bool,
+    pub(crate) has_layer: bool,
     pub(crate) max_output: usize,
     pub(crate) code: Option<i32>,
 }
@@ -76,10 +77,14 @@ impl Child {
     /// because a program was just starting another one.
     ///
     /// This fails with [`Error::Snapshot`] if the program has ended, or has a
-    /// [terminal](crate::Command::terminal).
+    /// [terminal](crate::Command::terminal) or a [layer](crate::Command::layer), whose file would
+    /// change while the snapshot does not.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         if self.has_terminal {
             return Err(Error::Snapshot("the program has a terminal".into()));
+        }
+        if self.has_layer {
+            return Err(Error::Snapshot("the program has a layer".into()));
         }
         self.machine.snapshot()
     }
