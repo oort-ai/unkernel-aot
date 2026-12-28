@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo fmt -p unkernel-kernel -p unkernel-aot -p unkernel-jit -p unkernel-oci -p xtask --check
+      - run: cargo fmt -p unkernel-kernel -p unkernel-aot -p unkernel-jit -p unkernel-oci -p unkernel-mcp -p xtask --check
       - run: cargo xtask fetch
       - run: cargo clippy --locked --workspace --lib --bins --examples --tests --no-deps -- -D warnings
       - run: cargo clippy --locked -p unkernel-aot --no-default-features --lib --no-deps -- -D warnings

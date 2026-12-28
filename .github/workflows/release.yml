@@ -1,0 +1,212 @@
+name: Release
+
+# v* tags publish a versioned release. Every push to main refreshes the rolling `main`
+# prerelease, whose tag moves to the newest commit.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only build and upload artifacts, without creating a GitHub Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The kernel crate is one huge compilation; incremental data only slows it.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  prepare:
+    name: Prepare release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      # Named once here so every archive of a run agrees on it, even across midnight.
+      - name: Choose archive tag
+        id: tag
+        env:
+          PUBLISH: ${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && inputs.dry_run != true }}
+        run: |
+          if [ "$PUBLISH" = true ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=dry-run-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            artifacts
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
+
+      - name: Fetch kernel artifact
+        run: cargo xtask fetch
+
+      - name: Build unkernel-mcp
+        run: cargo build --release --locked -p unkernel-mcp --features jit-direct
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          name="unkernel-mcp-$TAG-$TARGET"
+          mkdir -p staging
+          cp target/release/unkernel-mcp staging/
+          cp crates/unkernel-mcp/README.md LICENSE-MIT LICENSE-APACHE LICENSE-GPL-2.0 THIRD-PARTY.md staging/
+          tar -czf "$name.tar.gz" -C staging .
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $name = "unkernel-mcp-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/release/unkernel-mcp.exe staging/
+          Copy-Item crates/unkernel-mcp/README.md, LICENSE-MIT, LICENSE-APACHE, LICENSE-GPL-2.0, THIRD-PARTY.md staging/
+          Compress-Archive -Path staging/* -DestinationPath "$name.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            unkernel-mcp-*.tar.gz
+            unkernel-mcp-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    # main or a v* tag; a manual run publishes only when dry_run is switched off.
+    if: >-
+      inputs.dry_run != true &&
+      (github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # The rolling release lists its commits, so it needs the history and tags.
+      - uses: actions/checkout@v4
+        if: github.ref_type == 'branch'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Commits since the last versioned release (the newest 100 if there are more).
+      - name: List changes for rolling release
+        id: changes
+        if: github.ref_type == 'branch'
+        run: |
+          previous=$(git describe --tags --match 'v*' --abbrev=0 HEAD 2>/dev/null || true)
+          range=HEAD
+          if [ -n "$previous" ]; then range="$previous..HEAD"; fi
+          {
+            echo "list<<END_OF_CHANGES"
+            echo "## Changes${previous:+ since $previous}"
+            echo
+            git log --max-count=100 --format='- %h %s' "$range"
+            echo "END_OF_CHANGES"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum unkernel-mcp-* > SHA256SUMS
+
+      # Done through the API so that no credentials have to be left in a checkout.
+      - name: Move the main tag
+        if: github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/main" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/main" -f sha="$GITHUB_SHA" -F force=true
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/main -f sha="$GITHUB_SHA"
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_type == 'branch' && format('main-{0}', github.sha) || github.ref_name }}
+          prerelease: ${{ github.ref_type == 'branch' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
+          # Replaces the previous main build's files, which have the same names.
+          overwrite_files: true
+          generate_release_notes: ${{ github.ref_type == 'tag' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/unkernel-mcp-*
+            dist/SHA256SUMS
+          body: |
+            ## Running `unkernel-mcp`
+
+            1. Download and extract the archive for your platform.
+            2. Point your MCP client (`mcpServers`) at `unkernel-mcp` (or `unkernel-mcp.exe` on Windows):
+
+               ```json
+               {
+                 "mcpServers": {
+                   "unkernel": {
+                     "command": "/path/to/unkernel-mcp",
+                     "args": ["--image", "python:3.13-slim", "--memory", "512", "--timeout", "30"]
+                   }
+                 }
+               }
+               ```
+
+            Built with `--features jit-direct` (opt-in at runtime via `--jit`; off by default for untrusted workloads).
+            On macOS, run `xattr -d com.apple.quarantine unkernel-mcp` if Gatekeeper blocks it.
+
+            Each binary contains Linux and BusyBox and is distributed under **GPL-2.0** (see `LICENSE-GPL-2.0` and `THIRD-PARTY.md` in the archive).
+
+            Checksums of the archives are in `SHA256SUMS`.
+
+            ${{ steps.changes.outputs.list }}

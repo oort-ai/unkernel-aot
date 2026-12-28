@@ -328,6 +328,20 @@ Linux (x86-64), macOS (AArch64) and Windows (x86-64). Linux on AArch64 and macOS
 on x86-64 should work but are untested; Windows on AArch64 is
 [not supported](docs/design.md#tasks).
 
+### MCP server for AI agents
+
+[`unkernel-mcp`](crates/unkernel-mcp) wraps `unkernel-aot` in a standalone
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io) server over `stdio`, giving AI
+agents one-shot `exec`, stateful sessions, snapshots, and file helpers with default-deny network
+and explicit host mounts:
+
+```bash
+cargo build --release -p unkernel-mcp
+```
+
+See [crates/unkernel-mcp/README.md](crates/unkernel-mcp/README.md) for CLI flags and `mcpServers`
+configuration examples.
+
 ## How it works
 
 | Crate | |
@@ -336,6 +350,7 @@ on x86-64 should work but are untested; Windows on AArch64 is
 | `unkernel-aot` | The runtime: host calls, task switching, disks, sockets, shared directories and memory, the network, `Machine`, `Command`, `Image`. |
 | `unkernel-jit` | Compiles what the kernel's emulator emits. Only with the feature `jit`. With `jit-direct`, an experiment, it compiles the guest's code itself. |
 | `unkernel-oci` | Pulls images, and converts them to EROFS. |
+| `unkernel-mcp` | Standalone MCP server CLI (`stdio`) for AI agent sandboxing. |
 | `xtask` | `cargo xtask fetch`. |
 
 [docs/design.md](docs/design.md) has the reasons and the measurements.
