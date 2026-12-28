@@ -48,20 +48,18 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: prepare
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/rust-cross/cargo-zigbuild:latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,42 +68,38 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
+            /usr/local/cargo/registry
             artifacts
             target
           key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'xtask/src/main.rs', 'crates/unkernel-kernel/**', 'third_party/**') }}
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
 
       - name: Fetch kernel artifact
         run: cargo xtask fetch
 
       - name: Build unkernel-mcp
-        run: cargo build --release --locked -p unkernel-mcp --features jit-direct
+        run: cargo zigbuild --release --locked -p unkernel-mcp --features jit-direct --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
+      - name: Package
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           name="unkernel-mcp-$TAG-$TARGET"
           mkdir -p staging
-          cp target/release/unkernel-mcp staging/
           cp crates/unkernel-mcp/README.md LICENSE-MIT LICENSE-APACHE LICENSE-GPL-2.0 THIRD-PARTY.md staging/
-          tar -czf "$name.tar.gz" -C staging .
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          $name = "unkernel-mcp-$env:TAG-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path staging | Out-Null
-          Copy-Item target/release/unkernel-mcp.exe staging/
-          Copy-Item crates/unkernel-mcp/README.md, LICENSE-MIT, LICENSE-APACHE, LICENSE-GPL-2.0, THIRD-PARTY.md staging/
-          Compress-Archive -Path staging/* -DestinationPath "$name.zip" -Force
+          if [[ "$TARGET" == *-windows-* ]]; then
+            cp "target/$TARGET/release/unkernel-mcp.exe" staging/
+            if ! command -v zip >/dev/null 2>&1; then
+              apt-get update && apt-get install -y --no-install-recommends zip
+            fi
+            (cd staging && zip -qr "../$name.zip" *)
+          else
+            cp "target/$TARGET/release/unkernel-mcp" staging/
+            tar -czf "$name.tar.gz" -C staging .
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
