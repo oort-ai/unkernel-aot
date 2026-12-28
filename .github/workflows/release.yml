@@ -83,6 +83,7 @@ jobs:
         run: cargo zigbuild --release --locked -p unkernel-mcp --features jit-direct --target ${{ matrix.target }}
 
       - name: Package
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -90,16 +91,19 @@ jobs:
           name="unkernel-mcp-$TAG-$TARGET"
           mkdir -p staging
           cp crates/unkernel-mcp/README.md LICENSE-MIT LICENSE-APACHE LICENSE-GPL-2.0 THIRD-PARTY.md staging/
-          if [[ "$TARGET" == *-windows-* ]]; then
-            cp "target/$TARGET/release/unkernel-mcp.exe" staging/
-            if ! command -v zip >/dev/null 2>&1; then
-              apt-get update && apt-get install -y --no-install-recommends zip
-            fi
-            (cd staging && zip -qr "../$name.zip" *)
-          else
-            cp "target/$TARGET/release/unkernel-mcp" staging/
-            tar -czf "$name.tar.gz" -C staging .
-          fi
+          case "$TARGET" in
+            *-windows-*)
+              cp "target/$TARGET/release/unkernel-mcp.exe" staging/
+              if ! command -v zip >/dev/null 2>&1; then
+                apt-get update && apt-get install -y --no-install-recommends zip
+              fi
+              (cd staging && zip -qr "../$name.zip" *)
+              ;;
+            *)
+              cp "target/$TARGET/release/unkernel-mcp" staging/
+              tar -czf "$name.tar.gz" -C staging .
+              ;;
+          esac
 
       - uses: actions/upload-artifact@v4
         with:
